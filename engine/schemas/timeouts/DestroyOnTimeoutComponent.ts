@@ -1,3 +1,4 @@
+import { RequireAtLeastOne } from "@/utils/typehelpers";
 import { ComponentDataSchema } from "../../components/types";
 import { Component, defaultValue, Schema, type } from "../../decorators/type";
 import { SpawnSchema } from "@/components/entity/Spawn";
@@ -18,7 +19,7 @@ export class DestroyOnTimeoutSchema extends Schema {
 
   @type([SpawnSchema])
   @defaultValue([])
-  spawnOnTimeout: SpawnSchema[];
+  spawnOnTimeout: Partial<SpawnSchema>[];
 
   @type([ComponentDataSchema])
   @defaultValue([])

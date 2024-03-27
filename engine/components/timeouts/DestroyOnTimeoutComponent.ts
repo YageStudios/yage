@@ -29,7 +29,7 @@ function updateTimeout(entity: number, timeout: DestroyOnTimeoutSchema, gameMode
       if (gameModel.hasComponent(entity, "Owner")) {
         owner = gameModel.getTypedUnsafe(entity, OwnerSchema).owner ?? entity;
       }
-      timeout.spawnOnTimeout.forEach((spawn) => {
+      (timeout.spawnOnTimeout as SpawnSchema[]).forEach((spawn) => {
         const spawnedEntity = EntityFactory.getInstance().generateEntity(gameModel, spawn.description, {
           SourceStats: {
             damageAmount: 0,
