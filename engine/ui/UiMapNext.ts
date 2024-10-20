@@ -9,8 +9,9 @@ type ASTNode =
   | { type: "Element"; tag: string; attributes: Record<string, any>; children: ASTNode[]; key?: string }
   | { type: "Text"; content: string }
   | { type: "Program"; body: ASTNode[] }
-  | { type: "Partial"; name: string; context?: string; params?: Record<string, any>; children?: ASTNode[] }
-  | { type: "InlinePartial"; name: string; content: ASTNode[] };
+  | { type: "Partial"; name: string; contextVariable?: string; params?: Record<string, any>; children?: ASTNode[] }
+  | { type: "InlinePartial"; name: string; content: ASTNode[] }
+  | { type: "ScopedBlock"; contextVariable: string; body: ASTNode[] };
 
 export class CustomUIParser {
   private template: string;
@@ -18,7 +19,7 @@ export class CustomUIParser {
   private ast: ASTNode;
   private context: any;
   private previousContext: any;
-  private uiElements: Map<string, [UIElement<any>, ASTNode]>;
+  private uiElements: Map<string, [UIElement<any>, ASTNode, string[]]>;
   private rootElement: UIElement<any>;
   private variableDependencies: Map<string, Set<string>>;
   private functionPointers: Map<string, Map<string, () => void>> = new Map();
@@ -60,6 +61,7 @@ export class CustomUIParser {
   private extractVariablesFromExpression(expression: string): string[] {
     const variableRegex = /\b[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*\b/g;
     const excludedKeywords = new Set([
+      // JavaScript reserved words and built-in objects/functions
       "break",
       "case",
       "catch",
@@ -93,7 +95,6 @@ export class CustomUIParser {
       "while",
       "with",
       "yield",
-      // built-in objects
       "Array",
       "Boolean",
       "Date",
@@ -130,7 +131,6 @@ export class CustomUIParser {
       "undefined",
       "null",
       "globalThis",
-      // other built-in functions
       "isNaN",
       "parseInt",
       "parseFloat",
@@ -162,8 +162,10 @@ export class CustomUIParser {
 
       let transformedExpression = expression;
 
-      if (this.cachedExpressions.has(expression + "|" + contextPath.join("."))) {
-        transformedExpression = this.cachedExpressions.get(expression + "|" + contextPath.join("."));
+      const cacheKey = expression + "|" + contextPath.join(".");
+
+      if (this.cachedExpressions.has(cacheKey)) {
+        transformedExpression = this.cachedExpressions.get(cacheKey);
       } else {
         variables.forEach((variableName) => {
           let fullPath = this.resolveFullPath(variableName, contextPath);
@@ -178,8 +180,8 @@ export class CustomUIParser {
           const regex = new RegExp("\\b" + escapedVarName + "\\b", "g");
 
           transformedExpression = transformedExpression.replace(regex, variablePath);
-          this.cachedExpressions.set(expression + "|" + contextPath.join("."), transformedExpression);
         });
+        this.cachedExpressions.set(cacheKey, transformedExpression);
       }
 
       const func = new Function("context", "return " + transformedExpression + ";");
@@ -193,7 +195,7 @@ export class CustomUIParser {
 
   private resolveFullPath(variableName: string, contextPath: string[]): string {
     if (variableName.startsWith("this.")) {
-      return [...contextPath, variableName.replace(/^this\./, "")].filter(Boolean).join(".");
+      return [...contextPath.slice(0, -1), variableName.replace(/^this\./, "")].filter(Boolean).join(".");
     } else if (variableName === "this") {
       return contextPath.join(".");
     } else if (variableName === "$index") {
@@ -225,7 +227,7 @@ export class CustomUIParser {
   }
 
   private tokenize(template: string): string[] {
-    const regex = /{{#\*?[^}]+}}|{{\/[^}]+}}|{{[^}]+}}|<\/?[A-Za-z][^>]*>|[^<{{]+/g;
+    const regex = /{{#\*?[^}]+}}|{{\/[^}]+}}|{{[^}]+}}|<\/?[A-Za-z][^>]*>|[^<{{}}]+/g;
     return template.match(regex) || [];
   }
 
@@ -234,22 +236,25 @@ export class CustomUIParser {
     while (tokens.length > 0) {
       const token = tokens[0];
       if (token.startsWith("{{")) {
-        console.log(token);
         const partialNode = this.parsePartial(tokens);
         if (partialNode) {
           body.push(partialNode);
           continue;
+        } else {
+          // Not a partial, treat as text
+          const textToken = tokens.shift()!;
+          body.push({ type: "Text", content: textToken });
+          continue;
         }
-      }
-      if (token.startsWith("<")) {
+      } else if (token.startsWith("<")) {
         const element = this.parseElement(tokens);
         if (element) {
           body.push(element);
         }
       } else {
-        // Combine consecutive text and variable tokens
+        // Text content
         let content = "";
-        while (tokens.length > 0 && !tokens[0].startsWith("<")) {
+        while (tokens.length > 0 && !tokens[0].startsWith("<") && !tokens[0].startsWith("{{")) {
           content += tokens.shift()!;
         }
         if (content.trim() !== "") {
@@ -263,16 +268,22 @@ export class CustomUIParser {
   private parsePartial(tokens: string[]): ASTNode | null {
     const token = tokens.shift()!;
     // Match partial syntax
-    const partialOpenMatch = token.match(/^{{\s*(#\*?|\^?>)\s*(.+?)\s*}}$/);
+    const partialOpenMatch = token.match(/^{{\s*(#\*?|>)\s*(.+?)\s*}}$/);
     const partialCloseMatch = token.match(/^{{\/\s*(.+?)\s*}}$/);
 
     if (partialOpenMatch) {
       const [_, type, content] = partialOpenMatch;
       if (type === ">" || type === "^?>") {
         // Basic or dynamic partial
-        const [name, ...params] = content.split(/\s+/);
-        const paramMap = this.parseParams(params.join(" "));
-        return { type: "Partial", name, params: paramMap };
+        const parts = content.trim().split(/\s+/);
+        const name = parts[0];
+        const contextVariable = parts[1] || undefined;
+
+        // The rest of parts are parameters
+        const params = parts.slice(2).join(" ");
+        const paramMap = this.parseParams(params);
+
+        return { type: "Partial", name, contextVariable, params: paramMap };
       } else if (type === "#>") {
         // Partial block
         const name = content.trim();
@@ -343,10 +354,25 @@ export class CustomUIParser {
           if (childElement) {
             children.push(childElement);
           }
+        } else if (tokens[0].startsWith("{{")) {
+          const partialNode = this.parsePartial(tokens);
+          if (partialNode) {
+            children.push(partialNode);
+            continue;
+          } else {
+            // Not a partial, treat as text
+            const textToken = tokens.shift()!;
+            children.push({ type: "Text", content: textToken });
+          }
         } else {
-          // Combine consecutive text and variable tokens
+          // Text content
           let content = "";
-          while (tokens.length > 0 && !tokens[0].startsWith("<") && !tokens[0].startsWith(`</${tag}>`)) {
+          while (
+            tokens.length > 0 &&
+            !tokens[0].startsWith("<") &&
+            !tokens[0].startsWith(`</${tag}>`) &&
+            !tokens[0].startsWith("{{")
+          ) {
             content += tokens.shift()!;
           }
           if (content.trim() !== "") {
@@ -403,7 +429,7 @@ export class CustomUIParser {
     this.previousContext = this.context;
     this.context = context;
     this.eventHandler = eventHandler;
-    this.renderNode(this.ast, this.rootElement);
+    this.renderNode(this.ast, this.rootElement, context, []);
     return this.rootElement;
   }
 
@@ -424,6 +450,9 @@ export class CustomUIParser {
       case "Text":
         this.renderTextNode(node as ASTNode & { type: "Text" }, parentElement, context, contextPath);
         break;
+      case "ScopedBlock":
+        this.renderScopedBlockNode(node as ASTNode & { type: "ScopedBlock" }, parentElement, context, contextPath);
+        break;
       case "Partial":
         this.renderPartialNode(node as ASTNode & { type: "Partial" }, parentElement, context, contextPath);
         break;
@@ -431,6 +460,19 @@ export class CustomUIParser {
         this.registerInlinePartial(node as ASTNode & { type: "InlinePartial" }, context, contextPath);
         break;
     }
+  }
+
+  private renderScopedBlockNode(
+    node: ASTNode & { type: "ScopedBlock" },
+    parentElement: UIElement<any>,
+    contextOverride?: any,
+    contextPath: string[] = []
+  ): void {
+    const parentContext = contextOverride || this.context;
+    const nestedContext = this.evaluateExpression(node.contextVariable, parentContext, contextPath);
+    const fullPath = this.resolveFullPath(node.contextVariable, contextPath);
+    const newContextPath = fullPath.split(".");
+    this.renderNode({ type: "Program", body: node.body }, parentElement, nestedContext, newContextPath);
   }
 
   private renderPartialNode(
@@ -463,21 +505,10 @@ export class CustomUIParser {
     // Parse partial template
     const partialAST = this.parseTemplate(partialTemplate);
 
-    // // Merge parameters into context
-    // let partialContext = context;
-    // if (node.params) {
-    //   partialContext = { ...context, ...node.params };
-    // }
-
     let partialContext = context;
-    if (node.params) {
-      if (node.params[0]) {
-        const contextExpression = node.params[0];
-        const newContext = this.evaluateExpression(contextExpression, context, contextPath);
-        partialContext = newContext;
-      }
-      // Merge hash parameters
-      partialContext = { ...partialContext, ...node.params };
+    if (node.contextVariable) {
+      const newContext = this.evaluateExpression(node.contextVariable, context, contextPath);
+      partialContext = newContext;
     }
 
     // Render partial
@@ -495,15 +526,15 @@ export class CustomUIParser {
         const children = node.children.map((child) => this.nodeToString(child)).join("");
         return `<${node.tag} ${attrs}>${children}</${node.tag}>`;
       case "Partial":
-        // Simplified; you may need to handle params and context
         return `{{> ${node.name} }}`;
       case "Program":
         return node.body.map((child) => this.nodeToString(child)).join("");
       case "InlinePartial":
-        // Simplified
         return `{{#*inline "${node.name}"}}${node.content
           .map((child) => this.nodeToString(child))
           .join("")}}{{/inline}}`;
+      case "ScopedBlock":
+        return node.body.map((child) => this.nodeToString(child)).join("");
       default:
         return "";
     }
@@ -535,7 +566,7 @@ export class CustomUIParser {
     } else {
       // Create new element
       uiElement = this.createElement(node.tag, node.attributes, node.key!, context, contextPath);
-      this.uiElements.set(node.key!, [uiElement, node]);
+      this.uiElements.set(node.key!, [uiElement, node, contextPath]);
       parentElement.addChild(uiElement);
     }
 
