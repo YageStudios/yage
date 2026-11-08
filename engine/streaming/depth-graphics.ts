@@ -9,7 +9,6 @@
  * between them, so the depth is still there when it draws.
  */
 import * as PIXI from "pixi.js";
-import { GROUND_LIFT, groundLiftUniforms } from "./ground-lift";
 
 const vertex = `
 precision highp float;
@@ -19,11 +18,10 @@ uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 tint;
 varying vec4 vColor;
-${GROUND_LIFT}
+
 void main() {
   vec3 clip = projectionMatrix * translationMatrix * vec3(aVertexPosition, 1.0);
-  // Flat on the ground, lifted with it; the layers' depth (layer.ts): the point's own ground is its feet.
-  clip.y += groundLift(clip.xy);
+  // The layers' depth (layer.ts): the point's own ground is its feet.
   gl_Position = vec4(clip.xy, clamp(clip.y * 0.5, -0.999, 0.999), 1.0);
   vColor = aColor * tint;
 }
@@ -49,7 +47,7 @@ export class DepthGraphics extends PIXI.Graphics {
   constructor() {
     super(new DirectGeometry());
     shared ??= PIXI.Program.from(vertex, fragment, "depth-graphics");
-    this.shader = new PIXI.Shader(shared, { tint: new Float32Array([1, 1, 1, 1]), translationMatrix: new PIXI.Matrix(), groundLift: groundLiftUniforms() });
+    this.shader = new PIXI.Shader(shared, { tint: new Float32Array([1, 1, 1, 1]), translationMatrix: new PIXI.Matrix() });
     // Graphics' own state (private in its types), which its direct path sets.
     const state = (this as unknown as { state: PIXI.State }).state;
     state.depthTest = true;
