@@ -596,3 +596,30 @@ it("passes doorway thresholds through the measured static occluder path", () => 
   expect(near).toContain(100);
   scene.destroy();
 });
+
+it("hides people behind a solid static only where its sprites draw, at the depth they stand", () => {
+  const scene = new ChunkScene({ chunkSize: 100, style, roofDepth: true });
+  const art = PIXI.Texture.fromBuffer(new Uint8Array(16 * 16 * 4), 16, 16);
+  const post = (id: string, extra: Partial<StaticSpec> = {}): StaticSpec => ({
+    ...spec(id, 10, 10),
+    ...extra,
+    build: () => {
+      const over = new PIXI.Container();
+      const sprite = new PIXI.Sprite(art);
+      sprite.anchor.set(0.5, 1);
+      sprite.position.set(20, 15);
+      over.addChild(sprite);
+      return { over };
+    },
+  });
+  scene.setStatics(0, 0, [post("lamp"), post("wall", { rise: 30 })]);
+  scene.update(everywhere);
+  const lamp = scene.statics.items.get("lamp")!.occluder!.geometry;
+  // Its sprite's quad (16 × 16 about its foot), every corner at the foot's depth, cut by its own texture.
+  expect([...lamp.getBuffer("aVertexPosition").data]).toEqual([12, -1, 28, -1, 28, 15, 12, 15]);
+  expect([...lamp.getBuffer("aNear").data]).toEqual([20, 15, 20, 15, 20, 15, 20, 15]);
+  expect(lamp.getAttribute("aUv")).toBeDefined();
+  // Walls rising from its rectangle: hidden by its near edge, as before.
+  expect(scene.statics.items.get("wall")!.occluder!.geometry.getAttribute("aUv")).toBeUndefined();
+  scene.destroy();
+});

@@ -156,6 +156,34 @@ void main() {
 }
 `;
 let occluderProgram: PIXI.Program | null = null;
+const silhouetteVertex = `
+attribute vec2 aVertexPosition;
+attribute vec2 aNear;
+attribute vec2 aUv;
+uniform mat3 projectionMatrix;
+uniform mat3 translationMatrix;
+varying vec2 vUv;
+
+void main() {
+  mat3 m = projectionMatrix * translationMatrix;
+  vec3 clip = m * vec3(aVertexPosition, 1.0);
+  vec3 near = m * vec3(aNear, 1.0);
+  vUv = aUv;
+  gl_Position = vec4(clip.xy, clamp(near.y * 0.5, -0.999, 0.999), 1.0);
+}
+`;
+const silhouetteFragment = `
+precision mediump float;
+varying vec2 vUv;
+uniform sampler2D uSampler;
+void main() {
+  if (texture2D(uSampler, vUv).a < 0.5) discard;
+  gl_FragColor = vec4(0.0);
+}
+`;
+let silhouetteProgram: PIXI.Program | null = null;
+/** Occluders that are a static's own drawn pixels (`silhouette`): a far picture's depth leaves them out. */
+export const SILHOUETTES = new WeakSet<PIXI.DisplayObject>();
 
 /**
  * A w × h rectangle turned by `angle` (world axes from its origin): its corners, their sorted x, and
@@ -495,6 +523,60 @@ export const depthMesh = (positions: number[], near: number[], indices: number[]
   return mesh;
 };
 
+/**
+ * The occluder of a solid static drawn only as sprites (a street light, a market stall): a depth-only
+ * copy of them in its own frame, each sprite's drawn pixels solid at the depth of its anchor (where it
+ * stands), as a person's are at their feet. Someone behind it hides only where it is drawn, and
+ * nobody beside it is cut by its empty rectangle. Null when anything else draws in it (roofs, walls:
+ * their rectangle's occluder) or its sprites don't share one texture.
+ */
+export const silhouetteMesh = (over: PIXI.Container) => {
+  const sprites: { sprite: PIXI.Sprite; m: PIXI.Matrix }[] = [];
+  let other = false;
+  const walk = (o: PIXI.DisplayObject, parent: PIXI.Matrix) => {
+    o.transform.updateLocalTransform();
+    const m = parent.clone().append(o.transform.localTransform);
+    if (o instanceof PIXI.Sprite) sprites.push({ sprite: o, m });
+    else if (o instanceof PIXI.Container && o.constructor === PIXI.Container) for (const child of o.children) walk(child, m);
+    else other = true;
+  };
+  for (const child of over.children) walk(child, new PIXI.Matrix());
+  if (other) return null;
+  const base = sprites[0]?.sprite.texture.baseTexture;
+  if (!base || sprites.some((s) => s.sprite.texture.baseTexture !== base)) return null;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const nears: number[] = [];
+  const indices: number[] = [];
+  for (const { sprite, m } of sprites) {
+    const t = sprite.texture;
+    const x0 = (t.trim ? t.trim.x : 0) - sprite.anchor.x * t.orig.width;
+    const y0 = (t.trim ? t.trim.y : 0) - sprite.anchor.y * t.orig.height;
+    const [x1, y1] = [x0 + (t.trim ?? t.frame).width, y0 + (t.trim ?? t.frame).height];
+    const at = positions.length / 2;
+    for (const [x, y] of [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]) {
+      positions.push(m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty);
+      nears.push(m.tx, m.ty);
+    }
+    uvs.push(...t._uvs.uvsFloat32);
+    indices.push(at, at + 1, at + 2, at, at + 2, at + 3);
+  }
+  silhouetteProgram ??= PIXI.Program.from(silhouetteVertex, silhouetteFragment, "yage-static-silhouette");
+  const geometry = new PIXI.Geometry()
+    .addAttribute("aVertexPosition", new Float32Array(positions), 2)
+    .addAttribute("aNear", new Float32Array(nears), 2)
+    .addAttribute("aUv", new Float32Array(uvs), 2)
+    .addIndex(new Uint16Array(indices));
+  const state = PIXI.State.for2d();
+  state.depthTest = true;
+  state.depthMask = true;
+  state.blend = true;
+  const mesh = new PIXI.Mesh(geometry, new PIXI.Shader(silhouetteProgram, { uSampler: sprites[0].sprite.texture }), state);
+  mesh.eventMode = "none";
+  SILHOUETTES.add(mesh);
+  return mesh;
+};
+
 /** A spec's rectangle's corners in the world. */
 const cornersOf = (s: StaticSpec): Point[] => {
   const c = Math.cos(s.angle);
@@ -651,7 +733,11 @@ export class StaticSet {
     tintTree(item.under, this.tint);
     tintTree(item.over, this.tint);
     if (this.occlude && parts.over) {
-      const occluder = occluderMesh(item.spec.w, item.spec.h, item.spec.angle, item.spec.rise, this.reach, item.spec.overhang, item.spec.openings, item.spec.footprint);
+      const occluder =
+        // Something people go into (its measured outline, walls rising, doorways) hides them by its near edge; a solid thing (a
+        // street light, a stall) only where it is drawn.
+        (item.spec.footprint || item.spec.rise || item.spec.openings?.length ? null : silhouetteMesh(item.over)) ??
+        occluderMesh(item.spec.w, item.spec.h, item.spec.angle, item.spec.rise, this.reach, item.spec.overhang, item.spec.openings, item.spec.footprint);
       place(occluder, item.spec);
       occluder.visible = item.over.visible;
       this.occluders.addChild(occluder);

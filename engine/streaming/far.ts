@@ -25,7 +25,7 @@
  */
 import * as PIXI from "pixi.js";
 import { withinFrame } from "../game/FrameBudget";
-import { depthMesh } from "./statics";
+import { depthMesh, SILHOUETTES } from "./statics";
 import type { Rect } from "./vector";
 import { chunkKey, chunkX, chunkY } from "./coord";
 
@@ -450,7 +450,7 @@ export class FarBake {
     const originX = tile.sprite!.x, originY = tile.sprite!.y;
     for (const item of items) {
       const occluder = item.occluder as PIXI.Mesh | null;
-      if (!occluder?.geometry) continue;
+      if (!occluder?.geometry || SILHOUETTES.has(occluder)) continue;
       // The occluder's frame in the scene's (where the pictures are).
       const m = new PIXI.Matrix();
       for (let o: PIXI.DisplayObject | null = occluder; o && o !== top; o = o.parent) {
