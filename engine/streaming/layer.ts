@@ -23,7 +23,7 @@ import { FarBake, type FarBakeOptions } from "./far";
 import { StaticSet, tintTree, type StaticSpec } from "./statics";
 import { LightPass, lightUniforms } from "./window-light";
 import { sendsAhead, ShadowPass, SUN_SOLID_ID } from "./shadow-pass";
-import { GROUND_LIFT, groundLiftAt, groundLiftUniforms } from "./ground-lift";
+import { GROUND_LIFT, groundLiftUniforms } from "./ground-lift";
 
 const GL_FLOAT = 5126;
 const GL_SHORT = 5122;
@@ -2074,12 +2074,6 @@ export class ChunkScene {
       if (chunk.decals) chunk.decals.visible = inView;
       if (chunk.farUnder) chunk.farUnder.visible = inView;
       if (chunk.farOver) chunk.farOver.visible = inView;
-      // A far picture is flat: it stands on the ground lift at its middle, as what it stands in for does near enough.
-      if (inView && (chunk.farUnder || chunk.farOver)) {
-        const lifted = y - groundLiftAt(x + size / 2, y + size / 2);
-        if (chunk.farUnder) chunk.farUnder.position.y = lifted;
-        if (chunk.farOver) chunk.farOver.position.y = lifted;
-      }
       for (const props of chunk.propSets) props?.setVisible(inView && props.count > 0);
       if (chunk.layer) {
         // Upload before deciding visibility: an empty drawn chunk can now have a populated snapshot.
