@@ -616,8 +616,8 @@ it("hides people behind a solid static only where its sprites draw, at the depth
   scene.update(everywhere);
   const lamp = scene.statics.items.get("lamp")!.occluder!.geometry;
   // Its sprite's quad (16 × 16 about its foot), every corner at the foot's depth, cut by its own texture.
-  expect([...lamp.getBuffer("aVertexPosition").data]).toEqual([12, -1, 28, -1, 28, 15, 12, 15]);
-  expect([...lamp.getBuffer("aNear").data]).toEqual([20, 15, 20, 15, 20, 15, 20, 15]);
+  expect(Array.from(lamp.getBuffer("aVertexPosition").data as Float32Array)).toEqual([12, -1, 28, -1, 28, 15, 12, 15]);
+  expect(Array.from(lamp.getBuffer("aNear").data as Float32Array)).toEqual([20, 15, 20, 15, 20, 15, 20, 15]);
   expect(lamp.getAttribute("aUv")).toBeDefined();
   // Walls rising from its rectangle: hidden by its near edge, as before.
   expect(scene.statics.items.get("wall")!.occluder!.geometry.getAttribute("aUv")).toBeUndefined();
