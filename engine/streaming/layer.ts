@@ -23,6 +23,7 @@ import { FarBake, type FarBakeOptions } from "./far";
 import { StaticSet, tintTree, type StaticSpec } from "./statics";
 import { LightPass, lightUniforms } from "./window-light";
 import { sendsAhead, ShadowPass, SUN_SOLID_ID } from "./shadow-pass";
+import { GROUND_LIFT, groundLiftUniforms } from "./ground-lift";
 
 const GL_FLOAT = 5126;
 const GL_SHORT = 5122;
@@ -119,6 +120,7 @@ export const MAX_SCALES = 4;
 const instanceHeader = `
 precision highp float;
 uniform float uTime;
+${GROUND_LIFT}
 attribute vec2 aCorner;
 attribute float aPrevX;
 attribute float aPrevY;
@@ -337,7 +339,10 @@ void main() {
   vUp = vec2(-posed.y, -posed.y / grow);
   vec3 clip = m * vec3(foot + posed, 1.0);
   vec3 clipFoot = m * vec3(foot, 1.0);
-  // Lower on screen is nearer, in every chunk alike.
+  // Standing on the ground's height (ground-lift.ts); lower on screen is nearer, in every chunk alike.
+  float lift = groundLift(clipFoot.xy);
+  clip.y += lift;
+  clipFoot.y += lift;
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5 + depthOf(), -0.999, 0.999), 1.0);
   vUv = uvOf(corner, uGrid);
   vRig = rigged() ? 1.0 : 0.0;
@@ -454,6 +459,9 @@ void main() {
   vec3 clip = m * vec3(foot + (vLocal * 0.5 * uShadowSize + uShadowOffset) * (grow * scaleOf()), 1.0);
   // The feet's depth: only tested with depth-sorted roofs (a roof hides the shadows behind it).
   vec3 clipFoot = m * vec3(foot, 1.0);
+  float lift = groundLift(clipFoot.xy);
+  clip.y += lift;
+  clipFoot.y += lift;
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5, -0.999, 0.999), 1.0);
 }
 `;
@@ -644,6 +652,9 @@ void main() {
     vec2 local = vec2(aCorner.x * 2.0, aCorner.y) * (size.y + 2.0 * reach) + vec2(0.0, reach);
     vec3 clipAt = m * vec3(foot + vec2(kneeling() && aPose.y < 0.0 ? -local.x : local.x, local.y), 1.0);
     vec3 clipFeet = m * vec3(foot, 1.0);
+    float lift = groundLift(clipFeet.xy);
+    clipAt.y += lift;
+    clipFeet.y += lift;
     gl_Position = vec4(clipAt.xy, clamp(clipFeet.y * 0.5, -0.999, 0.999), 1.0);
     vUv = local / size.y;
     vReach = vec2(reach / size.y, size.x / size.y);
@@ -659,6 +670,9 @@ void main() {
   vec2 corner = aPiece > 0.5 ? vec2(0.0) : aCorner * (1.0 + 2.0 * margin) + vec2(0.0, -margin.y);
   vec3 clip = m * vec3(foot + posedOf(corner, size), 1.0);
   vec3 clipFoot = m * vec3(foot, 1.0);
+  float lift = groundLift(clipFoot.xy);
+  clip.y += lift;
+  clipFoot.y += lift;
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5, -0.999, 0.999), 1.0);
   float column = floor(mod(aSprite + 0.5, uGrid.x));
   vec2 cell = vec2(column, floor((aSprite + 0.5) / uGrid.x));
@@ -905,6 +919,7 @@ class LayerKind {
       uMasked: style.mask ? 1 : 0,
       uLight: new Float32Array([1, 1, 1]),
       uTime: 0,
+      groundLift: groundLiftUniforms(),
       ...rig,
     });
     if (style.shadow) {
@@ -919,6 +934,7 @@ class LayerKind {
         uShadowOffset: new Float32Array(style.shadow.offset ?? [0, 0]),
         uShadowAlpha: alpha,
         uTime: 0,
+        groundLift: groundLiftUniforms(),
       });
     } else {
       this.shadowProgram = null;
@@ -958,6 +974,7 @@ class LayerKind {
         uGlowRadius: style.glow.radius,
         uGlowMinPixels: style.glow.minPixels ?? 2,
         ...rig,
+        groundLift: groundLiftUniforms(),
       });
     }
   }

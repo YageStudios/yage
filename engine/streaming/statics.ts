@@ -27,6 +27,7 @@
  */
 import * as PIXI from "pixi.js";
 import { withinFrame } from "../game/FrameBudget";
+import { groundLiftAt, groundLiftReach } from "./ground-lift";
 import type { FarBake } from "./far";
 import type { ShadowPass } from "./shadow-pass";
 import { rotatedBounds, toLocal, type Point, type Rect, type VectorMesh } from "./vector";
@@ -479,7 +480,7 @@ class SeeThrough extends PIXI.Container {
       const [u, v] = [w / picture.width, h / picture.height];
       uniforms.uFrame = new Float32Array([minX, minY, u / (maxX - minX), v / (maxY - minY)]);
       uniforms.uMax = new Float32Array([u, v]);
-      mesh.position.set(item.spec.x, item.spec.y);
+      mesh.position.set(item.spec.x, item.over.position.y);
       mesh.transform.updateTransform(over.parent.transform);
       mesh.render(renderer);
     }
@@ -992,6 +993,19 @@ export class StaticSet {
     }
   }
 
+  /**
+   * Stands the instance on the ground's lift at the middle of its rectangle (ground-lift.ts): all its
+   * parts and its occluder, whose depth follows its transform, move up together. Returns the lift.
+   */
+  private lift(item: StaticInstance) {
+    const spec = item.spec, c = Math.cos(spec.angle), s = Math.sin(spec.angle);
+    const lift = groundLiftAt(spec.x + (spec.w / 2) * c - (spec.h / 2) * s, spec.y + (spec.w / 2) * s + (spec.h / 2) * c);
+    const y = spec.y - lift;
+    if (item.under.position.y !== y) { item.under.position.y = y; item.over.position.y = y; item.heights.position.y = y; item.tops.position.y = y; }
+    if (item.occluder && item.occluder.position.y !== y) item.occluder.position.y = y;
+    return lift;
+  }
+
   cull(view: Rect) {
     if (this.unstacked) {
       this.unstacked = false;
@@ -1001,8 +1015,10 @@ export class StaticSet {
     // Only the instances whose lookup cells reach the view (and their shadows' reach) are looked at,
     // and those looked at last time that this misses are hidden; a view wider than the cells held
     // looks at every instance instead.
+    // Ground lifted under them (ground-lift.ts) brings in what stands below the view.
+    const liftReach = groundLiftReach();
     const x0 = Math.floor((view.minX - CAST_REACH) / CELL), x1 = Math.floor((view.maxX + CAST_REACH) / CELL);
-    const y0 = Math.floor((view.minY - CAST_REACH) / CELL), y1 = Math.floor((view.maxY + CAST_REACH) / CELL);
+    const y0 = Math.floor((view.minY - CAST_REACH) / CELL), y1 = Math.floor((view.maxY + CAST_REACH + liftReach) / CELL);
     let near: Iterable<StaticInstance> = this.items.values();
     const looked = this.looking;
     looked.clear();
@@ -1016,8 +1032,8 @@ export class StaticSet {
     this.looking = this.lookedAt;
     this.lookedAt = looked;
     for (const item of near) {
-      const b = item.bounds;
-      const visible = b.maxX >= view.minX && b.minX <= view.maxX && b.maxY >= view.minY && b.minY <= view.maxY;
+      const lift = this.lift(item), b = item.bounds;
+      const visible = b.maxX >= view.minX && b.minX <= view.maxX && b.maxY - lift >= view.minY && b.minY - lift <= view.maxY;
       if (visible && this.unbuilt.has(item)) {
         seen.push(item);
         continue;
@@ -1027,7 +1043,7 @@ export class StaticSet {
       const shown = visible && !this.far?.covers(item);
       item.under.visible = shown;
       item.over.visible = shown && item.over.children.length > 0;
-      item.heights.visible = item.heights.children.length > 0 && b.maxX + CAST_REACH >= view.minX && b.minX - CAST_REACH <= view.maxX && b.maxY + CAST_REACH >= view.minY && b.minY - CAST_REACH <= view.maxY;
+      item.heights.visible = item.heights.children.length > 0 && b.maxX + CAST_REACH >= view.minX && b.minX - CAST_REACH <= view.maxX && b.maxY - lift + CAST_REACH >= view.minY && b.minY - lift - CAST_REACH <= view.maxY;
       item.tops.visible = visible && item.tops.children.length > 0;
       // A faded roof (someone inside, or in front of someone looked for) shows the people under it, over them.
       if (item.occluder) {

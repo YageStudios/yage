@@ -8,6 +8,7 @@
  * between them, so the layers' depth is still there when it draws.
  */
 import * as PIXI from "pixi.js";
+import { GROUND_LIFT, groundLiftUniforms } from "./ground-lift";
 
 const GL_FLOAT = 5126;
 
@@ -21,11 +22,14 @@ uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 varying vec2 vUv;
 varying vec4 vColor;
-
+${GROUND_LIFT}
 void main() {
   mat3 m = projectionMatrix * translationMatrix;
   vec3 clip = m * vec3(aPos, 1.0);
   vec3 clipFoot = m * vec3(aFoot, 1.0);
+  float lift = groundLift(clipFoot.xy);
+  clip.y += lift;
+  clipFoot.y += lift;
   // The layers' depth (layer.ts): lower on screen is nearer.
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5, -0.999, 0.999), 1.0);
   vUv = aUv;
@@ -83,7 +87,7 @@ export class DepthQuads extends PIXI.Mesh<PIXI.Shader> {
     state.depthTest = true;
     state.depthMask = false;
     state.blend = true;
-    super(geometry, PIXI.Shader.from(vertex, fragment, { uSampler: texture }), state);
+    super(geometry, PIXI.Shader.from(vertex, fragment, { uSampler: texture, groundLift: groundLiftUniforms() }), state);
     this.buffers = buffers;
   }
 
