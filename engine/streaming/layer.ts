@@ -1091,6 +1091,8 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
   /** Shown, and drawn with the edge and shadow passes (false: a few pixels tall, without them). */
   private shown = false;
   private detail = true;
+  /** Left out of the view whatever it holds (ChunkScene `sparse`). */
+  private hidden = false;
 
   constructor(kind: LayerKind, extent: number, expectedInterval: number, tickInterval = expectedInterval) {
     // Each layer has its own shader objects (one program, shared uniform group) for its own alpha.
@@ -1227,9 +1229,17 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
 
   setVisible(visible: boolean) {
     this.shown = visible;
-    for (const mesh of this.companions()) mesh.visible = visible;
-    this.edges.visible = visible && this.detail;
-    if (this.shadow) this.shadow.visible = visible && this.detail;
+    const drawn = visible && !this.hidden;
+    for (const mesh of this.companions()) mesh.visible = drawn;
+    this.edges.visible = drawn && this.detail;
+    if (this.shadow) this.shadow.visible = drawn && this.detail;
+  }
+
+  /** Left out of the view, however much it holds, until shown again (ChunkScene `sparse`). */
+  setHidden(hidden: boolean) {
+    if (this.hidden === hidden) return;
+    this.hidden = hidden;
+    this.setVisible(this.shown);
   }
 
   /**
@@ -1660,6 +1670,12 @@ export type ChunkSceneOptions = {
   castShadow?: number;
   /** Zoom (screen px per world px) the sun's shadows fade out between, gone below the first (ShadowPass `fade`); default at every zoom. */
   castFade?: [number, number];
+  /**
+   * Zoomed out under `below`, only what reads that far is drawn: no sprites (`style`), none of the
+   * prop sets in `propSets`, and no static instance marked `detail`, which is neither built nor put
+   * in a far picture there. `update` needs its `far` argument for the zoom.
+   */
+  sparse?: { below: number; propSets?: readonly number[] };
 };
 
 type ChunkView = {
@@ -2049,6 +2065,9 @@ export class ChunkScene {
     const size = this.options.chunkSize;
     this.entities.setTime(now / 1000);
     let drawn = 0;
+    const sparse = !!far && !!this.options.sparse && far.zoom < this.options.sparse.below;
+    this.statics.setSparse(sparse);
+    const sparseSets = this.options.sparse?.propSets ?? [];
     for (const chunk of this.views.values()) {
       const x = chunk.cx * size;
       const y = chunk.cy * size;
@@ -2057,16 +2076,21 @@ export class ChunkScene {
       if (chunk.decals) chunk.decals.visible = inView;
       if (chunk.farUnder) chunk.farUnder.visible = inView;
       if (chunk.farOver) chunk.farOver.visible = inView;
-      for (const props of chunk.propSets) props?.setVisible(inView && props.count > 0);
+      chunk.propSets.forEach((props, set) => {
+        if (!props) return;
+        props.setHidden(sparse && sparseSets.includes(set));
+        props.setVisible(inView && props.count > 0);
+      });
       if (chunk.layer) {
+        chunk.layer.setHidden(sparse);
         // Upload before deciding visibility: an empty drawn chunk can now have a populated snapshot.
-        if (inView) chunk.layer.interpolate(now);
-        // Off screen too, so effects and sounds keep time and the queue drains without uploads.
+        if (inView && !sparse) chunk.layer.interpolate(now);
+        // Off screen (or sparse) too, so effects and sounds keep time and the queue drains without uploads.
         else chunk.layer.pair.advance(now);
         const visible = inView && chunk.layer.drawnCount > 0;
         if (far) chunk.layer.setDetail(chunk.layer.spriteHeight * far.zoom >= DETAIL_PIXELS);
         chunk.layer.setVisible(visible);
-        if (visible) drawn += chunk.layer.count;
+        if (visible && !sparse) drawn += chunk.layer.count;
       }
     }
     this.statics.cull(view);

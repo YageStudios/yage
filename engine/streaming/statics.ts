@@ -93,6 +93,8 @@ export type StaticSpec = {
   openings?: readonly Opening[];
   /** Builds the parts in local coordinates; called once, when the id is first listed. */
   build: () => StaticParts;
+  /** Small dressing (a bench, a lamp): zoomed out to sparse (ChunkScene `sparse`) neither built nor drawn, and in no far picture. */
+  detail?: boolean;
 };
 
 export type StaticInstance = {
@@ -693,8 +695,10 @@ export class StaticSet {
   /** The view's centre at the last cull, for the direction it travels. */
   private lastCentre: [number, number] | null = null;
 
-  /** Far-off chunks' pictures (ChunkScene's `farBake`): told of every instance and change, and hiding the instances it draws. */
+  /** Far-off chunks' pictures (ChunkScene's `farBake`): told of every instance and change (but `detail` ones), and hiding the instances it draws. */
   far: FarBake | null = null;
+  /** Zoomed out to sparse: `detail` instances are left out (ChunkScene `sparse`). */
+  private sparse = false;
 
   /** Listed instances whose parts are not built yet (lazy only). */
   private readonly unbuilt = new Set<StaticInstance>();
@@ -744,7 +748,14 @@ export class StaticSet {
       this.shadow?.occluders.add(occluder);
       (item as { occluder: PIXI.Mesh<PIXI.Shader> | null }).occluder = occluder;
     }
-    this.far?.changed(item);
+    if (!item.spec.detail) this.far?.changed(item);
+  }
+
+  /** Whether `detail` instances are left out: neither built nor shown while they are. */
+  setSparse(sparse: boolean) {
+    if (this.sparse === sparse) return;
+    this.sparse = sparse;
+    this.aheadStale = true;
   }
 
   /** Replaces the instances listed by chunk `key`. */
@@ -773,7 +784,7 @@ export class StaticSet {
         this.items.set(spec.id, item);
         this.index(item, true);
         this.fresh.add(item);
-        this.far?.add(item);
+        if (!spec.detail) this.far?.add(item);
         if (this.lazy) {
           const order = this.nextOrder++;
           for (const part of [under, over, heights, tops]) this.listingOrder.set(part, order);
@@ -1016,6 +1027,10 @@ export class StaticSet {
     this.looking = this.lookedAt;
     this.lookedAt = looked;
     for (const item of near) {
+      if (this.sparse && item.spec.detail) {
+        this.hide(item);
+        continue;
+      }
       const b = item.bounds;
       const visible = b.maxX >= view.minX && b.minX <= view.maxX && b.maxY >= view.minY && b.minY <= view.maxY;
       if (visible && this.unbuilt.has(item)) {
@@ -1082,7 +1097,7 @@ export class StaticSet {
       this.ahead = [...found];
     }
     const ahead = this.ahead.filter((item) => {
-      if (!this.unbuilt.has(item)) return false;
+      if (!this.unbuilt.has(item) || (this.sparse && item.spec.detail)) return false;
       const b = item.bounds;
       return b.maxX >= view.minX - mx && b.minX <= view.maxX + mx && b.maxY >= view.minY - my && b.minY <= view.maxY + my;
     });
