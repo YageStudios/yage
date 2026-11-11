@@ -29,11 +29,11 @@ import { isRgb, LeanGeometry, LeanGraphics, premultiplied } from "./lean-graphic
 const GRID = 1024;
 const CAPS: Record<string, number> = { butt: 0, round: 1, square: 2 };
 const JOINS: Record<string, number> = { miter: 0, round: 1, bevel: 2 };
-/** Forms kept at most (all of them dropped past this, to be built again as drawn). */
+/** Forms kept at most: past this, the quarter least recently drawn are dropped (built again if drawn). */
 const KEEP = 8192;
 
 /** points at width `width`; each vertex moves by `perWidth` per unit of line width (null: no stroke). */
-type Form = { key: Float64Array; points: Float32Array; perWidth: Float32Array | null; width: number; colors: Uint32Array; indices: Uint32Array };
+type Form = { used: number; key: Float64Array; points: Float32Array; perWidth: Float32Array | null; width: number; colors: Uint32Array; indices: Uint32Array };
 
 /** Never batched, so the colours are always laid out per vertex (Pixi only does that for direct draws). */
 class FormGeometry extends LeanGeometry {
@@ -44,23 +44,49 @@ class FormGeometry extends LeanGeometry {
 
 const forms = new Map<number, Form[]>();
 let formCount = 0;
+/** A count of form lookups: each form keeps the one it was last drawn at. */
+let uses = 0;
+/** Drops the quarter of the kept forms drawn longest ago. */
+const evict = () => {
+  const ages = new Float64Array(formCount);
+  let n = 0;
+  for (const bucket of forms.values()) for (const f of bucket) ages[n++] = f.used;
+  ages.sort();
+  const cut = ages[Math.floor(n / 4)];
+  for (const [h, bucket] of forms) {
+    let w = 0;
+    for (const f of bucket) if (f.used > cut) bucket[w++] = f;
+    formCount -= bucket.length - w;
+    bucket.length = w;
+    if (!w) forms.delete(h);
+  }
+};
 const scratch = new FormGeometry();
 /** How many forms were tessellated, since load: tests and probes read it. */
 export const retainedStats = { built: 0 };
 
-const key: number[] = [];
-const hashKey = (k: readonly number[]) => {
+/** The form key being built (keyN long): kept between draws, so filling it in allocates nothing. */
+let key = new Float64Array(256);
+let keyN = 0;
+/** Room in the key for `n` more values (written straight in: a helper taking each would box its doubles). */
+const room = (n: number) => {
+  if (keyN + n <= key.length) return;
+  const grown = new Float64Array(Math.max(keyN + n, key.length * 2));
+  grown.set(key);
+  key = grown;
+};
+const hashKey = () => {
   let h = 0x811c9dc5;
-  for (let i = 0; i < k.length; i++) {
-    const v = k[i];
+  for (let i = 0; i < keyN; i++) {
+    const v = key[i];
     h = Math.imul(h ^ (v | 0), 16777619);
     h = Math.imul(h ^ ((v * 4096) | 0), 16777619);
   }
   return h >>> 0;
 };
-const same = (a: Float64Array, b: readonly number[]) => {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+const same = (a: Float64Array) => {
+  if (a.length !== keyN) return false;
+  for (let i = 0; i < keyN; i++) if (a[i] !== key[i]) return false;
   return true;
 };
 const snap = (v: number) => Math.round(v * GRID) / GRID;
@@ -89,10 +115,19 @@ const tessellate = (shape: PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineSty
 const sameList = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
 const pushStyles = (fill: PIXI.FillStyle, line: PIXI.LineStyle) => {
-  if (fill.visible) key.push(1, fill.color, fill.alpha);
-  else key.push(0);
-  if (line.visible) key.push(1, octave(line.width), line.color, line.alpha, line.alignment, CAPS[line.cap] ?? 0, JOINS[line.join] ?? 0, line.miterLimit);
-  else key.push(0);
+  const k = key;
+  if (fill.visible) (k[keyN++] = 1), (k[keyN++] = fill.color), (k[keyN++] = fill.alpha);
+  else k[keyN++] = 0;
+  if (line.visible) {
+    k[keyN++] = 1;
+    k[keyN++] = octave(line.width);
+    k[keyN++] = line.color;
+    k[keyN++] = line.alpha;
+    k[keyN++] = line.alignment;
+    k[keyN++] = CAPS[line.cap] ?? 0;
+    k[keyN++] = JOINS[line.join] ?? 0;
+    k[keyN++] = line.miterLimit;
+  } else k[keyN++] = 0;
 };
 
 /** Pixi's GraphicsGeometry.updateBatches for one shape, without its batching, colour round trips and packed vertex buffer:
@@ -128,7 +163,7 @@ const buildDirect = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.L
     }
     perWidth ??= new Float32Array(points.length);
   }
-  return { key: Float64Array.from(key), points, perWidth, width, colors, indices: new Uint32Array(at.indices) };
+  return { used: 0, key: key.slice(0, keyN), points, perWidth, width, colors, indices: new Uint32Array(at.indices) };
 };
 
 const build = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineStyle): Form => {
@@ -147,16 +182,47 @@ const build = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineSty
     }
     perWidth ??= new Float32Array(at.points.length);
   }
-  return { key: Float64Array.from(key), points: Float32Array.from(at.points), perWidth, width, colors: Uint32Array.from(at.colors), indices: Uint32Array.from(at.indices) };
+  return { used: 0, key: key.slice(0, keyN), points: Float32Array.from(at.points), perWidth, width, colors: Uint32Array.from(at.colors), indices: Uint32Array.from(at.indices) };
 };
 
-/** The kept form for `key` (as filled in), built from `make` (the canonical shape) when there is none. */
-const formFor = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineStyle) => {
-  const h = hashKey(key);
+/** Where a polygon's canonical points start in the key, and whether it closes. */
+let polyStart = 0;
+let polyClose = false;
+/** The canonical shape the key (as filled in) describes: only made for a form not kept yet. */
+const canonical = (): PIXI.IShape => {
+  switch (key[0]) {
+    case PIXI.SHAPES.POLY: {
+      const pts: number[] = [];
+      for (let i = polyStart; i < keyN; i++) pts.push(key[i] / GRID);
+      const out = new PIXI.Polygon(pts);
+      out.closeStroke = polyClose;
+      return out;
+    }
+    case PIXI.SHAPES.CIRC:
+      return new PIXI.Circle(0, 0, key[keyN - 1]);
+    case PIXI.SHAPES.ELIP:
+      return new PIXI.Ellipse(0, 0, key[keyN - 2], key[keyN - 1]);
+    case PIXI.SHAPES.RECT:
+      return new PIXI.Rectangle(0, 0, key[keyN - 2], key[keyN - 1]);
+    default:
+      return new PIXI.RoundedRectangle(0, 0, key[keyN - 3], key[keyN - 2], key[keyN - 1]);
+  }
+};
+
+/** The kept form for `key` (as filled in), built from its canonical shape when there is none. */
+const formFor = (fill: PIXI.FillStyle, line: PIXI.LineStyle) => {
+  const h = hashKey();
   let bucket = forms.get(h);
-  if (bucket) for (const f of bucket) if (same(f.key, key)) return f;
-  if (formCount >= KEEP) forms.clear(), (formCount = 0), (bucket = undefined);
-  const form = build(make, fill, line);
+  uses++;
+  if (bucket)
+    for (let i = 0; i < bucket.length; i++)
+      if (same(bucket[i].key)) {
+        bucket[i].used = uses;
+        return bucket[i];
+      }
+  if (formCount >= KEEP) evict(), (bucket = forms.get(h));
+  const form = build(canonical, fill, line);
+  form.used = uses;
   if (bucket) bucket.push(form);
   else forms.set(h, [form]);
   formCount++;
@@ -227,82 +293,277 @@ export class RetainedGraphics extends LeanGraphics {
 
   override clear() {
     super.clear();
+    this.pathOpen = false;
+    this.pathN = 0;
     this.vertexCount = this.indexCount = 0;
     this.minX = this.minY = Infinity;
     this.maxX = this.maxY = -Infinity;
     return this;
   }
 
-  override drawShape(shape: PIXI.IShape): this {
+  /** Shapes handed to drawShape, set again for every draw (drawShape keeps none of them). */
+  private readonly circ = new PIXI.Circle();
+  private readonly elip = new PIXI.Ellipse();
+  private readonly rect = new PIXI.Rectangle();
+  private readonly rrec = new PIXI.RoundedRectangle();
+  /** The open path (Pixi's currentPath, which moveTo and every style change would make anew), flat points. */
+  private path = new Float64Array(256);
+  private pathN = 0;
+  private pathOpen = false;
+  private pathClosed = false;
+
+  /** Starts the key with the shape's type and styles; false when nothing would be drawn. */
+  private styled(type: number) {
     const self = this as unknown as Internals;
     const fill = self._fillStyle, line = self._lineStyle;
     if (self._holeMode || self._matrix) throw new Error("RetainedGraphics: holes and setMatrix are not supported");
-    if (!fill.visible && !line.visible) return this;
+    if (!fill.visible && !line.visible) return false;
     if ((fill.visible && (fill.texture !== PIXI.Texture.WHITE || fill.matrix)) || (line.visible && (line.texture !== PIXI.Texture.WHITE || line.matrix || line.native)))
       throw new Error("RetainedGraphics: untextured, non-native shapes only");
-    key.length = 0;
-    key.push(shape.type);
+    keyN = 0;
+    room(16);
+    key[keyN++] = type;
     pushStyles(fill, line);
-    let cos = 1, sin = 0, tx = 0, ty = 0, form: Form;
+    return true;
+  }
+
+  private placeKept(cos: number, sin: number, tx: number, ty: number) {
+    const self = this as unknown as Internals;
+    const line = self._lineStyle;
+    this.place(formFor(self._fillStyle, line), line.visible ? line.width : 0, cos, sin, tx, ty);
+  }
+
+  /** A polygon through flat points p[0, n) (closed unless `close` is false), read now and not kept: a scratch buffer will do. */
+  polygon(p: ArrayLike<number>, n = p.length, close = true) {
+    if (n < 2 || !this.styled(PIXI.SHAPES.POLY)) return this;
+    const tx = p[0], ty = p[1];
+    let cos = 1, sin = 0;
+    for (let i = 2; i + 1 < n; i += 2) {
+      const dx = p[i] - tx, dy = p[i + 1] - ty, d = Math.sqrt(dx * dx + dy * dy);
+      if (d > 1e-6) {
+        cos = dx / d, sin = dy / d;
+        break;
+      }
+    }
+    room(n + 1);
+    const k = key;
+    k[keyN++] = close ? 1 : 0;
+    polyStart = keyN;
+    polyClose = close;
+    for (let i = 0; i + 1 < n; i += 2) {
+      const dx = p[i] - tx, dy = p[i + 1] - ty;
+      k[keyN++] = Math.round((cos * dx + sin * dy) * GRID);
+      k[keyN++] = Math.round((-sin * dx + cos * dy) * GRID);
+    }
+    this.placeKept(cos, sin, tx, ty);
+    return this;
+  }
+
+  override drawShape(shape: PIXI.IShape): this {
     switch (shape.type) {
       case PIXI.SHAPES.POLY: {
-        const poly = shape as PIXI.Polygon, p = poly.points;
-        if (p.length < 2) return this;
-        tx = p[0], ty = p[1];
-        for (let i = 2; i + 1 < p.length; i += 2) {
-          const dx = p[i] - tx, dy = p[i + 1] - ty, d = Math.hypot(dx, dy);
-          if (d > 1e-6) {
-            cos = dx / d, sin = dy / d;
-            break;
-          }
-        }
-        key.push(poly.closeStroke ? 1 : 0);
-        const start = key.length;
-        for (let i = 0; i + 1 < p.length; i += 2) {
-          const dx = p[i] - tx, dy = p[i + 1] - ty;
-          key.push(Math.round((cos * dx + sin * dy) * GRID), Math.round((-sin * dx + cos * dy) * GRID));
-        }
-        form = formFor(() => {
-          const pts: number[] = [];
-          for (let i = start; i < key.length; i++) pts.push(key[i] / GRID);
-          const out = new PIXI.Polygon(pts);
-          out.closeStroke = poly.closeStroke;
-          return out;
-        }, fill, line);
-        break;
+        const poly = shape as PIXI.Polygon;
+        return this.polygon(poly.points, poly.points.length, poly.closeStroke);
       }
       case PIXI.SHAPES.CIRC: {
         const c = shape as PIXI.Circle;
-        tx = c.x, ty = c.y;
-        key.push(snap(c.radius));
-        form = formFor(() => new PIXI.Circle(0, 0, snap(c.radius)), fill, line);
-        break;
+        if (!this.styled(shape.type)) return this;
+        key[keyN++] = snap(c.radius);
+        this.placeKept(1, 0, c.x, c.y);
+        return this;
       }
       case PIXI.SHAPES.ELIP: {
         const e = shape as PIXI.Ellipse;
-        tx = e.x, ty = e.y;
-        key.push(snap(e.width), snap(e.height));
-        form = formFor(() => new PIXI.Ellipse(0, 0, snap(e.width), snap(e.height)), fill, line);
-        break;
+        if (!this.styled(shape.type)) return this;
+        (key[keyN++] = snap(e.width)), (key[keyN++] = snap(e.height));
+        this.placeKept(1, 0, e.x, e.y);
+        return this;
       }
       case PIXI.SHAPES.RECT: {
         const r = shape as PIXI.Rectangle;
-        tx = r.x, ty = r.y;
-        key.push(snap(r.width), snap(r.height));
-        form = formFor(() => new PIXI.Rectangle(0, 0, snap(r.width), snap(r.height)), fill, line);
-        break;
+        if (!this.styled(shape.type)) return this;
+        (key[keyN++] = snap(r.width)), (key[keyN++] = snap(r.height));
+        this.placeKept(1, 0, r.x, r.y);
+        return this;
       }
       case PIXI.SHAPES.RREC: {
         const r = shape as PIXI.RoundedRectangle;
-        tx = r.x, ty = r.y;
-        key.push(snap(r.width), snap(r.height), snap(r.radius));
-        form = formFor(() => new PIXI.RoundedRectangle(0, 0, snap(r.width), snap(r.height), snap(r.radius)), fill, line);
-        break;
+        if (!this.styled(shape.type)) return this;
+        (key[keyN++] = snap(r.width)), (key[keyN++] = snap(r.height)), (key[keyN++] = snap(r.radius));
+        this.placeKept(1, 0, r.x, r.y);
+        return this;
       }
       default:
         throw new Error(`RetainedGraphics: shape type ${(shape as PIXI.IShape).type}`);
     }
-    this.place(form, line.visible ? line.width : 0, cos, sin, tx, ty);
+  }
+
+  override drawCircle(x: number, y: number, radius: number) {
+    const c = this.circ;
+    c.x = x, c.y = y, c.radius = radius;
+    return this.drawShape(c);
+  }
+
+  override drawEllipse(x: number, y: number, width: number, height: number) {
+    const e = this.elip;
+    e.x = x, e.y = y, e.width = width, e.height = height;
+    return this.drawShape(e);
+  }
+
+  override drawRect(x: number, y: number, width: number, height: number) {
+    const r = this.rect;
+    r.x = x, r.y = y, r.width = width, r.height = height;
+    return this.drawShape(r);
+  }
+
+  override drawRoundedRect(x: number, y: number, width: number, height: number, radius: number) {
+    const r = this.rrec;
+    r.x = x, r.y = y, r.width = width, r.height = height, r.radius = radius;
+    return this.drawShape(r);
+  }
+
+  override drawPolygon(...path: Array<number> | Array<PIXI.IPointData>): this;
+  override drawPolygon(path: Array<number> | Array<PIXI.IPointData> | PIXI.Polygon): this;
+  override drawPolygon(...path: unknown[]): this {
+    const first = path[0];
+    if (first instanceof PIXI.Polygon) return this.polygon(first.points, first.points.length, first.closeStroke);
+    if (Array.isArray(first) && (!first.length || typeof first[0] === "number")) return this.polygon(first as number[]);
+    if (typeof first === "number") return this.polygon(path as number[]);
+    return super.drawPolygon(...(path as PIXI.IPointData[]));
+  }
+
+  // The open path, as Pixi keeps it (a style change or moveTo draws what is open and carries on from its
+  // last point; finishPoly draws it), in this.path instead of a new Polygon each time.
+  override startPoly() {
+    if (!this.pathOpen) {
+      this.pathOpen = true;
+      this.pathN = 0;
+      this.pathClosed = false;
+    } else if (this.pathN > 2) {
+      const n = this.pathN, path = this.path;
+      this.polygon(path, n, this.pathClosed);
+      path[0] = path[n - 2], path[1] = path[n - 1];
+      this.pathN = 2;
+      this.pathClosed = false;
+    }
+  }
+
+  override finishPoly() {
+    if (!this.pathOpen) return;
+    if (this.pathN > 2) {
+      this.polygon(this.path, this.pathN, this.pathClosed);
+      this.pathOpen = false;
+    }
+    this.pathN = 0;
+  }
+
+  override moveTo(x: number, y: number) {
+    this.startPoly();
+    this.path[0] = x, this.path[1] = y;
+    this.pathN = 2;
+    return this;
+  }
+
+  override lineTo(x: number, y: number) {
+    if (!this.pathOpen) this.moveTo(0, 0);
+    const n = this.pathN;
+    if (n >= 2 && this.path[n - 2] === x && this.path[n - 1] === y) return this;
+    if (n + 2 > this.path.length) {
+      const grown = new Float64Array(this.path.length * 2);
+      grown.set(this.path);
+      this.path = grown;
+    }
+    this.path[n] = x, this.path[n + 1] = y;
+    this.pathN = n + 2;
+    return this;
+  }
+
+  override closePath() {
+    if (this.pathOpen) {
+      this.pathClosed = true;
+      this.finishPoly();
+    }
+    return this;
+  }
+
+  override arc(): this {
+    throw new Error("RetainedGraphics: curves are not supported");
+  }
+  override arcTo(): this {
+    throw new Error("RetainedGraphics: curves are not supported");
+  }
+  override bezierCurveTo(): this {
+    throw new Error("RetainedGraphics: curves are not supported");
+  }
+  override quadraticCurveTo(): this {
+    throw new Error("RetainedGraphics: curves are not supported");
+  }
+
+  // Styles set field by field: Pixi's merge their options over a fresh defaults object each call.
+  override lineStyle(width: number, color?: PIXI.ColorSource, alpha?: number, alignment?: number, native?: boolean): this;
+  override lineStyle(options?: PIXI.ILineStyleOptions): this;
+  override lineStyle(options: number | PIXI.ILineStyleOptions | null = null, color: PIXI.ColorSource = 0, alpha?: number, alignment = 0.5, native = false): this {
+    if (options !== null && typeof options === "object") {
+      if (options.texture || options.matrix) throw new Error("RetainedGraphics: untextured, non-native shapes only");
+      return this.stroke(options.width ?? 0, options.color ?? 0, options.alpha, options.alignment ?? 0.5, options.native ?? false, options.cap ?? PIXI.LINE_CAP.BUTT, options.join ?? PIXI.LINE_JOIN.MITER, options.miterLimit ?? 10);
+    }
+    return this.stroke(options ?? 0, color, alpha, alignment, native, PIXI.LINE_CAP.BUTT, PIXI.LINE_JOIN.MITER, 10);
+  }
+
+  override lineTextureStyle(options?: PIXI.ILineStyleOptions) {
+    return this.lineStyle(options);
+  }
+
+  private stroke(width: number, color: PIXI.ColorSource, alpha: number | undefined, alignment: number, native: boolean, cap: PIXI.LINE_CAP, join: PIXI.LINE_JOIN, miterLimit: number) {
+    let c: number;
+    if (isRgb(color)) (c = color), (alpha ??= 1);
+    else {
+      const temp = PIXI.Color.shared.setValue(color);
+      c = temp.toNumber();
+      alpha ??= temp.alpha;
+    }
+    if (this.pathOpen) this.startPoly();
+    const l = (this as unknown as Internals)._lineStyle;
+    if (!(width > 0 && alpha > 0)) {
+      l.reset();
+      return this;
+    }
+    l.visible = true;
+    l.width = width, l.color = c, l.alpha = alpha, l.alignment = alignment, l.native = native;
+    l.cap = cap, l.join = join, l.miterLimit = miterLimit;
+    l.texture = PIXI.Texture.WHITE, (l.matrix = null as unknown as PIXI.Matrix);
+    return this;
+  }
+
+  override beginFill(color: PIXI.ColorSource = 0, alpha?: number) {
+    let c: number;
+    if (isRgb(color)) (c = color), (alpha ??= 1);
+    else {
+      const temp = PIXI.Color.shared.setValue(color);
+      c = temp.toNumber();
+      alpha ??= temp.alpha;
+    }
+    if (this.pathOpen) this.startPoly();
+    const f = (this as unknown as Internals)._fillStyle;
+    if (!(alpha > 0)) {
+      f.reset();
+      return this;
+    }
+    f.visible = true;
+    f.color = c, f.alpha = alpha;
+    f.texture = PIXI.Texture.WHITE, (f.matrix = null as unknown as PIXI.Matrix);
+    return this;
+  }
+
+  override beginTextureFill(options?: PIXI.IFillStyleOptions) {
+    if (options?.texture && options.texture !== PIXI.Texture.WHITE) throw new Error("RetainedGraphics: untextured, non-native shapes only");
+    if (options?.matrix) throw new Error("RetainedGraphics: untextured, non-native shapes only");
+    return this.beginFill(options?.color ?? 0xffffff, options?.alpha);
+  }
+
+  override endFill() {
+    this.finishPoly();
+    (this as unknown as Internals)._fillStyle.reset();
     return this;
   }
 
