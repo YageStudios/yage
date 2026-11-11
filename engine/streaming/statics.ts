@@ -579,27 +579,41 @@ export const silhouetteMesh = (over: PIXI.Container) => {
   return mesh;
 };
 
-/** A spec's rectangle's corners in the world. */
-const cornersOf = (s: StaticSpec): Point[] => {
+/** A spec's rectangle's corners in the world, into `out` as x0, y0, … x3, y3. */
+const cornersOf = (s: StaticSpec, out: Float64Array) => {
   const c = Math.cos(s.angle);
   const n = Math.sin(s.angle);
-  return [[0, 0], [s.w, 0], [s.w, s.h], [0, s.h]].map(([u, v]) => ({ x: s.x + u * c - v * n, y: s.y + u * n + v * c }));
+  out[0] = s.x;
+  out[1] = s.y;
+  out[2] = s.x + s.w * c;
+  out[3] = s.y + s.w * n;
+  out[4] = s.x + s.w * c - s.h * n;
+  out[5] = s.y + s.w * n + s.h * c;
+  out[6] = s.x - s.h * n;
+  out[7] = s.y + s.h * c;
 };
 
-/** Where the vertical line at `x` crosses a convex polygon: its lowest and highest y. */
-const spanAt = (poly: readonly Point[], x: number) => {
+/** Where the vertical line at `x` crosses a corners quad (cornersOf): its lowest y, then its highest, into `out`. */
+const spanAt = (poly: Float64Array, x: number, out: Float64Array) => {
   let lo = Infinity;
   let hi = -Infinity;
-  for (let i = 0; i < poly.length; i++) {
-    const a = poly[i];
-    const b = poly[(i + 1) % poly.length];
-    if ((a.x - x) * (b.x - x) > 0 || a.x === b.x) continue;
-    const y = a.y + ((x - a.x) / (b.x - a.x)) * (b.y - a.y);
+  for (let i = 0; i < 4; i++) {
+    const ax = poly[i * 2], ay = poly[i * 2 + 1];
+    const k = ((i + 1) % 4) * 2;
+    const bx = poly[k], by = poly[k + 1];
+    if ((ax - x) * (bx - x) > 0 || ax === bx) continue;
+    const y = ay + ((x - ax) / (bx - ax)) * (by - ay);
     lo = Math.min(lo, y);
     hi = Math.max(hi, y);
   }
-  return [lo, hi] as const;
+  out[0] = lo;
+  out[1] = hi;
 };
+
+/** behind's scratch: a restack compares many pairs a frame, so it allocates nothing. */
+const PA = new Float64Array(8), PB = new Float64Array(8), SA = new Float64Array(2), SB = new Float64Array(2);
+const minX = (p: Float64Array) => Math.min(p[0], p[2], p[4], p[6]);
+const maxX = (p: Float64Array) => Math.max(p[0], p[2], p[4], p[6]);
 
 /**
  * Whether `a`'s rectangle lies wholly up the screen of `b`'s where both span some x (so b's over
@@ -608,15 +622,15 @@ const spanAt = (poly: readonly Point[], x: number) => {
  * (they're convex), so the middle of that run settles it, at any angles.
  */
 export const behind = (a: StaticSpec, b: StaticSpec): boolean | null => {
-  const pa = cornersOf(a);
-  const pb = cornersOf(b);
-  const lo = Math.max(Math.min(...pa.map((p) => p.x)), Math.min(...pb.map((p) => p.x)));
-  const hi = Math.min(Math.max(...pa.map((p) => p.x)), Math.max(...pb.map((p) => p.x)));
+  cornersOf(a, PA);
+  cornersOf(b, PB);
+  const lo = Math.max(minX(PA), minX(PB));
+  const hi = Math.min(maxX(PA), maxX(PB));
   if (hi - lo < 1e-6) return null;
-  const [aLo, aHi] = spanAt(pa, (lo + hi) / 2);
-  const [bLo, bHi] = spanAt(pb, (lo + hi) / 2);
-  if (aHi <= bLo + 1e-6) return true;
-  if (bHi <= aLo + 1e-6) return false;
+  spanAt(PA, (lo + hi) / 2, SA);
+  spanAt(PB, (lo + hi) / 2, SB);
+  if (SA[1] <= SB[0] + 1e-6) return true;
+  if (SB[1] <= SA[0] + 1e-6) return false;
   return null;
 };
 
