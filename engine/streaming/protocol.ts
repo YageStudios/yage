@@ -26,12 +26,14 @@
  * Version 11 added Saved's shared state and pending posts, and Restore: in lockstep a checkpoint keeps
  * what every host holds alike from posts (ChunkModule.saveShared) and the posts still to land, and a
  * load gives them back before the first tick.
+ * Version 14 added Profile: where a host's ticks went over a window (its phases, systems and chunks).
  */
 
 import { spaceChunkKey, type ChunkAddress } from "./coord";
+import type { HostProfile } from "./profile";
 
 /** Wire format version. Bump on any layout change. */
-export const PROTOCOL_VERSION = 13;
+export const PROTOCOL_VERSION = 14;
 
 export enum Op {
   // client -> host
@@ -98,6 +100,8 @@ export enum Op {
   Surveyed = 36,
   /** client -> host: in lockstep, before the first tick, a checkpoint's shared state and the posts still to land here. Added in v11. */
   Restore = 37,
+  /** host -> client: where the host's ticks went over its last window (profile.ts), as JSON. Added in v14. */
+  Profile = 38,
 }
 
 /** Positions in snapshots are int16 fixed point: world units × POSITION_SCALE. */
@@ -717,6 +721,11 @@ export const encodeLog = (level: number, text: string) => {
   return new ByteWriter(utf8.byteLength + 4).u8(Op.Log).u8(level).raw(utf8).finish();
 };
 
+export const encodeProfile = (profile: HostProfile) => {
+  const utf8 = new TextEncoder().encode(JSON.stringify(profile));
+  return new ByteWriter(utf8.byteLength + 1).u8(Op.Profile).raw(utf8).finish();
+};
+
 /** Overlay header: op u8, pad u8, space u16, cx i32, cy i32, tick u32; then the game's bytes. */
 export const encodeOverlay = (cx: number, cy: number, tick: number, bytes: Uint8Array, space = 0) =>
   new ByteWriter(bytes.byteLength + 16).u8(Op.Overlay).u8(0).u16(space).i32(cx).i32(cy).u32(tick).raw(bytes).finish();
@@ -760,6 +769,7 @@ export type Message =
   | { op: Op.Locate; tick: number; entries: LocateEntry[] }
   | { op: Op.Static; space: number; cx: number; cy: number; bytes: Uint8Array }
   | { op: Op.Log; level: number; text: string }
+  | { op: Op.Profile; profile: HostProfile }
   | { op: Op.Ready; space: number; cx: number; cy: number; population: number }
   | ({ op: Op.Overlay } & OverlayMessage)
   | ({ op: Op.Exited } & ExitedMessage)
@@ -948,6 +958,8 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
       return { op, ...address(reader), bytes: reader.rest() };
     case Op.Log:
       return { op, level: reader.u8(), text: new TextDecoder().decode(reader.rest()) };
+    case Op.Profile:
+      return { op, profile: JSON.parse(new TextDecoder().decode(reader.rest())) as HostProfile };
     case Op.Ready:
       return { op, ...address(reader), population: reader.u32() };
     case Op.Overlay:

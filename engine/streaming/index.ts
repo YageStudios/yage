@@ -9,6 +9,7 @@ export * from "./transport";
 export * from "./rows";
 export * from "./host";
 export * from "./pool";
+export * from "./profile";
 export * from "./interp";
 export * from "./streamer";
 export * from "./hotset";

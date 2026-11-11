@@ -50,6 +50,7 @@ import {
   EMPTY_SLOT,
   encodeLocate,
   encodeLog,
+  encodeProfile,
   encodeOverlay,
   encodeReady,
   encodeStatic,
@@ -74,6 +75,7 @@ import {
   type Snapshot,
   type StatsEntry,
 } from "./protocol";
+import { HostProfiler } from "./profile";
 import { putRows, takeRows } from "./rows";
 import { portTransport, type ChunkTransport } from "./transport";
 
@@ -330,6 +332,8 @@ export class ChunkHost {
   private timer: ReturnType<typeof setTimeout> | null = null;
   tickCount = 0;
   lastBusyMs = 0;
+  /** Where ticks go (phases, systems, chunks); its windows go to the clients as Op.Profile. */
+  readonly profiler = new HostProfiler();
   /** Rows dropped because neither the destination nor the origin had room. */
   dropped = 0;
   /** Committed campaign tick (every host has completed it) and how far past it this host may run. */
@@ -946,7 +950,17 @@ export class ChunkHost {
   /** Runs one tick; returns false (doing nothing) while the campaign clock holds this host. */
   tick(): boolean {
     if (!this.canTick()) return false;
+    const profiler = this.profiler;
     const start = performance.now();
+    let at = start;
+    /** Ms since the last lap, charged to `phase`. */
+    const lap = (phase: string) => {
+      const now = performance.now();
+      const ms = now - at;
+      profiler.phase(phase, ms);
+      at = now;
+      return ms;
+    };
     const tick = this.tickCount++;
     const { warmEvery, tickRate } = this.module;
     const stats: StatsEntry[] = [];
@@ -959,6 +973,7 @@ export class ChunkHost {
       this.stamped.delete(tick);
       for (const { connection, bytes } of stamped ?? []) this.applyStamped(connection, bytes);
       this.applyPosts(tick);
+      lap("posts in");
     }
 
     for (const chunk of lockstep ? this.inOrder() : this.chunks.values()) {
@@ -969,35 +984,50 @@ export class ChunkHost {
       chunk.lastStep = tick;
       const ctx: StepContext = { tick, ticks, dt: ticks / tickRate, hot, space: chunk.space, cx: chunk.cx, cy: chunk.cy, lead: this.lead };
       if (this.shadow) ctx.shadow = true;
+      profiler.watch(chunk.world);
+      lap("between");
       this.applyInputs(chunk, ctx);
+      let ms = lap("inputs");
       this.module.step(chunk.world, ctx);
       this.touch(chunk.world);
+      ms += lap(hot ? "step hot" : "step warm");
       this.depart(chunk, ctx);
+      ms += lap("depart");
       if (lockstep) {
         // Drained either way: what a sealed chunk queued must not ride out on the next one's post.
         const bytes = this.module.post?.(chunk.world, ctx);
         this.touch(chunk.world);
         if (bytes && !this.sealed(chunk)) this.post(PostKind.Module, chunk.key, null, bytes);
+        ms += lap("post");
       }
+      profiler.chunk(chunk.key, chunk.space, chunk.cx, chunk.cy, ms, hot);
       stepped.push(chunk);
     }
+    lap("between");
     // Hand-offs run after every chunk has stepped, so an entity moves at most once per tick.
     for (const chunk of stepped) {
       this.handOff(chunk);
     }
+    lap("handOff");
     for (const chunk of stepped) {
       const bytes = this.module.stats?.(chunk.world);
       if (bytes) stats.push({ space: chunk.space, cx: chunk.cx, cy: chunk.cy, bytes });
     }
+    lap("stats");
 
     this.sendSnapshots(tick);
+    lap("snapshots");
     this.sendLocations(tick);
+    lap("locations");
     this.lastBusyMs = performance.now() - start;
+    profiler.tick(this.lastBusyMs);
     this.broadcast(encodeStats(tick, this.lastBusyMs, stats));
     if (lockstep) {
       for (const peer of this.peers.values()) peer.send(encodeDone(tick));
       this.running = -1;
     }
+    const window = profiler.take();
+    if (window) this.broadcast(encodeProfile(window));
     return true;
   }
 

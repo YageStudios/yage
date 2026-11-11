@@ -51,6 +51,7 @@ import {
   type StatsEntry,
   type TransferMessage,
 } from "./protocol";
+import type { HostProfile } from "./profile";
 import { portTransport, type ChunkTransport } from "./transport";
 
 export type ChunkHostHandle = {
@@ -65,6 +66,8 @@ export type ChunkHostHandle = {
   chunks: number;
   /** Protocol version from the host's Hello; null until it answers. */
   version: number | null;
+  /** Where the host's ticks went over its last profile window (Op.Profile); null before the first. */
+  profile: HostProfile | null;
 };
 
 /** A save's answer (ChunkPool.save): the chunks, the tick they were taken at the start of, and in lockstep the shared state and pending posts. */
@@ -190,7 +193,7 @@ export class ChunkPool {
 
   /** Adds a host and returns its index. */
   addHost(transport: ChunkTransport, kind: ChunkHostHandle["kind"]) {
-    const handle: ChunkHostHandle = { index: this.hosts.length, transport, kind, busyMs: 0, tick: -1, chunks: 0, version: null };
+    const handle: ChunkHostHandle = { index: this.hosts.length, transport, kind, busyMs: 0, tick: -1, chunks: 0, version: null, profile: null };
     this.hosts.push(handle);
     transport.onMessage((bytes) => this.receive(handle, bytes));
     // Agree on the protocol, then tell the host its index, before anything else.
@@ -738,6 +741,9 @@ export class ChunkPool {
         this.events.arrived?.(message.txn, message.count);
         break;
       }
+      case Op.Profile:
+        host.profile = message.profile;
+        break;
       case Op.Log:
         if (this.events.log) this.events.log(message.level, message.text, host.index);
         else console[message.level >= 2 ? "error" : message.level === 1 ? "warn" : "info"](`[chunk host ${host.index}]`, message.text);

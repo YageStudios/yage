@@ -1,0 +1,121 @@
+/**
+ * Where a chunk host's ticks go, in windows of wall time: its tick phases, every chunk system's
+ * runAll and the costliest chunks. ChunkHost sends each closed window to its clients (Op.Profile),
+ * so a page can see what its workers spend time on, as FrameProfile shows its own frames.
+ */
+import type { SystemImpl, World } from "minecs";
+
+export type HostProfile = {
+  /** Wall ms the window covered, ticks run in it, ms they took (sum and worst). */
+  ms: number;
+  ticks: number;
+  busy: number;
+  maxTick: number;
+  /** Chunk steps run hot and warm. */
+  hot: number;
+  warm: number;
+  /** Ms per tick phase (inputs, step, depart, post, handOff, stats, snapshots, locations…). */
+  phases: Record<string, number>;
+  /** [system, ms, calls], costliest first. */
+  systems: [string, number, number][];
+  /** [space, cx, cy, ms, steps], costliest first. */
+  chunks: [number, number, number, number, number][];
+};
+
+type Stat = { ms: number; calls: number };
+const ORIGINAL = Symbol("HostProfiler.runAll");
+type Wrapped = SystemImpl & { [ORIGINAL]?: SystemImpl["runAll"] };
+
+export class HostProfiler {
+  private readonly wrapped = new WeakSet<World>();
+  private readonly systems = new Map<string, Stat>();
+  private readonly chunks = new Map<number, [number, number, number, number, number]>();
+  private phases: Record<string, number> = {};
+  private start: number;
+  private ticks = 0;
+  private busy = 0;
+  private maxTick = 0;
+  private hot = 0;
+  private warm = 0;
+
+  constructor(
+    public windowMs = 2000,
+    readonly topChunks = 12,
+    private readonly now = () => performance.now(),
+  ) {
+    this.start = now();
+  }
+
+  /** Times every runAll of the world's systems from now on (once per world). */
+  watch(world: World) {
+    if (this.wrapped.has(world)) return;
+    this.wrapped.add(world);
+    for (const system of world.systems as Wrapped[]) {
+      if (system[ORIGINAL]) continue;
+      const name = system.constructor.name;
+      const stat = this.systems.get(name) ?? { ms: 0, calls: 0 };
+      this.systems.set(name, stat);
+      const runAll = (system[ORIGINAL] = system.runAll);
+      system.runAll = (w: World) => {
+        const t = this.now();
+        try {
+          return runAll.call(system, w);
+        } finally {
+          stat.ms += this.now() - t;
+          stat.calls++;
+        }
+      };
+    }
+  }
+
+  phase(name: string, ms: number) {
+    this.phases[name] = (this.phases[name] ?? 0) + ms;
+  }
+
+  /** A chunk's step, all its phases together. */
+  chunk(key: number, space: number, cx: number, cy: number, ms: number, hot: boolean) {
+    if (hot) this.hot++;
+    else this.warm++;
+    const entry = this.chunks.get(key);
+    if (entry) {
+      entry[3] += ms;
+      entry[4]++;
+    } else this.chunks.set(key, [space, cx, cy, ms, 1]);
+  }
+
+  tick(ms: number) {
+    this.ticks++;
+    this.busy += ms;
+    this.maxTick = Math.max(this.maxTick, ms);
+  }
+
+  /** The window once windowMs has passed since it opened (opening the next), else null. */
+  take(): HostProfile | null {
+    const now = this.now();
+    if (now - this.start < this.windowMs) return null;
+    const round = (x: number) => Math.round(x * 100) / 100;
+    const profile: HostProfile = {
+      ms: round(now - this.start),
+      ticks: this.ticks,
+      busy: round(this.busy),
+      maxTick: round(this.maxTick),
+      hot: this.hot,
+      warm: this.warm,
+      phases: Object.fromEntries(Object.entries(this.phases).map(([k, v]) => [k, round(v)])),
+      systems: [...this.systems]
+        .filter(([, s]) => s.calls)
+        .map(([name, s]): [string, number, number] => [name, round(s.ms), s.calls])
+        .sort((a, b) => b[1] - a[1]),
+      chunks: [...this.chunks.values()]
+        .sort((a, b) => b[3] - a[3])
+        .slice(0, this.topChunks)
+        .map(([space, cx, cy, ms, steps]) => [space, cx, cy, round(ms), steps]),
+    };
+    for (const stat of this.systems.values()) stat.ms = stat.calls = 0;
+    this.chunks.clear();
+    this.phases = {};
+    this.start = now;
+    this.ticks = this.busy = this.maxTick = this.hot = this.warm = 0;
+    return profile;
+  }
+}
