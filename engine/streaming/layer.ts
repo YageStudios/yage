@@ -1723,6 +1723,13 @@ export class ChunkScene {
   /** Their far-off chunks' pictures, with `farBake` (else null), where the static instances stack. */
   readonly far: FarBake | null;
   readonly views = new Map<number, ChunkView>();
+  /**
+   * The chunk corner nearest the view's middle (world units), kept by `update`: what `anchor` draws about.
+   * A world far from 0,0 (a frame window hundreds of millions of units out) is drawn exactly only relative
+   * to a point near the camera, since the GPU's floats snap anything that far out to tens of units.
+   */
+  readonly origin = { x: 0, y: 0 };
+  private readonly shift = new PIXI.Matrix();
   /** What `place` draws, and the chunk whose layer draws it (-1 none). */
   private placedGid = -1;
   private placedKey = -1;
@@ -2063,6 +2070,8 @@ export class ChunkScene {
   update(view: { minX: number; minY: number; maxX: number; maxY: number }, now = performance.now(), far?: { zoom: number; renderer: PIXI.Renderer }) {
     if (this.far && far) this.far.update(far.renderer, far.zoom, view, now);
     const size = this.options.chunkSize;
+    this.origin.x = Math.floor((view.minX + view.maxX) / 2 / size) * size;
+    this.origin.y = Math.floor((view.minY + view.maxY) / 2 / size) * size;
     this.entities.setTime(now / 1000);
     let drawn = 0;
     const sparse = !!far && !!this.options.sparse && far.zoom < this.options.sparse.below;
@@ -2095,6 +2104,16 @@ export class ChunkScene {
     }
     this.statics.cull(view);
     return drawn;
+  }
+
+  /**
+   * Has `g` (just cleared: `clear` drops it) take what it draws next in world units and keep it relative to
+   * `origin`, where it sits: exact however far out the world is. Graphics only; it holds until the next clear.
+   */
+  anchor<T extends PIXI.Graphics>(g: T): T {
+    g.position.set(this.origin.x, this.origin.y);
+    this.shift.set(1, 0, 0, 1, -this.origin.x, -this.origin.y);
+    return g.setMatrix(this.shift.clone());
   }
 
   destroy() {
