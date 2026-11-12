@@ -18,6 +18,7 @@ import { glowUniforms, MAX_GLOW_RAMP, MAX_GLOWS, MAX_PALETTE, paletteArray, type
 import { CHUNK_COORD_MAX, CHUNK_COORD_MIN, chunkKey } from "./coord";
 import { SnapshotPair } from "./interp";
 import { Facings } from "./facing";
+import { U32Index } from "../utils/u32-index";
 import { EMPTY_SLOT, POSITION_SCALE, type Snapshot } from "./protocol";
 import { FarBake, type FarBakeOptions } from "./far";
 import { StaticSet, tintTree, type StaticSpec } from "./statics";
@@ -1098,7 +1099,10 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
   private posedTurn = 0;
   private posedLook: LookKind = LOOK.Front;
   /** Entities held in a pose by gid (`holdPose`), any number at once. */
-  private held = new Map<number, { pose: PoseKind; turn: number; look: LookKind }>();
+  private readonly held = new U32Index(8);
+  private heldPose = new Uint8Array(8);
+  private heldTurn = new Float64Array(8);
+  private heldLook = new Uint8Array(8);
   /** A pose call changed what writePoses would write (written at the next interpolate/render/read, once per frame however many calls). */
   private posesDirty = false;
   /**
@@ -1109,7 +1113,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
    * slotOf's answers for the drawn snapshot: the first few gids asked (`gids`/`at`, `n` of them), then
    * the whole snapshot indexed (`found`, `all`). Arrays, not a map cleared each snapshot: a cleared map makes a new table.
    */
-  private readonly slots = { snapshot: null as Snapshot | null, version: -1, gids: new Float64Array(INDEX_AFTER), at: new Int32Array(INDEX_AFTER), n: 0, found: new Map<number, number>(), all: false };
+  private readonly slots = { snapshot: null as Snapshot | null, version: -1, gids: new Float64Array(INDEX_AFTER), at: new Int32Array(INDEX_AFTER), n: 0, found: new U32Index(128), foundAt: new Int32Array(128), all: false };
   private placedX = 0;
   private placedY = 0;
   /** False: the placed entity is drawn by another layer (its copy here is hidden). */
@@ -1443,9 +1447,18 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
    * its own beat). Presentation only. `poseEntity`'s one entity wins where both name the same gid.
    */
   holdPose(gid: number, pose: PoseKind, turn = 0, look: LookKind = LOOK.Front, drawn?: boolean) {
-    const was = this.held.get(gid);
-    if (was && was.pose === pose && was.turn === turn && was.look === look) return;
-    this.held.set(gid, { pose, turn, look });
+    const held = this.held;
+    const row = held.add(gid);
+    if (!held.added && this.heldPose[row] === pose && this.heldTurn[row] === turn && this.heldLook[row] === look) return;
+    if (row >= this.heldPose.length) {
+      const size = this.heldPose.length * 2;
+      const p = new Uint8Array(size), t = new Float64Array(size), l = new Uint8Array(size);
+      p.set(this.heldPose), t.set(this.heldTurn), l.set(this.heldLook);
+      this.heldPose = p, this.heldTurn = t, this.heldLook = l;
+    }
+    this.heldPose[row] = pose;
+    this.heldTurn[row] = turn;
+    this.heldLook[row] = look;
     if (drawn ?? this.draws(gid)) this.posesDirty = true;
   }
 
@@ -1459,7 +1472,19 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
 
   /** Lets an entity `holdPose` held go. */
   releasePose(gid: number, drawn?: boolean) {
-    if (this.held.delete(gid) && (drawn ?? this.draws(gid))) this.posesDirty = true;
+    const held = this.held;
+    const row = held.get(gid);
+    if (row < 0) return;
+    // The last row moves into this one; the rest stay where they are.
+    const last = held.count - 1;
+    if (row !== last) {
+      held.keys[row] = held.keys[last];
+      this.heldPose[row] = this.heldPose[last];
+      this.heldTurn[row] = this.heldTurn[last];
+      this.heldLook[row] = this.heldLook[last];
+    }
+    held.reindex(last);
+    if (drawn ?? this.draws(gid)) this.posesDirty = true;
   }
 
   /**
@@ -1478,7 +1503,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       if (slots.all) slots.found.clear();
       slots.all = false;
     }
-    if (slots.all) return slots.found.get(gid) ?? -1;
+    if (slots.all) return this.foundSlot(gid);
     for (let k = 0; k < slots.n; k++) if (slots.gids[k] === gid) return slots.at[k];
     if (slots.n < INDEX_AFTER) {
       const slot = slotFrom(snapshot, gid, 0);
@@ -1487,9 +1512,20 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       return slot;
     }
     // Many asked of this snapshot: index it whole, the first slot of each gid winning.
-    for (let i = snapshot.count - 1; i >= 0; i--) slots.found.set(snapshot.gid[i], i);
+    // The first slot of each gid wins: later slots of a gid already indexed are skipped.
+    const found = slots.found;
+    if (slots.foundAt.length < snapshot.count) slots.foundAt = new Int32Array(snapshot.count * 2);
+    for (let i = 0; i < snapshot.count; i++) {
+      const row = found.add(snapshot.gid[i]);
+      if (found.added) slots.foundAt[row] = i;
+    }
     slots.all = true;
-    return slots.found.get(gid) ?? -1;
+    return this.foundSlot(gid);
+  }
+
+  private foundSlot(gid: number) {
+    const row = this.slots.found.get(gid);
+    return row < 0 ? -1 : this.slots.foundAt[row];
   }
 
   /** Whether this layer draws entity `gid`: in its snapshot, or the placed entity carried past it. */
@@ -1552,9 +1588,15 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       this.lookData[p.slot] = p.look ?? LOOK.Front;
     }
     const snapshot = this.pair.current;
-    if (this.held.size && snapshot) {
-      this.writingCount = count;
-      this.held.forEach(this.writeHeld);
+    if (this.held.count && snapshot) {
+      const held = this.held;
+      for (let row = 0; row < held.count; row++) {
+        const slot = this.slotOf(held.keys[row]);
+        if (slot < 0 || slot >= count) continue;
+        this.poseData[slot * 2] = this.heldPose[row];
+        this.poseData[slot * 2 + 1] = this.heldTurn[row];
+        this.lookData[slot] = this.heldLook[row];
+      }
     }
     if (this.posedGid >= 0 && snapshot) {
       let slot = this.slotOf(this.posedGid);
@@ -1570,15 +1612,6 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     this.poseBuffer.update(this.poseView);
     this.lookBuffer.update(this.lookView);
   }
-  /** writePoses' instance count, for `writeHeld` (bound once: a loop over the map made an iterator a write). */
-  private writingCount = 0;
-  private readonly writeHeld = (held: { pose: PoseKind; turn: number; look: LookKind }, gid: number) => {
-    const slot = this.slotOf(gid);
-    if (slot < 0 || slot >= this.writingCount) return;
-    this.poseData[slot * 2] = held.pose;
-    this.poseData[slot * 2 + 1] = held.turn;
-    this.lookData[slot] = held.look;
-  };
   /** What writePoses uploads: the pose and look data's first `count`, kept while the arrays and count hold (as `prevViews`). */
   private poseView = new Float32Array(0);
   private lookView = new Uint8Array(0);
@@ -1909,7 +1942,11 @@ export class ChunkScene {
    * neighbours (a hand-off goes next door), the whole scene only when none has it. Gids not asked
    * after for a while are forgotten.
    */
-  private readonly tracked = new Map<number, { at: { cx: number; cy: number }[]; n: number; asked: number }>();
+  /** By gid (typed rows: a Map keyed by a large gid boxed it each ask): where it was found (`trackedAt[row]`, the first `trackedN[row]`) and when last asked. */
+  private readonly tracked = new U32Index(64);
+  private readonly trackedAt: { cx: number; cy: number }[][] = [];
+  private trackedN = new Int32Array(64);
+  private trackedAsked = new Float64Array(64);
   private asks = 0;
   private readonly entities: LayerKind;
   private readonly propKinds: (LayerKind | null)[];
@@ -2166,33 +2203,58 @@ export class ChunkScene {
     this.ownerCount = 0;
     if (gid < 0) return;
     const asked = ++this.asks;
-    if (asked % FORGET_ASKS === 0) for (const [g, t] of this.tracked) if (asked - t.asked > FORGET_ASKS) this.tracked.delete(g);
-    const entry = this.tracked.get(gid);
+    if (asked % FORGET_ASKS === 0) this.forgetTracked(asked);
+    const tracked = this.tracked;
+    const row = tracked.add(gid);
+    if (row >= this.trackedN.length) {
+      const n = new Int32Array(this.trackedN.length * 2), a = new Float64Array(this.trackedN.length * 2);
+      n.set(this.trackedN), a.set(this.trackedAsked);
+      this.trackedN = n, this.trackedAsked = a;
+    }
+    if (tracked.added) this.trackedN[row] = 0;
+    const at = this.trackedAt[row] ?? (this.trackedAt[row] = []);
     const views = this.viewList;
-    if (entry?.n) {
+    const known = this.trackedN[row];
+    if (known) {
       // The views next door to (or at) where it was last found; views are in creation order, the order owners go in.
       for (let i = 0; i < views.length; i++) {
         const view = views[i];
-        for (let k = 0; k < entry.n; k++) {
-          const known = entry.at[k];
-          if (Math.abs(view.cx - known.cx) > 1 || Math.abs(view.cy - known.cy) > 1) continue;
+        for (let k = 0; k < known; k++) {
+          const was = at[k];
+          if (Math.abs(view.cx - was.cx) > 1 || Math.abs(view.cy - was.cy) > 1) continue;
           this.owner(gid, view);
           break;
         }
       }
     }
     if (!this.ownerCount) for (let i = 0; i < views.length; i++) this.owner(gid, views[i]);
-    const at = entry ? entry.at : [];
     for (let i = 0; i < this.ownerCount; i++) {
       const view = this.ownerViews[i]!;
       if (i === at.length) at.push({ cx: 0, cy: 0 });
       at[i].cx = view.cx;
       at[i].cy = view.cy;
     }
-    if (entry) {
-      entry.n = this.ownerCount;
-      entry.asked = asked;
-    } else this.tracked.set(gid, { at, n: this.ownerCount, asked });
+    this.trackedN[row] = this.ownerCount;
+    this.trackedAsked[row] = asked;
+  }
+
+  /** Drops the gids not asked after in FORGET_ASKS asks: the rows left compacted in order (their `at` lists move with them). */
+  private forgetTracked(asked: number) {
+    const tracked = this.tracked, keys = tracked.keys, n = tracked.count, lists = this.trackedAt;
+    let kept = 0;
+    for (let row = 0; row < n; row++) {
+      if (asked - this.trackedAsked[row] > FORGET_ASKS) continue;
+      if (kept !== row) {
+        keys[kept] = keys[row];
+        this.trackedN[kept] = this.trackedN[row];
+        this.trackedAsked[kept] = this.trackedAsked[row];
+        const list = lists[kept];
+        lists[kept] = lists[row];
+        lists[row] = list;
+      }
+      kept++;
+    }
+    if (kept !== n) tracked.reindex(kept);
   }
 
   private owner(gid: number, view: ChunkView) {

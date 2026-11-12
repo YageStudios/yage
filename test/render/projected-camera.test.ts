@@ -183,6 +183,9 @@ it("carries the rebased camera through shadow/light offscreen passes and restore
       bind: () => r.projection.projectionMatrix.copyFrom(base),
       clear: vi.fn(),
     },
+    // renderInto clears the framebuffer itself (window-light clearTarget), against the screen's size.
+    screen: source,
+    framebuffer: { clear: vi.fn() },
   });
   const uniforms = { globals: {} };
   r.shader.shader = { uniforms } as never;

@@ -24,7 +24,7 @@
  * does. Other in-place changes are not seen (a light's tint, until it moves on enough): from that far they don't show.
  */
 import * as PIXI from "pixi.js";
-import { withinFrame } from "../game/FrameBudget";
+import { frameUs, withinFrameUs } from "../game/FrameBudget";
 import { depthMesh, SILHOUETTES } from "./statics";
 import type { Rect } from "./vector";
 import { chunkKey, chunkX, chunkY } from "./coord";
@@ -277,14 +277,15 @@ export class FarBake {
     wanted.sort((a, b) => missing(a) - missing(b) || this.distance(a) - this.distance(b));
     // Shared with the frame's other deferrable work; with nothing left, a bake waits for the frame's
     // one floor (FrameBudget.frameFloor) rather than always taking a picture's worth.
-    withinFrame(this.options.budget ?? 4, (allowed) => {
-      if (allowed <= 0) return;
+    withinFrameUs(frameUs(this.options.budget ?? 4), (allowedUs) => {
+      if (allowedUs <= 0) return;
+      const allowed = allowedUs / 1000;
       const started = performance.now();
       for (const key of wanted) {
         if (key !== wanted[0] && performance.now() - started >= allowed) break;
         this.bake(renderer, key, now);
       }
-    }, "far-bake", 1e-3);
+    }, "far-bake", 1);
     return true;
   }
 

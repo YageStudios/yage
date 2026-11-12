@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { beginFrame, endFrame, FRAME_TARGET_MS, frameAllowance, frameBuildIdleMs, frameFloor, frameQuiet, frameSpent, frameStats, frameTarget, LOADING_TARGET_MS, resetFrameBudget, setFrameLoading, setFrameTarget, SPARE_AFTER_FRAMES, withinFrame, withinSpare } from "../../engine/game/FrameBudget";
+import { beginFrame, endFrame, FRAME_TARGET_MS, frameAllowance, frameBuildIdleMs, frameFloor, frameQuiet, frameSpent, frameStats, frameTarget, LOADING_TARGET_MS, resetFrameBudget, setFrameLoading, setFrameTarget, SPARE_AFTER_FRAMES, withinFrameUs, withinSpare } from "../../engine/game/FrameBudget";
 
 describe("FrameBudget", () => {
   afterEach(() => { resetFrameBudget(); vi.restoreAllMocks(); });
@@ -140,7 +140,7 @@ describe("FrameBudget", () => {
     try {
       for (let i = 0; i < 10; i++) {
         beginFrame(i * 16);
-        withinFrame(4, () => { clock += i === 9 ? 3 : 1; }, "ground");
+        withinFrameUs(4000, () => { clock += i === 9 ? 3 : 1; }, "ground");
         endFrame(i * 16 + 5);
       }
       beginFrame(160);

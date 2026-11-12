@@ -12,7 +12,8 @@
 import { chunkX, chunkY, keySpace, spaceChunkKey } from "./coord";
 import {
   decodeMessage,
-  decodeOverlayInto,
+  lendOverlayInto,
+  LentOverlay,
   decodeSnapshotInto,
   returnTransfer,
   TRANSFER_HEAD,
@@ -56,7 +57,6 @@ import {
   type DepartMessage,
   type ExitedMessage,
   type LocateEntry,
-  type OverlayMessage,
   type RouteEntry,
   type SaveAddress,
   type PendingPost,
@@ -104,8 +104,8 @@ export type ChunkState = {
 export type ChunkPoolEvents = {
   /** The pool reuses `snapshot` for the chunk's next one: it is the chunk's only until the call returns (copySnapshot keeps one; SnapshotPair copies). */
   snapshot?: (snapshot: Snapshot, host: number) => void;
-  /** Game-defined bytes that came with a hot chunk's snapshot (ChunkModule.overlay). The pool reuses `overlay` for the next one (its `bytes` are the listener's to keep). */
-  overlay?: (overlay: OverlayMessage, host: number) => void;
+  /** Game-defined bytes that came with a hot chunk's snapshot (ChunkModule.overlay). The pool reuses `overlay` for the next one: its `data`/`at`/`size` are good for the call, its `bytes` (made on first use) the listener's to keep. */
+  overlay?: (overlay: LentOverlay, host: number) => void;
   /** `entries` (and their bytes) are the pool's, reused for the next Stats message: copy what is kept. */
   stats?: (entries: StatsEntry[], host: number, tick: number) => void;
   /** A tracked or controlled entity as `host` found it after stepping `tick` (the pool reuses `entry`: copy what is kept). */
@@ -168,7 +168,7 @@ export class ChunkPool {
   /** Stats and Locate messages, read into objects reused message after message. */
   private readonly reports = new HostReportReader();
   /** The Overlay message last received, lent to the overlay listener. */
-  private readonly overlayIn: OverlayMessage = { space: 0, cx: 0, cy: 0, tick: 0, bytes: new Uint8Array(0) };
+  private readonly overlayIn = new LentOverlay();
 
   private decodedAt(space: number, cx: number, cy: number) {
     const decoded = this.decoded;
@@ -721,8 +721,8 @@ export class ChunkPool {
       return;
     }
     if (op === Op.Overlay) {
-      // The game's bytes are copied out: a listener may keep them past the lent buffer.
-      this.events.overlay?.(decodeOverlayInto(buffer, this.overlayIn, offset, length, true), host.index);
+      // Lent in place: a listener that keeps the game's bytes copies them (LentOverlay.bytes copies on first use).
+      if (this.events.overlay) this.events.overlay(lendOverlayInto(buffer, this.overlayIn, offset, length, true), host.index);
       return;
     }
     this.receive(host, offset === 0 && length === buffer.byteLength ? buffer : buffer.slice(offset, offset + length));
@@ -768,8 +768,7 @@ export class ChunkPool {
       return;
     }
     if (bytes[0] === Op.Overlay) {
-      const overlay = decodeOverlayInto(bytes, this.overlayIn);
-      this.events.overlay?.(overlay, host.index);
+      if (this.events.overlay) this.events.overlay(lendOverlayInto(bytes, this.overlayIn), host.index);
       return;
     }
     if (bytes[0] === Op.Transfer && bytes.byteLength >= TRANSFER_HEAD) {

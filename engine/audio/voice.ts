@@ -281,7 +281,13 @@ export class Voice {
   setTrim(value: number): void { this._trim = nonnegative(value, "preset gain"); this._gain.gain.value = this._level * this._trim; }
   /** Deterministic when a playback seed is supplied. */
   random(min = 0, max = 1): number { return min + this._random() * (max - min); }
-  hold(): this { if (!this._stopped) this._live = true; return this; }
+  hold(): this {
+    if (this._stopped) return this;
+    this._live = true;
+    // Held, it outlives its sources: each lets its nodes go as it ends (those already scheduled too).
+    for (let i = 0; i < this._owned.length; i++) this._owned[i].source!.onended = this._owned[i].ended;
+    return this;
+  }
   onStop(fn: Cleanup): this { if (this._stopped) fn(); else this._cleanups.push(fn); return this; }
   _track(t: number): void {
     this._dryUntil = Math.max(this._dryUntil, t);
@@ -330,7 +336,7 @@ export class Voice {
     try { tail.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ }
     tail.connect(dest); this._bus = dest;
   }
-  /** Track a custom graph too; onended releases nodes while loops keep playing. Null/undefined nodes are skipped. */
+  /** Track a custom graph too; on a held voice onended releases nodes while loops keep playing (others let them go when they stop). Null/undefined nodes are skipped. */
   own(source: AudioScheduledSourceNode, a?: AudioNode | null, b?: AudioNode | null, c?: AudioNode | null, d?: AudioNode | null, e?: AudioNode | null, f?: AudioNode | null): void {
     const rec = this._record(source), nodes = rec.nodes;
     if (a) nodes.push(a); if (b) nodes.push(b); if (c) nodes.push(c);
@@ -345,7 +351,9 @@ export class Voice {
   private _record(source: AudioScheduledSourceNode): OwnedSource {
     const rec = OWNED_FREE.pop() ?? new OwnedSource();
     rec.voice = this; rec.source = source; rec.slot = this._owned.length;
-    this._owned.push(rec); source.onended = rec.ended;
+    // Only a held voice hears its sources end: any other stops at `until` and lets them all go then
+    // (_stop), and each source's ended event was an Event the browser made for nothing.
+    this._owned.push(rec); if (this._live) source.onended = rec.ended;
     return rec;
   }
   /** `rec`'s source has ended: it and the nodes it was owned with are disconnected and let go. */

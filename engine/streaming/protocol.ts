@@ -27,13 +27,14 @@
  * what every host holds alike from posts (ChunkModule.saveShared) and the posts still to land, and a
  * load gives them back before the first tick.
  * Version 14 added Profile: where a host's ticks went over a window (its phases, systems and chunks).
+ * Version 15 made Profile binary (profile.ts writeTotals), written by the host into a reused writer.
  */
 
 import { spaceChunkKey, type ChunkAddress } from "./coord";
-import type { HostProfile } from "./profile";
+import { readHostProfile, writeHostProfile, type HostProfile } from "./profile";
 
 /** Wire format version. Bump on any layout change. */
-export const PROTOCOL_VERSION = 14;
+export const PROTOCOL_VERSION = 15;
 
 export enum Op {
   // client -> host
@@ -970,7 +971,13 @@ export const encodeStats = (tick: number, busyMs: number, entries: readonly Stat
 
 /** encodeStats's message written on to `writer` (returned): a sender that keeps a writer allocates nothing. */
 export const encodeStatsInto = (writer: ByteWriter, tick: number, busyMs: number, entries: readonly StatsEntry[], count = entries.length) => {
-  writer.u8(Op.Stats).u32(tick).f32(busyMs).u32(count);
+  STATS_BUSY[0] = busyMs;
+  return encodeStatsAt(writer, tick, STATS_BUSY, entries, count);
+};
+const STATS_BUSY = new Float64Array(1);
+/** encodeStatsInto with the busy ms in busy[0] (a double argument would be boxed, every tick). */
+export const encodeStatsAt = (writer: ByteWriter, tick: number, busy: Float64Array, entries: readonly StatsEntry[], count = entries.length) => {
+  writer.u8(Op.Stats).u32(tick).f32(busy[0]).u32(count);
   for (let i = 0; i < count; i++) {
     const entry = entries[i];
     writer.u16(entry.space ?? 0).i32(entry.cx).i32(entry.cy).u16(entry.bytes.byteLength).raw(entry.bytes);
@@ -1001,10 +1008,7 @@ export const encodeLog = (level: number, text: string) => {
   return new ByteWriter(utf8.byteLength + 4).u8(Op.Log).u8(level).raw(utf8).finish();
 };
 
-export const encodeProfile = (profile: HostProfile) => {
-  const utf8 = new TextEncoder().encode(JSON.stringify(profile));
-  return new ByteWriter(utf8.byteLength + 1).u8(Op.Profile).raw(utf8).finish();
-};
+export const encodeProfile = (profile: HostProfile) => writeHostProfile(new ByteWriter(256).u8(Op.Profile), profile).finish();
 
 /** Overlay header: op u8, pad u8, space u16, cx i32, cy i32, tick u32; then the game's bytes. */
 export const encodeOverlay = (cx: number, cy: number, tick: number, bytes: Uint8Array, space = 0) => {
@@ -1026,6 +1030,42 @@ export const encodeOverlayInto = (out: Uint8Array, cx: number, cy: number, tick:
 };
 
 export type OverlayMessage = { space: number; cx: number; cy: number; tick: number; bytes: Uint8Array };
+
+/**
+ * An Overlay message as the pool lends it to its listener: the game's bytes in place, `size` bytes
+ * of `data` from `at` (good only for the call: copy what is kept), and `bytes`, made on first use
+ * (a copy when the message is lent, else a view onto it), for listeners that keep them whole.
+ */
+export class LentOverlay implements OverlayMessage {
+  space = 0;
+  cx = 0;
+  cy = 0;
+  tick = 0;
+  data: Uint8Array = new Uint8Array(0);
+  at = 0;
+  size = 0;
+  /** Whether `data` is rewritten after the call (bytes must be a copy). */
+  lent = false;
+  private made: Uint8Array | null = null;
+  get bytes(): Uint8Array {
+    return (this.made ??= this.lent ? this.data.slice(this.at, this.at + this.size) : this.data.subarray(this.at, this.at + this.size));
+  }
+}
+
+/** Reads an Overlay message (`length` bytes of `input` from `base`) into `into` without copying or viewing its bytes. */
+export const lendOverlayInto = (input: Uint8Array, into: LentOverlay, base = 0, length = input.byteLength - base, lent = false): LentOverlay => {
+  if (length < 16) throw new RangeError("Truncated overlay message");
+  into.space = u16At(input, base + 2);
+  into.cx = i32At(input, base + 4);
+  into.cy = i32At(input, base + 8);
+  into.tick = u32At(input, base + 12);
+  into.data = input;
+  into.at = base + 16;
+  into.size = length - 16;
+  into.lent = lent;
+  (into as unknown as { made: Uint8Array | null }).made = null;
+  return into;
+};
 
 /**
  * Reads an Overlay message (`length` bytes of `input` from `base`) into `into`, as decodeMessage would
@@ -1287,7 +1327,7 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
     case Op.Log:
       return { op, level: reader.u8(), text: UTF8.decode(reader.rest()) };
     case Op.Profile:
-      return { op, profile: JSON.parse(UTF8.decode(reader.rest())) as HostProfile };
+      return { op, profile: readHostProfile(reader) };
     case Op.Ready:
       address(reader);
       return { op, space: atSpace, cx: atCx, cy: atCy, population: reader.u32() };

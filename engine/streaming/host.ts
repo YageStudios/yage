@@ -58,11 +58,10 @@ import {
   EMPTY_SLOT,
   encodeLocate,
   encodeLog,
-  encodeProfile,
   encodeOverlayInto,
   encodeReady,
   encodeStatic,
-  encodeStatsInto,
+  encodeStatsAt,
   encodeExited,
   encodeSurveyed,
   encodeTransfer,
@@ -959,6 +958,8 @@ export class ChunkHost {
   }
   /** tick's Stats message, written here each tick. */
   private readonly statsWriter = new ByteWriter(1024);
+  /** tick's Profile message, written here when a window closes. */
+  private readonly profileWriter = new ByteWriter(1024);
 
   private log(level: number, text: string) {
     this.broadcast(encodeLog(level, text));
@@ -1024,7 +1025,10 @@ export class ChunkHost {
 
   private addChunk(space: number, cx: number, cy: number, world: World) {
     const key = spaceChunkKey(space, cx, cy);
-    const chunk: Chunk = { key, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, wireTick: -1, wire: null, wireLength: 0, overlay: null, overlayLength: 0 };
+    // `key` starts null and is set after: a field made from a number holds it unboxed, and every use
+    // (Map lookups, calls) boxes it again; this way it keeps the key's one heap number (keys pass 2^31).
+    const chunk: Chunk = { key: null as unknown as number, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, wireTick: -1, wire: null, wireLength: 0, overlay: null, overlayLength: 0 };
+    chunk.key = key;
     this.chunks.set(key, chunk);
     this.chunkOf.set(world, chunk);
     this.ordered = this.listed = null;
@@ -1163,15 +1167,14 @@ export class ChunkHost {
     this.lastBusyMs = performance.now() - start;
     profiler.busyMs[0] = this.lastBusyMs;
     profiler.ticked();
-    this.broadcastWritten(encodeStatsInto(this.statsWriter.reset(), tick, this.lastBusyMs, stats, statsCount));
+    this.broadcastWritten(encodeStatsAt(this.statsWriter.reset(), tick, profiler.busyMs, stats, statsCount));
     if (lockstep) {
       // Written once, then copied into each link's batch (sendBytes).
       const done = encodeDoneInto(this.postWriter.reset(), tick);
       for (let i = 0; i < this.peerLinks.length; i++) sendBytes(this.peerLinks[i], done.written, done.offset);
       this.running = -1;
     }
-    const window = profiler.take();
-    if (window) this.broadcast(encodeProfile(window));
+    if (profiler.takeInto(this.profileWriter.reset())) this.broadcastWritten(this.profileWriter);
     return true;
   }
 

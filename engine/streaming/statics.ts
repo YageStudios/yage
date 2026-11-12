@@ -26,7 +26,7 @@
  * one, the threshold's, so a sprite going through goes behind it all at once, not cut slantwise by a turned wall.
  */
 import * as PIXI from "pixi.js";
-import { withinFrame } from "../game/FrameBudget";
+import { FRAME_US_MAX, frameUs, withinFrameUs } from "../game/FrameBudget";
 import type { FarBake } from "./far";
 import type { ShadowPass } from "./shadow-pass";
 import { rotatedBounds, type Point, type Rect, type VectorMesh } from "./vector";
@@ -126,12 +126,52 @@ const EMISSIVE = new WeakSet<PIXI.DisplayObject>();
 /** Marks what gives light (a lit window, neon, a lamp's glow): the scene's tint never dims it or what it holds. */
 export const emissive = <T extends PIXI.DisplayObject>(object: T) => (EMISSIVE.add(object), object);
 
+/** A Pixi Color's fields tintTree writes (Pixi 7's own: `_value`, `_components`, `_int`). */
+type ColorFields = { _value: unknown; _components: Float32Array; _int: number; toLittleEndianNumber(): number };
+/**
+ * Sets `color` to the whole-number `rgb` as `color.setValue(rgb)` would (alpha 1), without its
+ * normalize: that clamps its components through a forEach closure and destructures them, garbage on
+ * every object each time the scene's tint moves. Whether the fields are there is checked; a Color
+ * without them (another Pixi) takes the setter (false).
+ */
+const writeTint = (color: ColorFields | undefined, rgb: number) => {
+  if (!color) return false;
+  const c = color._components;
+  if (!(c instanceof Float32Array) || typeof color._int !== "number") return false;
+  color._value = rgb;
+  c[0] = ((rgb >> 16) & 255) / 255;
+  c[1] = ((rgb >> 8) & 255) / 255;
+  c[2] = (rgb & 255) / 255;
+  c[3] = 1;
+  color._int = rgb;
+  return true;
+};
+type Tinted = { _tintColor: ColorFields; _tintRGB: number; _colorDirty?: boolean };
+
 /** Multiplies plain sprites, meshes with a mesh material, and graphics by `rgb`, all but what is emissive. */
 export const tintTree = (object: PIXI.DisplayObject, rgb: number) => {
   if (EMISSIVE.has(object)) return;
-  if (object instanceof PIXI.Sprite || object instanceof PIXI.Graphics) object.tint = rgb;
-  else if (object instanceof PIXI.Mesh && object.shader instanceof PIXI.MeshMaterial) object.tint = rgb;
-  if (object instanceof PIXI.Container) for (const child of object.children) tintTree(child, rgb);
+  // `rgb` is a whole 24-bit colour: written into each Color in place, and only where it differs.
+  if (object instanceof PIXI.Sprite) {
+    if (object.tint !== rgb) {
+      const t = object as unknown as Tinted;
+      if (writeTint(t._tintColor, rgb)) t._tintRGB = t._tintColor.toLittleEndianNumber();
+      else object.tint = rgb;
+    }
+  } else if (object instanceof PIXI.Graphics) {
+    if (object.tint !== rgb && !writeTint((object as unknown as Tinted)._tintColor, rgb)) object.tint = rgb;
+  } else if (object instanceof PIXI.Mesh && object.shader instanceof PIXI.MeshMaterial) {
+    const material = object.shader;
+    if (material.tint !== rgb) {
+      const t = material as unknown as Tinted;
+      if (writeTint(t._tintColor, rgb)) (t._tintRGB = t._tintColor.toLittleEndianNumber()), (t._colorDirty = true);
+      else object.tint = rgb;
+    }
+  }
+  if (object instanceof PIXI.Container) {
+    const children = object.children;
+    for (let i = 0; i < children.length; i++) tintTree(children[i], rgb);
+  }
 };
 
 /** A way through a static's rectangle (a doorway): its threshold (local units) and half its width across the screen (world units). */
@@ -762,9 +802,10 @@ export class StaticSet {
   /** Where the cull's builds sort from (`nearer`), and its sort and builds, bound once. */
   private readonly sortFrom = new Float64Array(2);
   private readonly nearer = (a: StaticInstance, b: StaticInstance) => distance(a.bounds, this.sortFrom[0], this.sortFrom[1]) - distance(b.bounds, this.sortFrom[0], this.sortFrom[1]);
-  private readonly buildSeen = (budget: number) => this.buildEach(this.seen, budget);
-  private readonly buildInView = (budget: number) => this.buildEach(this.seen, Math.max(budget, this.buildBudget, MIN_STEP_MS));
-  private readonly buildAhead = (budget: number) => this.buildEach(this.aheadNow, budget, false);
+  // withinFrameUs's budgets, in whole microseconds (yage/game/FrameBudget); buildEach takes them so.
+  private readonly buildSeen = (budgetUs: number) => this.buildEach(this.seen, budgetUs);
+  private readonly buildInView = (budgetUs: number) => this.buildEach(this.seen, Math.max(budgetUs, frameUs(this.buildBudget), frameUs(MIN_STEP_MS)));
+  private readonly buildAhead = (budgetUs: number) => this.buildEach(this.aheadNow, budgetUs, false);
   /** The view's centre at the last cull, for the direction it travels (`hasCentre`: there was one). */
   private readonly lastCentre = new Float64Array(2);
   private hasCentre = false;
@@ -1220,7 +1261,7 @@ export class StaticSet {
     this.hasCentre = true;
     const budgeted = this.buildBudget < Infinity;
     if (!budgeted) {
-      if (seen.length) this.buildEach(seen, Infinity);
+      if (seen.length) this.buildEach(seen, FRAME_US_MAX);
       empty(seen);
       return;
     }
@@ -1236,12 +1277,12 @@ export class StaticSet {
       // waiting seconds. Those build now, like a view's below the far zoom.
       if (this.far?.active && seen.length > BUILD_BACKLOG) {
         const floor = Math.max(this.buildFloor, this.buildBudget);
-        withinFrame(this.buildBudget, this.buildSeen, "statics", Math.max(floor, MIN_STEP_MS));
+        withinFrameUs(frameUs(this.buildBudget), this.buildSeen, "statics", frameUs(Math.max(floor, MIN_STEP_MS)));
       } else {
         // In view and unbuilt is an empty lot on screen: it gets the whole budget whatever the frame
         // has left (a building costs a fraction of a millisecond, so a jump's worth stands in a few
         // frames). The margin built ahead below keeps a pan from ever getting here.
-        withinFrame(this.buildBudget, this.buildInView, "statics");
+        withinFrameUs(frameUs(this.buildBudget), this.buildInView, "statics");
       }
       empty(seen);
     }
@@ -1278,16 +1319,17 @@ export class StaticSet {
     this.sortFrom[0] = hx;
     this.sortFrom[1] = hy;
     ahead.sort(this.nearer);
-    withinFrame(this.buildBudget, this.buildAhead, "statics-ahead", Math.max(this.buildFloor, MIN_STEP_MS));
+    withinFrameUs(frameUs(this.buildBudget), this.buildAhead, "statics-ahead", frameUs(Math.max(this.buildFloor, MIN_STEP_MS)));
   }
 
   /**
-   * Builds `items` in order until `budget` (ms) runs out, at least the first; shown at once when
-   * `shown` (they are in view), else left hidden for a later cull to show.
+   * Builds `items` in order until `budgetUs` (whole microseconds, FrameBudget.frameUs) runs out, at
+   * least the first; shown at once when `shown` (they are in view), else left hidden for a later cull to show.
    */
-  private buildEach(items: readonly StaticInstance[], budget: number, shown = true) {
+  private buildEach(items: readonly StaticInstance[], budgetUs: number, shown = true) {
     // Nothing left this frame and the frame's floor went elsewhere: they wait their turn (FrameBudget).
-    if (budget <= 0) return;
+    if (budgetUs <= 0) return;
+    const budget = budgetUs / 1000;
     const started = performance.now();
     for (const item of items) {
       if (item !== items[0] && performance.now() - started >= budget) break;

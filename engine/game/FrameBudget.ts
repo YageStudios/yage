@@ -208,16 +208,26 @@ export const resetFrameBudget = () => {
   floorsGiven = 0;
 };
 
+/** The most microseconds withinFrameUs hands a builder (about 18 minutes: "no limit"), a small integer like every budget it gives. */
+export const FRAME_US_MAX = 0x3fffffff;
+/** Milliseconds as withinFrameUs's whole microseconds (Infinity and anything past FRAME_US_MAX as FRAME_US_MAX). */
+export const frameUs = (ms: number) => (ms * 1000 >= FRAME_US_MAX ? FRAME_US_MAX : Math.round(ms * 1000));
+
 /**
- * Runs `work` with this frame's allowance (at most `cap`) and reports the time it took, under
- * `stage` in frameStats when named. `floor` (with a stage) asks frameFloor for more when the
+ * Runs `work` with this frame's allowance (at most `capUs`) and reports the time it took, under
+ * `stage` in frameStats when named. `floorUs` (with a stage) asks frameFloor for more when the
  * allowance is under it: pass it only while the builder has a backlog.
+ *
+ * Everything crossing it is whole microseconds (`frameUs`), not milliseconds: a fractional number
+ * passed to or from a call that doesn't inline boxes a fresh HeapNumber, and the builders' budgets
+ * went through several such calls a frame each. A builder divides by 1000 into a local.
  */
-export const withinFrame = <T>(cap: number, work: (budget: number) => T, stage?: string, floor = 0): T => {
+export const withinFrameUs = <T>(capUs: number, work: (budgetUs: number) => T, stage?: string, floorUs = 0): T => {
   const t = performance.now();
   try {
-    const allowed = frameAllowance(cap);
-    return work(stage ? frameFloor(stage, allowed, floor) : allowed);
+    const allowed = frameAllowance(capUs >= FRAME_US_MAX ? Infinity : capUs / 1000);
+    const given = stage ? frameFloor(stage, allowed, floorUs / 1000) : allowed;
+    return work(given * 1000 >= FRAME_US_MAX ? FRAME_US_MAX : Math.floor(given * 1000));
   } finally {
     const ms = performance.now() - t;
     frameSpent(ms);

@@ -620,13 +620,36 @@ export const renderInto = (renderer: PIXI.Renderer, buffer: PIXI.RenderTexture, 
   projection.projectionMatrix.append(view);
   if (flip) projection.projectionMatrix.prepend(FLIP);
   sync(renderer);
-  target.clear(clear);
+  clearTarget(renderer, clear);
   draw();
   renderer.batch.flush();
   target.bind(was, source, destination);
   projection.projectionMatrix.copyFrom(camera);
   sync(renderer);
   intoDepth--;
+};
+
+/**
+ * What RenderTextureSystem.clear does for an [r, g, b, a] colour (premultiplied for a target that
+ * wants it, scissored to a part of the target), without Color.shared: setting it from an array
+ * compared, copied and clamped the array through closures and slices each clear, several a frame.
+ */
+const clamp = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+const clearTarget = (renderer: PIXI.Renderer, clear: [number, number, number, number]) => {
+  const target = renderer.renderTexture;
+  const current = target.current;
+  const premultiplied = current ? current.baseTexture.alphaMode > 0 : (target as unknown as { _rendererPremultipliedAlpha?: boolean })._rendererPremultipliedAlpha ?? false;
+  const a = clamp(clear[3]), k = premultiplied ? a : 1;
+  const destination = target.destinationFrame;
+  const base: { width: number; height: number } = current ? current.baseTexture : renderer.screen;
+  const masked = destination.width !== base.width || destination.height !== base.height;
+  if (masked) {
+    const v = target.viewportFrame, gl = renderer.gl;
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(Math.round(v.x), Math.round(v.y), Math.round(v.width), Math.round(v.height));
+  }
+  renderer.framebuffer.clear(clamp(clear[0]) * k, clamp(clear[1]) * k, clamp(clear[2]) * k, a);
+  if (masked) renderer.scissor.pop();
 };
 
 const place = (rect: PIXI.Rectangle, x: number, y: number, width: number, height: number) => {
