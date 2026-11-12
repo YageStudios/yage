@@ -44,12 +44,60 @@ export class HostProfiler {
   private hot = 0;
   private warm = 0;
 
+  /** No clock was given: performance.now() is read in place (a clock function's double comes back boxed). */
+  private readonly real: boolean;
+  private readonly now: () => number;
+
   constructor(
     public windowMs = 2000,
     readonly topChunks = 12,
-    private readonly now = () => performance.now(),
+    now?: () => number,
   ) {
-    this.start = now();
+    this.real = !now;
+    this.now = now ?? (() => performance.now());
+    this.start = this.now();
+  }
+
+  /** ChunkHost.tick's lap clock: when the last lap ended, and what the stepping chunk's laps took. */
+  private lapAt = 0;
+  private chunkMs = 0;
+  /** A tick's busy ms, written here for `ticked` (a double argument would be boxed). */
+  readonly busyMs = new Float64Array(1);
+
+  /** Starts a tick's laps. */
+  beginLaps() {
+    this.lapAt = this.real ? performance.now() : this.now();
+    this.chunkMs = 0;
+  }
+
+  /** Charges the time since the last lap to `name`, and with `chunk` to the chunk stepping (chunkDone). */
+  lap(name: string, chunk: boolean) {
+    const now = this.real ? performance.now() : this.now();
+    const ms = now - this.lapAt;
+    this.lapAt = now;
+    this.phaseOfWindow(name).ms += ms;
+    if (chunk) this.chunkMs += ms;
+  }
+
+  /** The chunk that just stepped, charged what its laps since the last chunkDone took. */
+  chunkDone(key: number, space: number, cx: number, cy: number, hot: boolean) {
+    const ms = this.chunkMs;
+    this.chunkMs = 0;
+    if (hot) this.hot++;
+    else this.warm++;
+    const entry = this.chunks.get(key);
+    if (entry) {
+      entry[3] += ms;
+      entry[4]++;
+    } else this.chunks.set(key, [space, cx, cy, ms, 1]);
+  }
+
+  /** `tick` of busyMs[0]. */
+  ticked() {
+    const ms = this.busyMs[0];
+    this.ticks++;
+    this.busy += ms;
+    this.maxTick = Math.max(this.maxTick, ms);
   }
 
   /** Times every runAll of the world's systems from now on (once per world). */
@@ -63,11 +111,11 @@ export class HostProfiler {
       this.systems.set(name, stat);
       const runAll = (system[ORIGINAL] = system.runAll);
       system.runAll = (w: World) => {
-        const t = this.now();
+        const t = this.real ? performance.now() : this.now();
         try {
           return runAll.call(system, w);
         } finally {
-          stat.ms += this.now() - t;
+          stat.ms += (this.real ? performance.now() : this.now()) - t;
           stat.calls++;
         }
       };
@@ -75,6 +123,11 @@ export class HostProfiler {
   }
 
   phase(name: string, ms: number) {
+    this.phaseOfWindow(name).ms += ms;
+  }
+
+  /** `name`'s phase, charged from zero in this window. */
+  private phaseOfWindow(name: string) {
     let phase = this.phaseOf.get(name);
     if (!phase) this.phaseOf.set(name, (phase = { name, ms: 0, window: 0 }));
     if (phase.window !== this.window) {
@@ -82,7 +135,7 @@ export class HostProfiler {
       phase.ms = 0;
       this.phases.push(phase);
     }
-    phase.ms += ms;
+    return phase;
   }
 
   /** A chunk's step, all its phases together. */

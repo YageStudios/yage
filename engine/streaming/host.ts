@@ -45,6 +45,7 @@ import {
   clearSnapshot,
   createSnapshot,
   packSnapshot,
+  ByteWriter,
   decodeMessage,
   encodeArrived,
   encodeDepart,
@@ -433,10 +434,12 @@ export class ChunkHost {
       version: null,
     };
     this.connections.push(connection);
+    this.trackedSet = null;
     transport.onMessage((bytes) => this.receive(connection, bytes));
     return () => {
       const index = this.connections.indexOf(connection);
       if (index >= 0) this.connections.splice(index, 1);
+      this.trackedSet = null;
     };
   }
 
@@ -633,9 +636,10 @@ export class ChunkHost {
         if (message.bytes.byteLength === 0) {
           this.inputs.delete(message.gid);
           this.trackDirty = true;
+          this.trackedSet = null;
         } else {
           // A newly controlled entity is found where it is now, even in a chunk that arrived before its input.
-          if (!this.inputs.has(message.gid)) this.trackDirty = true;
+          if (!this.inputs.has(message.gid)) this.trackDirty = true, (this.trackedSet = null);
           this.inputs.set(message.gid, message.bytes.slice());
         }
         break;
@@ -643,6 +647,7 @@ export class ChunkHost {
         if (connection) {
           connection.tracked = new Set(message.gids);
           this.trackDirty = true;
+          this.trackedSet = null;
         }
         break;
       case Op.Route:
@@ -959,18 +964,13 @@ export class ChunkHost {
     return this.maxLead <= 0 || this.tickCount < this.committed + this.maxLead;
   }
 
-  /** tick: when its last lap ended, its stepped chunks and their stats (entries reused, `statsCount` of them this tick). */
-  private lapAt = 0;
+  /** tick: its stepped chunks and their stats (entries reused, `statsCount` of them this tick). */
   private readonly stepped: Chunk[] = [];
   private readonly statsEntries: StatsEntry[] = [];
 
-  /** Ms since the last lap, charged to `phase`. */
-  private lap(phase: string) {
-    const now = performance.now();
-    const ms = now - this.lapAt;
-    this.profiler.phase(phase, ms);
-    this.lapAt = now;
-    return ms;
+  /** Ms since the last lap, charged to `phase` (and with `chunk`, to the chunk stepping): HostProfiler.lap. */
+  private lap(phase: string, chunk = false) {
+    this.profiler.lap(phase, chunk);
   }
 
   /** Runs one tick; returns false (doing nothing) while the campaign clock holds this host. */
@@ -978,7 +978,7 @@ export class ChunkHost {
     if (!this.canTick()) return false;
     const profiler = this.profiler;
     const start = performance.now();
-    this.lapAt = start;
+    profiler.beginLaps();
     const tick = this.tickCount++;
     const { warmEvery, tickRate } = this.module;
     const stats = this.statsEntries;
@@ -988,10 +988,12 @@ export class ChunkHost {
     const lockstep = this.lead > 0;
     if (lockstep) {
       this.running = tick;
-      this.seqs.clear();
+      if (this.seqs.size) this.seqs.clear();
       const stamped = this.stamped.get(tick);
-      this.stamped.delete(tick);
-      for (const { connection, bytes } of stamped ?? []) this.applyStamped(connection, bytes);
+      if (stamped) {
+        this.stamped.delete(tick);
+        for (let i = 0; i < stamped.length; i++) this.applyStamped(stamped[i].connection, stamped[i].bytes);
+      }
       this.applyPosts(tick);
       this.lap("posts in");
     }
@@ -1012,20 +1014,20 @@ export class ChunkHost {
       profiler.watch(chunk.world);
       this.lap("between");
       this.applyInputs(chunk, ctx);
-      let ms = this.lap("inputs");
+      this.lap("inputs", true);
       this.module.step(chunk.world, ctx);
       this.touch(chunk.world);
-      ms += this.lap(hot ? "step hot" : "step warm");
+      this.lap(hot ? "step hot" : "step warm", true);
       this.depart(chunk, ctx);
-      ms += this.lap("depart");
+      this.lap("depart", true);
       if (lockstep) {
         // Drained either way: what a sealed chunk queued must not ride out on the next one's post.
         const bytes = this.module.post?.(chunk.world, ctx);
         this.touch(chunk.world);
         if (bytes && !this.sealed(chunk)) this.post(PostKind.Module, chunk.key, null, bytes);
-        ms += this.lap("post");
+        this.lap("post", true);
       }
-      profiler.chunk(chunk.key, chunk.space, chunk.cx, chunk.cy, ms, hot);
+      profiler.chunkDone(chunk.key, chunk.space, chunk.cx, chunk.cy, hot);
       stepped.push(chunk);
     }
     this.lap("between");
@@ -1050,7 +1052,8 @@ export class ChunkHost {
     this.sendLocations(tick);
     this.lap("locations");
     this.lastBusyMs = performance.now() - start;
-    profiler.tick(this.lastBusyMs);
+    profiler.busyMs[0] = this.lastBusyMs;
+    profiler.ticked();
     this.broadcast(encodeStats(tick, this.lastBusyMs, stats, statsCount));
     if (lockstep) {
       for (const peer of this.peers.values()) peer.send(encodeDone(tick));
@@ -1063,15 +1066,24 @@ export class ChunkHost {
 
   private applyInputs(chunk: Chunk, ctx: StepContext) {
     if (!this.module.input || this.inputs.size === 0) return;
-    this.resolve(this.inputs.keys());
-    for (const [gid, bytes] of this.inputs) {
-      const location = this.located.get(gid);
-      if (location && location.key === chunk.key) {
-        this.module.input(chunk.world, location.eid, bytes, ctx);
-        this.touch(chunk.world);
-      }
-    }
+    this.resolve(this.inputs);
+    this.inputChunk = chunk;
+    this.inputCtx = ctx;
+    this.inputs.forEach(this.inputOne);
+    this.inputChunk = null;
+    this.inputCtx = null;
   }
+  /** applyInputs: the chunk stepping and its context, for inputOne. */
+  private inputChunk: Chunk | null = null;
+  private inputCtx: StepContext | null = null;
+  private readonly inputOne = (bytes: Uint8Array, gid: number) => {
+    const location = this.located.get(gid);
+    const chunk = this.inputChunk!;
+    if (location && location.key === chunk.key) {
+      this.module.input!(chunk.world, location.eid, bytes, this.inputCtx!);
+      this.touch(chunk.world);
+    }
+  };
 
   private gidColumn(world: World): ArrayLike<number> {
     return (world as any)(this.module.gid.component).store[this.module.gid.field];
@@ -1087,22 +1099,15 @@ export class ChunkHost {
    * of them in one pass, through only the chunks touched since each was last missed, in chunk order
    * (so the first chunk holding a gid wins, as a full scan would have it). Found ones are in `located`.
    */
-  private resolve(gids: Iterable<number>) {
-    let want: Map<number, number> | null = null;
-    let oldest = Infinity;
-    for (const gid of gids) {
-      const cached = this.located.get(gid);
-      if (cached) {
-        const chunk = this.chunks.get(cached.key);
-        if (chunk && chunk.world.entitySparseSet.has(cached.eid) && this.gidColumn(chunk.world)[cached.eid] === gid) continue;
-        this.located.delete(gid);
-      }
-      if (!this.trackDirty) continue;
-      const since = this.missing.get(gid) ?? -1;
-      (want ??= new Map()).set(gid, since);
-      oldest = Math.min(oldest, since);
-    }
+  private resolve(gids: Map<number, Uint8Array> | Set<number>) {
+    this.want = null;
+    this.oldest = Infinity;
+    if (gids instanceof Map) gids.forEach(this.wantInput);
+    else gids.forEach(this.wantGid);
+    const want = this.want as Map<number, number> | null;
     if (!want) return;
+    this.want = null;
+    const oldest = this.oldest;
     const looked = this.epoch;
     for (const chunk of this.chunks.values()) {
       const touched = Math.max(chunk.touched, this.touchedAll);
@@ -1122,6 +1127,23 @@ export class ChunkHost {
     }
     for (const gid of want.keys()) this.missing.set(gid, looked);
   }
+  /** resolve: the gids to look for (made only when one is missing) and the oldest epoch they were missed at. */
+  private want: Map<number, number> | null = null;
+  private oldest = Infinity;
+  /** resolve's check of one gid: still where it was found, or wanted (while tracking is dirty). */
+  private readonly wantGid = (gid: number) => {
+    const cached = this.located.get(gid);
+    if (cached) {
+      const chunk = this.chunks.get(cached.key);
+      if (chunk && chunk.world.entitySparseSet.has(cached.eid) && this.gidColumn(chunk.world)[cached.eid] === gid) return;
+      this.located.delete(gid);
+    }
+    if (!this.trackDirty) return;
+    const since = this.missing.get(gid) ?? -1;
+    (this.want ??= new Map()).set(gid, since);
+    this.oldest = Math.min(this.oldest, since);
+  };
+  private readonly wantInput = (_: Uint8Array, gid: number) => this.wantGid(gid);
 
   /** Something may have changed who is in this world's chunk: gids missed before are looked for there again. */
   private touch(world: World) {
@@ -1134,38 +1156,52 @@ export class ChunkHost {
     this.touchedAll = ++this.epoch;
   }
 
+  /** Every gid controlled or tracked by a connection, rebuilt only when one of those changes. */
+  private trackedSet: Set<number> | null = null;
   private trackedGids(): Set<number> {
+    if (this.trackedSet) return this.trackedSet;
     const all = new Set<number>(this.inputs.keys());
     for (const connection of this.connections) for (const gid of connection.tracked) all.add(gid);
-    return all;
+    return (this.trackedSet = all);
   }
+
+  /** sendLocations writes the Locate message here (encodeLocate's bytes), counting its entries. */
+  private readonly locateWriter = new ByteWriter(256);
+  private locateCount = 0;
 
   private sendLocations(tick: number) {
     const tracked = this.trackedGids();
     if (tracked.size === 0) return;
     this.resolve(tracked);
-    for (const gid of this.missing.keys()) if (!tracked.has(gid)) this.missing.delete(gid);
-    const entries: LocateEntry[] = [];
-    for (const gid of tracked) {
-      const location = this.located.get(gid);
-      if (!location) continue;
-      const chunk = this.chunks.get(location.key);
-      if (!chunk) throw new Error("ChunkHost: located entity's chunk is missing");
-      const [xs, ys] = this.positionColumns(chunk.world);
-      entries.push({
-        gid,
-        space: chunk.space,
-        cx: chunk.cx,
-        cy: chunk.cy,
-        x: xs[location.eid],
-        y: ys[location.eid],
-        tint: this.module.describe?.(chunk.world, location.eid, this.inputs.has(gid)) ?? 0,
-      });
-    }
+    if (this.missing.size) this.missing.forEach(this.forgetUntracked);
+    this.locateWriter.reset().u8(Op.Locate).u32(tick).u32(0);
+    this.locateCount = 0;
+    tracked.forEach(this.writeLocation);
     // A full scan found nothing new; wait for the next change before scanning again.
     this.trackDirty = false;
-    if (entries.length) this.broadcast(encodeLocate(tick, entries));
+    if (this.locateCount) this.broadcast(this.locateWriter.setU32(5, this.locateCount).finish());
   }
+  private readonly forgetUntracked = (_: number, gid: number) => {
+    if (!this.trackedSet!.has(gid)) this.missing.delete(gid);
+  };
+  /** One encodeLocate entry for a tracked gid found here. */
+  private readonly writeLocation = (gid: number) => {
+    const location = this.located.get(gid);
+    if (!location) return;
+    const chunk = this.chunks.get(location.key);
+    if (!chunk) throw new Error("ChunkHost: located entity's chunk is missing");
+    const store = (chunk.world as any)(this.module.position.component).store;
+    const eid = location.eid;
+    this.locateWriter
+      .u32(gid)
+      .u16(chunk.space)
+      .i32(chunk.cx)
+      .i32(chunk.cy)
+      .f32(store[this.module.position.x][eid])
+      .f32(store[this.module.position.y][eid])
+      .u8(this.module.describe?.(chunk.world, eid, this.inputs.has(gid)) ?? 0);
+    this.locateCount++;
+  };
 
   /** sendSnapshots: this round's sends (connection and chunk, in order), and what its subscription walk reads. */
   private readonly sendTo: Connection[] = [];

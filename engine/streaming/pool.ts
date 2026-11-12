@@ -12,7 +12,16 @@
 import { chunkX, chunkY, keySpace, spaceChunkKey } from "./coord";
 import {
   decodeMessage,
+  decodeOverlayInto,
   decodeSnapshotInto,
+  returnTransfer,
+  TRANSFER_HEAD,
+  transferCx,
+  transferCy,
+  transferFx,
+  transferFy,
+  transferReturned,
+  transferSpace,
   HostReportReader,
   snapshotCx,
   snapshotCy,
@@ -95,7 +104,7 @@ export type ChunkState = {
 export type ChunkPoolEvents = {
   /** The pool reuses `snapshot` for the chunk's next one: it is the chunk's only until the call returns (copySnapshot keeps one; SnapshotPair copies). */
   snapshot?: (snapshot: Snapshot, host: number) => void;
-  /** Game-defined bytes that came with a hot chunk's snapshot (ChunkModule.overlay). */
+  /** Game-defined bytes that came with a hot chunk's snapshot (ChunkModule.overlay). The pool reuses `overlay` for the next one (its `bytes` are the listener's to keep). */
   overlay?: (overlay: OverlayMessage, host: number) => void;
   /** `entries` (and their bytes) are the pool's, reused for the next Stats message: copy what is kept. */
   stats?: (entries: StatsEntry[], host: number, tick: number) => void;
@@ -158,6 +167,8 @@ export class ChunkPool {
   private decodedNext = 0;
   /** Stats and Locate messages, read into objects reused message after message. */
   private readonly reports = new HostReportReader();
+  /** The Overlay message last received, lent to the overlay listener. */
+  private readonly overlayIn: OverlayMessage = { space: 0, cx: 0, cy: 0, tick: 0, bytes: new Uint8Array(0) };
 
   private decodedAt(space: number, cx: number, cy: number) {
     const decoded = this.decoded;
@@ -718,6 +729,16 @@ export class ChunkPool {
       }
       return;
     }
+    if (bytes[0] === Op.Overlay) {
+      const overlay = decodeOverlayInto(bytes, this.overlayIn);
+      this.events.overlay?.(overlay, host.index);
+      return;
+    }
+    if (bytes[0] === Op.Transfer && bytes.byteLength >= TRANSFER_HEAD) {
+      // Passed on as it came (forward): only its address is read.
+      this.forward(bytes);
+      return;
+    }
     const message = decodeMessage(bytes);
     switch (message.op) {
       case Op.Hello:
@@ -728,11 +749,6 @@ export class ChunkPool {
           else console.error(text);
         }
         break;
-      case Op.Overlay: {
-        const { op: _op, ...overlay } = message;
-        this.events.overlay?.(overlay, host.index);
-        break;
-      }
       case Op.Ready: {
         const state = this.chunks.get(spaceChunkKey(message.space, message.cx, message.cy));
         if (state) {
@@ -762,7 +778,7 @@ export class ChunkPool {
         break;
       }
       case Op.Transfer:
-        this.forward(message);
+        this.forward(bytes);
         break;
       case Op.Static:
         this.events.staticData?.(message.cx, message.cy, message.bytes, message.space);
@@ -805,10 +821,13 @@ export class ChunkPool {
     }
   }
 
-  /** Passes a hand-off on to the host that owns its chunk. */
-  private forward(message: TransferMessage) {
-    const key = spaceChunkKey(message.space, message.cx, message.cy);
-    const bytes = encodeTransfer(message.cx, message.cy, message.fx, message.fy, message.returned, message.count, message.rows, message.space);
+  /**
+   * Passes a hand-off (a Transfer message, as a host sent it) on to the host that owns its chunk:
+   * the same bytes encodeTransfer would make of it again, so they go as they are.
+   */
+  private forward(bytes: Uint8Array) {
+    const space = transferSpace(bytes), cx = transferCx(bytes), cy = transferCy(bytes);
+    const key = spaceChunkKey(space, cx, cy);
     const held = this.heldTransfers.get(key);
     if (held) {
       held.push(bytes);
@@ -820,13 +839,9 @@ export class ChunkPool {
       return;
     }
     // Nobody has the destination: send the rows home, where they bounce inside the border.
-    if (message.returned) return;
-    const origin = this.chunks.get(spaceChunkKey(message.space, message.fx, message.fy));
-    if (origin) {
-      this.hosts[origin.host].transport.send(
-        encodeTransfer(message.fx, message.fy, message.fx, message.fy, true, message.count, message.rows, message.space),
-        true
-      );
-    }
+    if (transferReturned(bytes)) return;
+    const fx = transferFx(bytes), fy = transferFy(bytes);
+    const origin = this.chunks.get(spaceChunkKey(space, fx, fy));
+    if (origin) this.hosts[origin.host].transport.send(returnTransfer(bytes), true);
   }
 }

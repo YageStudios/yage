@@ -196,6 +196,11 @@ export class ByteWriter {
     this.offset += data.byteLength;
     return this;
   }
+  /** Overwrites the u32 at `at` (written before), e.g. a count known only at the end. */
+  setU32(at: number, value: number) {
+    this.view.setUint32(at, value, true);
+    return this;
+  }
   /** A copy of the written bytes in a buffer of exactly that size (safe to transfer). */
   finish(): Uint8Array {
     return this.bytes.slice(0, this.offset);
@@ -206,49 +211,66 @@ export class ByteWriter {
   }
 }
 
+/**
+ * Reads a message front to back. Little-endian byte reads at any offset (no DataView), so one
+ * reader can be pointed at message after message (`reset`) without allocating.
+ */
 export class ByteReader {
-  private view: DataView;
   offset = 0;
 
-  constructor(readonly bytes: Uint8Array) {
-    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  constructor(public bytes: Uint8Array) {}
+
+  /** Reads `bytes` from the start, from now on. */
+  reset(bytes: Uint8Array) {
+    this.bytes = bytes;
+    this.offset = 0;
+    return this;
+  }
+
+  private check(size: number) {
+    if (this.offset + size > this.bytes.byteLength) throw new RangeError("Offset is outside the bounds of the DataView");
   }
 
   get remaining() {
     return this.bytes.byteLength - this.offset;
   }
   u8() {
-    const value = this.view.getUint8(this.offset);
-    this.offset += 1;
-    return value;
+    this.check(1);
+    return this.bytes[this.offset++];
   }
   i16() {
-    const value = this.view.getInt16(this.offset, true);
+    this.check(2);
+    const value = i16At(this.bytes, this.offset);
     this.offset += 2;
     return value;
   }
   u16() {
-    const value = this.view.getUint16(this.offset, true);
+    this.check(2);
+    const value = u16At(this.bytes, this.offset);
     this.offset += 2;
     return value;
   }
   i32() {
-    const value = this.view.getInt32(this.offset, true);
+    this.check(4);
+    const value = i32At(this.bytes, this.offset);
     this.offset += 4;
     return value;
   }
   u32() {
-    const value = this.view.getUint32(this.offset, true);
+    this.check(4);
+    const value = u32At(this.bytes, this.offset);
     this.offset += 4;
     return value;
   }
   f32() {
-    const value = this.view.getFloat32(this.offset, true);
+    this.check(4);
+    const value = f32At(this.bytes, this.offset);
     this.offset += 4;
     return value;
   }
   f64() {
-    const value = this.view.getFloat64(this.offset, true);
+    this.check(8);
+    const value = f64At(this.bytes, this.offset);
     this.offset += 8;
     return value;
   }
@@ -419,6 +441,26 @@ export const encodeTransfer = (
     .u32(count)
     .raw(rows)
     .finish();
+
+/** A Transfer message's size before its rows (encodeTransfer's header). */
+export const TRANSFER_HEAD = 28;
+/** A Transfer message's fields, read in place (no decode): its space, destination, origin and returned flag. */
+export const transferSpace = (b: Uint8Array) => u16At(b, 2);
+export const transferCx = (b: Uint8Array) => i32At(b, 4);
+export const transferCy = (b: Uint8Array) => i32At(b, 8);
+export const transferFx = (b: Uint8Array) => i32At(b, 12);
+export const transferFy = (b: Uint8Array) => i32At(b, 16);
+export const transferReturned = (b: Uint8Array) => b[1] === 1;
+/**
+ * The Transfer sending a hand-off's rows back to the chunk they left, returned: the bytes
+ * encodeTransfer(fx, fy, fx, fy, true, count, rows, space) makes, as one copy of the message.
+ */
+export const returnTransfer = (b: Uint8Array) => {
+  const out = b.slice();
+  out[1] = 1;
+  for (let k = 0; k < 8; k++) out[4 + k] = b[12 + k];
+  return out;
+};
 
 /** People that left chunk (fx, fy) on `tick` for chunk (cx, cy), which no host has. */
 export type ExitedMessage = { tick: number; space: number; cx: number; cy: number; fx: number; fy: number; count: number; rows: Uint8Array };
@@ -635,10 +677,18 @@ export const packSnapshot = (s: Snapshot): Uint8Array => {
 };
 
 /** Little-endian reads at any offset (socket frames may arrive unaligned): no views, no slice. */
-const u16At = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8);
-const i16At = (b: Uint8Array, o: number) => ((b[o] | (b[o + 1] << 8)) << 16) >> 16;
-const i32At = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
-const u32At = (b: Uint8Array, o: number) => i32At(b, o) >>> 0;
+function u16At(b: Uint8Array, o: number) {
+  return b[o] | (b[o + 1] << 8);
+}
+function i16At(b: Uint8Array, o: number) {
+  return ((b[o] | (b[o + 1] << 8)) << 16) >> 16;
+}
+function i32At(b: Uint8Array, o: number) {
+  return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+}
+function u32At(b: Uint8Array, o: number) {
+  return i32At(b, o) >>> 0;
+}
 
 /** Writes a snapshot's header into its dense `bytes` (dense format). */
 const writeHeader = (b: Uint8Array, space: number, cx: number, cy: number, tick: number, count: number) => {
@@ -764,16 +814,22 @@ const copyArray = <T extends Slots>(to: T, from: T, count: number) => {
   else for (let i = 0; i < count; i++) to[i] = from[i];
 };
 
-/** A little-endian f32 at any offset, through a module register (no view per read). */
+/** A little-endian f32 / f64 at any offset, through module registers (no view per read). */
 const F32 = new Float32Array(1);
 const F32_BYTES = new Uint8Array(F32.buffer);
-const f32At = (b: Uint8Array, o: number) => {
+const F64 = new Float64Array(1);
+const F64_BYTES = new Uint8Array(F64.buffer);
+function f32At(b: Uint8Array, o: number) {
   F32_BYTES[0] = b[o];
   F32_BYTES[1] = b[o + 1];
   F32_BYTES[2] = b[o + 2];
   F32_BYTES[3] = b[o + 3];
   return F32[0];
-};
+}
+function f64At(b: Uint8Array, o: number) {
+  for (let k = 0; k < 8; k++) F64_BYTES[k] = b[o + k];
+  return F64[0];
+}
 
 /**
  * Stats and Locate messages decoded into objects of its own, reused message after message (what
@@ -903,6 +959,17 @@ export const encodeOverlay = (cx: number, cy: number, tick: number, bytes: Uint8
 
 export type OverlayMessage = { space: number; cx: number; cy: number; tick: number; bytes: Uint8Array };
 
+/** Reads an Overlay message into `into` (its bytes a view onto the message), as decodeMessage would give it. */
+export const decodeOverlayInto = (input: Uint8Array, into: OverlayMessage): OverlayMessage => {
+  if (input.byteLength < 16) throw new RangeError("Truncated overlay message");
+  into.space = u16At(input, 2);
+  into.cx = i32At(input, 4);
+  into.cy = i32At(input, 8);
+  into.tick = u32At(input, 12);
+  into.bytes = input.subarray(16);
+  return into;
+};
+
 export const encodeReady = (cx: number, cy: number, population: number, space = 0) =>
   new ByteWriter(16).u8(Op.Ready).u8(0).u16(space).i32(cx).i32(cy).u32(population).finish();
 
@@ -949,29 +1016,42 @@ export type Message =
   | { op: Op.Survey; space: number; cx: number; cy: number; seed: number }
   | { op: Op.Surveyed; space: number; cx: number; cy: number; bytes: Uint8Array };
 
-/** Reads the (pad, space, cx, cy) prefix shared by chunk-addressed messages. */
+/** The (space, cx, cy) `address` last read. */
+let atSpace = 0;
+let atCx = 0;
+let atCy = 0;
+/** Reads the (pad, space, cx, cy) prefix shared by chunk-addressed messages into atSpace, atCx, atCy. */
 const address = (reader: ByteReader) => {
   reader.u8();
-  return { space: reader.u16(), cx: reader.i32(), cy: reader.i32() };
+  atSpace = reader.u16();
+  atCx = reader.i32();
+  atCy = reader.i32();
 };
+const UTF8 = new TextDecoder();
+/** decodeMessage's reader, pointed at each message in turn. */
+const READER = new ByteReader(new Uint8Array(0));
 
 export const decodeMessage = (bytes: Uint8Array): Message => {
   const op = bytes[0] as Op;
   if (op === Op.Snapshot) return { op, snapshot: decodeSnapshot(bytes) };
-  const reader = new ByteReader(bytes);
+  const reader = READER.reset(bytes);
   reader.u8();
   switch (op) {
     case Op.Hello:
       reader.u8();
       return { op, version: reader.u16() };
     case Op.Generate:
-      return { op, ...address(reader), seed: reader.u32(), init: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, seed: reader.u32(), init: reader.rest() };
     case Op.Load:
-      return { op, ...address(reader), bytes: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, bytes: reader.rest() };
     case Op.Unload:
-      return { op, ...address(reader) };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy };
     case Op.Tier:
-      return { op, ...address(reader), tier: reader.u8() as Tier, snapshotEvery: reader.u8() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, tier: reader.u8() as Tier, snapshotEvery: reader.u8() };
     case Op.Config:
       return { op, bytes: reader.rest() };
     case Op.Input:
@@ -1094,7 +1174,8 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
       return { op, tick, busyMs, entries };
     }
     case Op.Unloaded:
-      return { op, ...address(reader), bytes: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, bytes: reader.rest() };
     case Op.Exited: {
       reader.u8();
       const space = reader.u16();
@@ -1102,12 +1183,15 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
       return { op, tick, space, cx: reader.i32(), cy: reader.i32(), fx: reader.i32(), fy: reader.i32(), count: reader.u32(), rows: reader.rest() };
     }
     case Op.Enter:
-      return { op, ...address(reader), fx: reader.i32(), fy: reader.i32(), count: reader.u32(), rows: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, fx: reader.i32(), fy: reader.i32(), count: reader.u32(), rows: reader.rest() };
     case Op.Command:
     case Op.Surveyed:
-      return { op, ...address(reader), bytes: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, bytes: reader.rest() };
     case Op.Survey:
-      return { op, ...address(reader), seed: reader.u32() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, seed: reader.u32() };
     case Op.Locate: {
       const tick = reader.u32();
       const count = reader.u32();
@@ -1126,15 +1210,18 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
       return { op, tick, entries };
     }
     case Op.Static:
-      return { op, ...address(reader), bytes: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, bytes: reader.rest() };
     case Op.Log:
-      return { op, level: reader.u8(), text: new TextDecoder().decode(reader.rest()) };
+      return { op, level: reader.u8(), text: UTF8.decode(reader.rest()) };
     case Op.Profile:
-      return { op, profile: JSON.parse(new TextDecoder().decode(reader.rest())) as HostProfile };
+      return { op, profile: JSON.parse(UTF8.decode(reader.rest())) as HostProfile };
     case Op.Ready:
-      return { op, ...address(reader), population: reader.u32() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, population: reader.u32() };
     case Op.Overlay:
-      return { op, ...address(reader), tick: reader.u32(), bytes: reader.rest() };
+      address(reader);
+      return { op, space: atSpace, cx: atCx, cy: atCy, tick: reader.u32(), bytes: reader.rest() };
     default:
       throw new Error(`Unknown chunk protocol op ${op}`);
   }
