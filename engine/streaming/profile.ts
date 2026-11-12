@@ -4,6 +4,7 @@
  * so a page can see what its workers spend time on, as FrameProfile shows its own frames.
  */
 import type { SystemImpl, World } from "minecs";
+import { empty } from "yage/utils/empty";
 
 export type HostProfile = {
   /** Wall ms the window covered, ticks run in it, ms they took (sum and worst). */
@@ -23,6 +24,8 @@ export type HostProfile = {
 };
 
 type Stat = { ms: number; calls: number };
+/** A phase's time in the window it was last charged in (`window`); kept across windows, so charging one allocates nothing. */
+type Phase = { name: string; ms: number; window: number };
 const ORIGINAL = Symbol("HostProfiler.runAll");
 type Wrapped = SystemImpl & { [ORIGINAL]?: SystemImpl["runAll"] };
 
@@ -30,7 +33,10 @@ export class HostProfiler {
   private readonly wrapped = new WeakSet<World>();
   private readonly systems = new Map<string, Stat>();
   private readonly chunks = new Map<number, [number, number, number, number, number]>();
-  private phases: Record<string, number> = {};
+  private readonly phaseOf = new Map<string, Phase>();
+  /** The phases charged this window, in the order first charged. */
+  private readonly phases: Phase[] = [];
+  private window = 1;
   private start: number;
   private ticks = 0;
   private busy = 0;
@@ -69,7 +75,14 @@ export class HostProfiler {
   }
 
   phase(name: string, ms: number) {
-    this.phases[name] = (this.phases[name] ?? 0) + ms;
+    let phase = this.phaseOf.get(name);
+    if (!phase) this.phaseOf.set(name, (phase = { name, ms: 0, window: 0 }));
+    if (phase.window !== this.window) {
+      phase.window = this.window;
+      phase.ms = 0;
+      this.phases.push(phase);
+    }
+    phase.ms += ms;
   }
 
   /** A chunk's step, all its phases together. */
@@ -101,7 +114,7 @@ export class HostProfiler {
       maxTick: round(this.maxTick),
       hot: this.hot,
       warm: this.warm,
-      phases: Object.fromEntries(Object.entries(this.phases).map(([k, v]) => [k, round(v)])),
+      phases: Object.fromEntries(this.phases.map((p) => [p.name, round(p.ms)])),
       systems: [...this.systems]
         .filter(([, s]) => s.calls)
         .map(([name, s]): [string, number, number] => [name, round(s.ms), s.calls])
@@ -113,7 +126,8 @@ export class HostProfiler {
     };
     for (const stat of this.systems.values()) stat.ms = stat.calls = 0;
     this.chunks.clear();
-    this.phases = {};
+    empty(this.phases);
+    this.window++;
     this.start = now;
     this.ticks = this.busy = this.maxTick = this.hot = this.warm = 0;
     return profile;
