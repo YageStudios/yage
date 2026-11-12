@@ -53,33 +53,100 @@ export const worldContext = <T extends Schema>(world: World, schema: Constructor
 };
 
 /**
- * A schema's accessor on the companion entity, made once. Apart from worldContext so its traps'
- * closure is made only here: a function holding captured variables allocates their context on
- * every call, whether or not it makes a closure that call.
+ * A schema's accessor on the companion entity, made once. Apart from worldContext so its closures
+ * are made only here: a function holding captured variables allocates their context on every call,
+ * whether or not it makes a closure that call.
+ *
+ * Plain getters and setters per field, not a Proxy: a Proxy's get trap hands every number back boxed
+ * (a heap number per read of a double), and systems read these fields every step. The getters and
+ * setters are made once per schema and shared by every world's accessor of it (each reads its own
+ * context off `this`), so all those accessors share one hidden class and a read site sees one shape:
+ * the getter inlines, and a double it reads stays unboxed. A numeric field reads and writes its
+ * column directly; the rest (booleans, objects) go through minecs' own accessor. Every access still
+ * throws once the context is disposed.
  */
 const accessorOf = <T extends Schema>(context: Context, schema: Constructor<T>): T => {
   const live = context.world!;
   const component = live(schema as unknown as typeof Schema);
-  const metadata = component.schema.schema.properties;
-  const accessor = new Proxy(live(schema as unknown as typeof Schema, context.entity), {
-    get(target, field) {
-      if (!context.world) throw new Error("yage world context: accessor belongs to a disposed context");
-      return Reflect.get(target, field);
-    },
-    set(target, field, value) {
-      if (!context.world) throw new Error("yage world context: accessor belongs to a disposed context");
-      // minECS copies typed-array assignments for ordinary entity accessors. Context object
-      // fields own replaceable buffers (and nullable terrain), so they replace the slot instead.
-      if (typeof field === "string" && metadata[field]?.type === "object") {
-        (component.store as Record<string, unknown[]>)[field][context.entity] = value;
-        return true;
-      }
-      return Reflect.set(target, field, value);
-    },
-  }) as unknown as T;
-  context.accessors.set(schema, accessor);
-  return accessor;
+  const store = component.store as unknown as Record<string, unknown[]>;
+  const target = live(schema as unknown as typeof Schema, context.entity) as unknown as Record<string, unknown>;
+  const fields = fieldsOf(schema, component as unknown as FieldSource, store);
+  const accessor = {} as Accessor;
+  Object.defineProperty(accessor, OWN, { value: { context, store, target } satisfies Own });
+  for (let i = 0; i < fields.length; i++) Object.defineProperty(accessor, fields[i].name, fields[i].descriptor);
+  Object.preventExtensions(accessor);
+  context.accessors.set(schema, accessor as unknown as Schema);
+  return accessor as unknown as T;
 };
+/** An accessor's own: its context, the component's columns and minecs' entity accessor. */
+type Own = { context: Context; store: Record<string, unknown[]>; target: Record<string, unknown> };
+const OWN = Symbol("yage world context accessor");
+type Accessor = { [OWN]: Own };
+type FieldSource = { schema: { schema: { properties: Record<string, { type?: unknown } | undefined> } }; booleanKeys?: Set<string> };
+type Field = { name: string; descriptor: PropertyDescriptor };
+/** Each schema's fields and their shared descriptors (made from the first world's component; every world's is alike). */
+const FIELDS = new WeakMap<Constructor<Schema>, Field[]>();
+const fieldsOf = (schema: Constructor<Schema>, component: FieldSource, store: Record<string, unknown[]>) => {
+  let fields = FIELDS.get(schema);
+  if (fields) return fields;
+  fields = [];
+  const metadata = component.schema.schema.properties;
+  for (const name of Object.keys(store)) {
+    if (name === "type") continue;
+    const column = store[name];
+    const descriptor = (ArrayBuffer.isView(column) && !component.booleanKeys?.has(name))
+      ? numericField(name)
+      : metadata[name]?.type === "object"
+        ? objectField(name)
+        : delegatedField(name);
+    fields.push({ name, descriptor });
+  }
+  FIELDS.set(schema, fields);
+  return fields;
+};
+const disposed = (): never => {
+  throw new Error("yage world context: accessor belongs to a disposed context");
+};
+const numericField = (field: string): PropertyDescriptor => ({
+  enumerable: true,
+  get(this: Accessor) {
+    const own = this[OWN];
+    if (!own.context.world) disposed();
+    return (own.store[field] as unknown as Record<number, number>)[own.context.entity];
+  },
+  set(this: Accessor, value: number) {
+    const own = this[OWN];
+    if (!own.context.world) disposed();
+    (own.store[field] as unknown as Record<number, number>)[own.context.entity] = value;
+  },
+});
+/** minECS copies typed-array assignments for ordinary entity accessors. Context object fields own replaceable buffers (and nullable terrain), so they replace the slot instead. */
+const objectField = (field: string): PropertyDescriptor => ({
+  enumerable: true,
+  get(this: Accessor) {
+    const own = this[OWN];
+    if (!own.context.world) disposed();
+    return own.target[field];
+  },
+  set(this: Accessor, value: unknown) {
+    const own = this[OWN];
+    if (!own.context.world) disposed();
+    own.store[field][own.context.entity] = value;
+  },
+});
+const delegatedField = (field: string): PropertyDescriptor => ({
+  enumerable: true,
+  get(this: Accessor) {
+    const own = this[OWN];
+    if (!own.context.world) disposed();
+    return own.target[field];
+  },
+  set(this: Accessor, value: unknown) {
+    const own = this[OWN];
+    if (!own.context.world) disposed();
+    own.target[field] = value;
+  },
+});
 
 /** Dispose context storage once, retaining its declaration so it may be reset explicitly. */
 export const disposeWorldContext = (world: World): void => {

@@ -39,11 +39,38 @@ interface Plan {
   queries: Query[];
 }
 
+/** minecs' delta-state slot, found once (every world has it, set or not): listing a world's symbols makes an array. */
+let deltaSlot: symbol | null = null;
 const isDeltaTracked = (world: World) => {
+  if (deltaSlot) return !!(world as any)[deltaSlot];
   for (const symbol of Object.getOwnPropertySymbols(world)) {
-    if (symbol.description === "deltaDirtyState" && (world as any)[symbol]) return true;
+    if (symbol.description === "deltaDirtyState") {
+      deltaSlot = symbol;
+      return !!(world as any)[symbol];
+    }
   }
   return false;
+};
+
+/**
+ * Plans made per world, by the components list (spawners pass the same list each batch): a plan is
+ * the components' validation and the queries they join, the same until the world registers a query
+ * or a component. Keyed weakly both ways, so neither a world nor a list is held by its plans.
+ */
+type PlanEntry = { plan: Plan | null; queries: number; components: number };
+const plans = new WeakMap<World, WeakMap<readonly SpawnComponent[], PlanEntry>>();
+const cachedPlan = (world: World, components: readonly SpawnComponent[]): Plan | null => {
+  if (isDeltaTracked(world)) return null;
+  let byList = plans.get(world);
+  if (!byList) plans.set(world, (byList = new WeakMap()));
+  let entry = byList.get(components);
+  if (entry && entry.queries === world.queries.size && entry.components === world.componentMap.size) return entry.plan;
+  const plan = planFor(world, components);
+  if (!entry) byList.set(components, (entry = { plan, queries: 0, components: 0 }));
+  entry.plan = plan;
+  entry.queries = world.queries.size;
+  entry.components = world.componentMap.size;
+  return plan;
 };
 
 const queryMatches = (query: Query, masks: number[]) => {
@@ -133,7 +160,7 @@ export const addEntities = (world: World, count: number, components: readonly Sp
   if (world.size - world.entityCursor + world.removed.length < count) {
     throw new Error(`yage addEntities: no room for ${count} more entities (size ${world.size})`);
   }
-  let plan = planFor(world, components);
+  let plan = cachedPlan(world, components);
   if (!plan) return addEach(world, count, components, options, eids);
 
   for (let i = 0; i < count; i++) eids.push(addEntity(world));
@@ -157,7 +184,7 @@ export const addEntities = (world: World, count: number, components: readonly Sp
     if (world.queries.size !== queryCount || world.componentMap.size !== componentCount) {
       queryCount = world.queries.size;
       componentCount = world.componentMap.size;
-      plan = plan && planFor(world, components);
+      plan = plan && cachedPlan(world, components);
     }
     if (plan) join(world, plan, eid);
     // Its columns are written already; addComponent sees the bits unset and adds it as usual.

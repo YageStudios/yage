@@ -4,7 +4,7 @@ import type { DependencyResolver } from "./order";
 import { orderComponents } from "./order";
 import type { ComponentData, EntityDefinition, EnumResolver, ValueContext } from "./types";
 import { hasDynamicValues, mapDefinitionValues } from "./values";
-import { addEntities } from "../../world/spawn";
+import { addEntities, type SpawnComponent } from "../../world/spawn";
 import { OwnedBy } from "../../world/owner";
 
 export type ComponentOverrides = Record<string, Record<string, unknown> | ((data: Record<string, unknown>) => Record<string, unknown>)>;
@@ -146,9 +146,11 @@ export const compileEntityDefinition = (definition: EntityDefinition, options: C
     return eid;
   };
 
+  let staticComponents: SpawnComponent[] | undefined;
   const spawnMany = (world: World, count: number, ctx?: SpawnContext, each?: (eid: number, index: number) => void): number[] => {
     const overrides = ctx?.overrides;
-    const bulk = ctx?.owner === undefined && !children.length && plans.every((p) => p.flat && typeof overrides?.[p.type] !== "function");
+    let bulk = ctx?.owner === undefined && !children.length;
+    for (let i = 0; bulk && i < plans.length; i++) bulk = plans[i].flat && typeof overrides?.[plans[i].type] !== "function";
     if (!bulk) {
       const eids: number[] = [];
       for (let i = 0; i < count; i++) {
@@ -158,10 +160,11 @@ export const compileEntityDefinition = (definition: EntityDefinition, options: C
       }
       return eids;
     }
-    const components = plans.map((plan) => {
-      const override = overrides?.[plan.type] as Record<string, unknown> | undefined;
+    // Without overrides the list is the same each batch, so addEntities' plan for it is kept.
+    const components = overrides ? plans.map((plan) => {
+      const override = overrides[plan.type] as Record<string, unknown> | undefined;
       return { schema: plan.schema, data: override ? { ...plan.template, ...override } : plan.template };
-    });
+    }) : (staticComponents ??= plans.map((plan) => ({ schema: plan.schema, data: plan.template })));
     return addEntities(world, count, components, { each });
   };
 
