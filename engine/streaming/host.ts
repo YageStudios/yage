@@ -44,8 +44,13 @@ import { empty } from "yage/utils/empty";
 import {
   clearSnapshot,
   createSnapshot,
-  packSnapshot,
+  packedSnapshotBytes,
+  packSnapshotInto,
   ByteWriter,
+  controlTickAt,
+  postAt,
+  POST_HEAD,
+  controlU16At,
   decodeMessage,
   encodeArrived,
   encodeDepart,
@@ -54,22 +59,23 @@ import {
   encodeLocate,
   encodeLog,
   encodeProfile,
-  encodeOverlay,
+  encodeOverlayInto,
   encodeReady,
   encodeStatic,
-  encodeStats,
+  encodeStatsInto,
   encodeExited,
   encodeSurveyed,
   encodeTransfer,
   encodeUnloaded,
   encodeSaved,
+  isControlAt,
   NO_HOST,
   Op,
   PROTOCOL_VERSION,
   Tier,
   type ArriveMessage,
-  encodeDone,
-  encodePost,
+  encodePostInto,
+  encodeDoneInto,
   PostKind,
   type LocateEntry,
   type Message,
@@ -275,12 +281,32 @@ type Chunk = {
   ctx: StepContext | null;
   /** Its last built snapshot, refilled when the next has as many slots (render and overlay keep neither). */
   snapshot: Snapshot | null;
-  /** sendSnapshots: the tick `wire` and `overlay` were built for, and how many sends of each are left. */
+  /**
+   * sendSnapshots: the tick the snapshot's message (`wireLength` bytes of `wire`) and its overlay's
+   * (`overlayLength` of `overlay`, 0: none) were built for, in buffers of the chunk's own, rewritten
+   * each round (what is sent is copied, by the transport or here).
+   */
   wireTick: number;
   wire: Uint8Array | null;
+  wireLength: number;
   overlay: Uint8Array | null;
-  wiresLeft: number;
-  overlaysLeft: number;
+  overlayLength: number;
+};
+
+/** A buffer of at least `need` bytes: `buffer` when it holds them, else a new one (a power of two, so it grows seldom). */
+const atLeast = (buffer: Uint8Array | null, need: number) => {
+  if (buffer && buffer.byteLength >= need) return buffer;
+  let size = 256;
+  while (size < need) size *= 2;
+  return new Uint8Array(size);
+};
+
+/** Sends `length` bytes of `buffer` (which the caller keeps): copied by a transport that copies, else as a copy of their own. */
+/** applyPosts' order: by source chunk, then by when each was posted. */
+const bySourceThenSeq = (a: Post, b: Post) => a.source - b.source || a.seq - b.seq;
+const sendBytes = (transport: ChunkTransport, buffer: Uint8Array, length: number) => {
+  if (transport.sendFrom) transport.sendFrom(buffer, 0, length);
+  else transport.send(buffer.slice(0, length), true);
 };
 
 type Subscription = { tier: Tier; snapshotEvery: number };
@@ -375,6 +401,11 @@ export class ChunkHost {
   private readonly seqs = new Map<number, number>();
   /** Chunks in key order (lockstep steps them so), rebuilt when chunks come or go. */
   private ordered: Chunk[] | null = null;
+  /** The chunks in the map's own order, made again only after one comes or goes (tick walks it: no iterator a tick). */
+  private listed: Chunk[] | null = null;
+  /** The peers' indices and links, in the map's order (canTick and the sends to every peer walk these). */
+  private readonly peerIndices: number[] = [];
+  private readonly peerLinks: ChunkTransport[] = [];
   /** The tick being run, while it runs. */
   private running = -1;
   /** The tick loop, parked while lockstep holds the host; a Limit or Done wakes it. */
@@ -435,7 +466,9 @@ export class ChunkHost {
     };
     this.connections.push(connection);
     this.trackedSet = null;
-    transport.onMessage((bytes) => this.receive(connection, bytes));
+    // A transport that lends its messages (a batching port) is read in place: no view per message.
+    if (transport.onMessageAt) transport.onMessageAt((buffer, offset, length) => this.receiveAt(connection, buffer, offset, length));
+    else transport.onMessage((bytes) => this.receive(connection, bytes));
     return () => {
       const index = this.connections.indexOf(connection);
       if (index >= 0) this.connections.splice(index, 1);
@@ -446,62 +479,82 @@ export class ChunkHost {
   /** Adds a direct link to another host, used for hand-offs to chunks it owns. */
   addPeer(index: number, transport: ChunkTransport) {
     if (this.shadow) throw new Error("ChunkHost: a shadow host has no peers");
+    if (!this.peers.has(index)) this.peerIndices.push(index);
     this.peers.set(index, transport);
-    transport.onMessage((bytes) => {
-      if (bytes[0] === Op.Done || bytes[0] === Op.Post) this.receivePeer(index, bytes);
-      else this.receive(null, bytes);
-    });
+    this.peerLinks.length = 0;
+    this.peers.forEach((link) => this.peerLinks.push(link));
+    // Done and Post read where they lie (a batching link lends its buffer): no message copy or object for them.
+    if (transport.onMessageAt)
+      transport.onMessageAt((buffer, offset, length) => {
+        const op = buffer[offset];
+        if (op === Op.Done && length >= 8) this.donePeer(index, controlTickAt(buffer, offset));
+        else if (op === Op.Post && length >= POST_HEAD) this.peerPost(postAt(buffer, offset, length, this.postHead));
+        else this.receive(null, offset === 0 && length === buffer.byteLength ? buffer : buffer.slice(offset, offset + length));
+      });
+    else
+      transport.onMessage((bytes) => {
+        if (bytes[0] === Op.Done || bytes[0] === Op.Post) this.receivePeer(index, bytes);
+        else this.receive(null, bytes);
+      });
   }
+  /** A peer's Post head, read in place (postAt). */
+  private readonly postHead = { kind: 0 as PostKind, tick: 0, source: 0, seq: 0 };
 
   start() {
     if (this.timer) return;
-    let interval = 1000 / this.module.tickRate;
-    let due = performance.now();
-    let speed = this.speed;
+    // The loop's clock in a typed array, not captured lets: a double written to a closure's variable is a
+    // heap number per write, and the loop writes them every tick.
+    const INTERVAL = 0, DUE = 1, SPEED = 2;
+    const clock = new Float64Array(3);
+    clock[INTERVAL] = 1000 / this.module.tickRate;
+    clock[DUE] = performance.now();
+    clock[SPEED] = this.speed;
+    // Held by lockstep: the Limit or Done that frees it wakes the loop at once (made once, not per park).
+    const wake = () => {
+      this.parked = null;
+      if (this.timer) clearTimeout(this.timer);
+      clock[DUE] = Math.max(clock[DUE], performance.now());
+      this.timer = setTimeout(loop, Math.max(0, clock[DUE] - performance.now()));
+    };
     const loop = () => {
-      if (this.speed !== speed) {
+      if (this.speed !== clock[SPEED]) {
         // A new speed starts from now: no burst of catch-up ticks, no skipped ones.
-        speed = this.speed;
-        due = performance.now();
+        clock[SPEED] = this.speed;
+        clock[DUE] = performance.now();
       }
-      if (speed <= 0) {
+      if (clock[SPEED] <= 0) {
         // Paused: nothing steps, nothing is skipped; resume where it stopped.
         this.timer = setTimeout(loop, 50);
         return;
       }
-      interval = 1000 / (this.module.tickRate * speed);
+      clock[INTERVAL] = 1000 / (this.module.tickRate * clock[SPEED]);
       if (!this.canTick()) {
         // Held by the campaign clock: wait for the slow host instead of skipping ahead.
-        due = performance.now() + interval;
+        clock[DUE] = performance.now() + clock[INTERVAL];
         if (this.lead > 0) {
-          // Held by lockstep: the Limit or Done that frees it wakes the loop at once.
-          this.parked = () => {
-            this.parked = null;
-            if (this.timer) clearTimeout(this.timer);
-            due = Math.max(due, performance.now());
-            this.timer = setTimeout(loop, Math.max(0, due - performance.now()));
-          };
+          this.parked = wake;
           this.timer = setTimeout(loop, 50);
           return;
         }
-        this.timer = setTimeout(loop, interval);
+        this.timer = setTimeout(loop, clock[INTERVAL]);
         return;
       }
       this.tick();
-      due += interval;
+      const interval = clock[INTERVAL];
+      clock[DUE] += interval;
       const now = performance.now();
       // In lockstep a tick is never skipped: behind, the clock slows instead.
-      if (this.lead > 0 && due < now - interval) due = now;
+      if (this.lead > 0 && clock[DUE] < now - interval) clock[DUE] = now;
       // Fall behind gracefully: never queue a burst of catch-up ticks. Skip the missed tick
       // numbers instead, so the clock keeps to wall time and hosts started together agree on it;
       // each chunk's next step covers the skipped ticks.
-      if (due < now - interval) {
-        let missed = Math.floor((now - due) / interval);
+      if (clock[DUE] < now - interval) {
+        let missed = Math.floor((now - clock[DUE]) / interval);
         if (this.maxLead > 0) missed = Math.max(0, Math.min(missed, this.committed + this.maxLead - this.tickCount));
         this.tickCount += missed;
-        due += missed * interval;
+        clock[DUE] += missed * interval;
       }
-      this.timer = setTimeout(loop, Math.max(0, due - now));
+      this.timer = setTimeout(loop, Math.max(0, clock[DUE] - now));
     };
     this.timer = setTimeout(loop, 0);
   }
@@ -515,6 +568,27 @@ export class ChunkHost {
 
   // -------------------------------------------------------------------------------------------
   // Messages
+
+  /**
+   * A client's message lent as `length` bytes of `buffer` from `offset` (ChunkTransport.onMessageAt):
+   * the per-tick controls (Limit, Commit, Resume, Speed) are read in place, the rest from a copy of
+   * their own, as receive keeps what it is handed.
+   */
+  private receiveAt(connection: Connection, buffer: Uint8Array, offset: number, length: number) {
+    if (!isControlAt(buffer, offset, length) || (connection.version !== null && connection.version !== PROTOCOL_VERSION)) {
+      this.receive(connection, offset === 0 && length === buffer.byteLength ? buffer : buffer.slice(offset, offset + length));
+      return;
+    }
+    const op = buffer[offset];
+    if (op === Op.Limit) {
+      this.limit = Math.max(this.limit, controlTickAt(buffer, offset));
+      this.parked?.();
+    } else if (op === Op.Commit) {
+      this.committed = Math.max(this.committed, controlTickAt(buffer, offset));
+      this.maxLead = controlU16At(buffer, offset);
+    } else if (op === Op.Resume) this.resume(controlTickAt(buffer, offset));
+    else this.speed = controlU16At(buffer, offset) / 100;
+  }
 
   receive(connection: Connection | null, bytes: Uint8Array) {
     let message: Message;
@@ -685,13 +759,26 @@ export class ChunkHost {
   /** A peer's lockstep message: a post to queue for its tick, or the end of one of its ticks. */
   private receivePeer(index: number, bytes: Uint8Array) {
     const message = decodeMessage(bytes);
-    if (message.op === Op.Done) {
-      this.peerDone.set(index, Math.max(this.peerDone.get(index) ?? -1, message.tick));
-      this.parked?.();
-    } else if (message.op === Op.Post) {
-      if (message.tick < this.tickCount) this.log(2, `Lockstep: a post for tick ${message.tick} came after it ran (now ${this.tickCount})`);
-      this.queuePost(message.tick, { kind: message.kind, source: message.source, seq: message.seq, bytes: message.bytes.slice() });
+    if (message.op === Op.Done) this.donePeer(index, message.tick);
+    else if (message.op === Op.Post) {
+      const head = this.postHead;
+      head.kind = message.kind;
+      head.tick = message.tick;
+      head.source = message.source;
+      head.seq = message.seq;
+      this.peerPost(message.bytes.slice());
     }
+  }
+  /** Peer `index` has run `tick`. */
+  private donePeer(index: number, tick: number) {
+    this.peerDone.set(index, Math.max(this.peerDone.get(index) ?? -1, tick));
+    this.parked?.();
+  }
+  /** A peer's post (its head in postHead), queued for its tick. */
+  private peerPost(bytes: Uint8Array) {
+    const head = this.postHead;
+    if (head.tick < this.tickCount) this.log(2, `Lockstep: a post for tick ${head.tick} came after it ran (now ${this.tickCount})`);
+    this.queuePost(head.tick, { kind: head.kind, source: head.source, seq: head.seq, bytes });
   }
 
   /**
@@ -731,24 +818,29 @@ export class ChunkHost {
     this.seqs.set(source, seq + 1);
     const host = to === null ? null : this.chunks.has(to) ? this.selfIndex : this.route.get(to);
     if (to === null || host === this.selfIndex) this.queuePost(tick, { kind, source, seq, bytes });
-    const message = encodePost(tick, kind, source, seq, bytes);
+    if (to !== null && host === this.selfIndex) return;
+    // Written once into the host's writer, then copied into each link's batch (sendBytes): no message buffer of its own.
+    const message = encodePostInto(this.postWriter.reset(), tick, kind, source, seq, bytes);
     if (to === null) {
-      for (const peer of this.peers.values()) peer.send(message);
+      for (let i = 0; i < this.peerLinks.length; i++) sendBytes(this.peerLinks[i], message.written, message.offset);
       return;
     }
-    if (host === this.selfIndex) return;
     const peer = host === undefined || host === null ? undefined : this.peers.get(host);
-    if (peer) peer.send(message, true);
+    if (peer) sendBytes(peer, message.written, message.offset);
     else this.log(2, `Lockstep: no link to the host of chunk ${to}; a hand-off was lost`);
   }
+
+  /** post's message, written here each time. */
+  private readonly postWriter = new ByteWriter(1024);
 
   /** The posts for `tick`, in source-chunk order: hand-offs land, module posts reach the module. */
   private applyPosts(tick: number) {
     const list = this.posts.get(tick);
     if (!list) return;
     this.posts.delete(tick);
-    list.sort((a, b) => a.source - b.source || a.seq - b.seq);
-    for (const post of list) {
+    list.sort(bySourceThenSeq);
+    for (let i = 0; i < list.length; i++) {
+      const post = list[i];
       if (post.kind === PostKind.Module) {
         this.module.receive?.(post.bytes, tick);
         this.touchAll();
@@ -780,7 +872,8 @@ export class ChunkHost {
     const size = this.module.chunkSize;
     const dx = (fx - cx) * size;
     const dy = (fy - cy) * size;
-    const [xs, ys] = this.positionColumns(chunk.world);
+    const xs = this.positionXs(chunk.world);
+    const ys = this.positionYs(chunk.world);
     const { added, rejected, rejectedCount } = putRows(chunk.world, this.module.components, message.rows, message.count, (_, eid) => {
       xs[eid] += dx;
       ys[eid] += dy;
@@ -804,7 +897,8 @@ export class ChunkHost {
     const size = this.module.chunkSize;
     const dx = (fx - cx) * size;
     const dy = (fy - cy) * size;
-    const [xs, ys] = this.positionColumns(chunk.world);
+    const xs = this.positionXs(chunk.world);
+    const ys = this.positionYs(chunk.world);
     const { added, rejectedCount } = putRows(chunk.world, this.module.components, rows, count, (_, eid) => {
       xs[eid] += dx;
       ys[eid] += dy;
@@ -849,11 +943,22 @@ export class ChunkHost {
     return (this.ordered ??= [...this.chunks.values()].sort((a, b) => a.key - b.key));
   }
 
+  private inMapOrder(): Chunk[] {
+    return (this.listed ??= [...this.chunks.values()]);
+  }
+
   private broadcast(bytes: Uint8Array) {
     for (let i = 0; i < this.connections.length; i++) {
       this.connections[i].transport.send(bytes, i === this.connections.length - 1);
     }
   }
+
+  /** As broadcast, for what `writer` holds (kept by the writer: each connection is sent a copy). */
+  private broadcastWritten(writer: ByteWriter) {
+    for (let i = 0; i < this.connections.length; i++) sendBytes(this.connections[i].transport, writer.written, writer.offset);
+  }
+  /** tick's Stats message, written here each tick. */
+  private readonly statsWriter = new ByteWriter(1024);
 
   private log(level: number, text: string) {
     this.broadcast(encodeLog(level, text));
@@ -906,7 +1011,7 @@ export class ChunkHost {
     const payload = this.serialize(chunk);
     deleteWorld(chunk.world);
     this.chunks.delete(key);
-    this.ordered = null;
+    this.ordered = this.listed = null;
     this.route.delete(key);
     for (const connection of this.connections) connection.sentStatic.delete(key);
     return payload;
@@ -919,10 +1024,10 @@ export class ChunkHost {
 
   private addChunk(space: number, cx: number, cy: number, world: World) {
     const key = spaceChunkKey(space, cx, cy);
-    const chunk: Chunk = { key, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, wireTick: -1, wire: null, overlay: null, wiresLeft: 0, overlaysLeft: 0 };
+    const chunk: Chunk = { key, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, wireTick: -1, wire: null, wireLength: 0, overlay: null, overlayLength: 0 };
     this.chunks.set(key, chunk);
     this.chunkOf.set(world, chunk);
-    this.ordered = null;
+    this.ordered = this.listed = null;
     this.route.set(key, this.selfIndex);
     this.trackDirty = true;
   }
@@ -945,8 +1050,8 @@ export class ChunkHost {
   }
 
   private isHot(key: number) {
-    for (const connection of this.connections) {
-      if (connection.subscriptions.get(key)?.tier === Tier.Hot) return true;
+    for (let i = 0; i < this.connections.length; i++) {
+      if (this.connections[i].subscriptions.get(key)?.tier === Tier.Hot) return true;
     }
     return false;
   }
@@ -958,7 +1063,9 @@ export class ChunkHost {
   canTick() {
     if (this.lead > 0) {
       if (this.tickCount >= this.limit) return false;
-      for (const index of this.peers.keys()) if (Math.max(this.peerDone.get(index) ?? -1, this.startTick - 1) < this.tickCount - this.lead) return false;
+      for (let i = 0; i < this.peerIndices.length; i++) {
+        if (Math.max(this.peerDone.get(this.peerIndices[i]) ?? -1, this.startTick - 1) < this.tickCount - this.lead) return false;
+      }
       return true;
     }
     return this.maxLead <= 0 || this.tickCount < this.committed + this.maxLead;
@@ -998,7 +1105,9 @@ export class ChunkHost {
       this.lap("posts in");
     }
 
-    for (const chunk of lockstep ? this.inOrder() : this.chunks.values()) {
+    const chunks = lockstep ? this.inOrder() : this.inMapOrder();
+    for (let c = 0; c < chunks.length; c++) {
+      const chunk = chunks[c];
       const hot = lockstep ? this.simHot.has(chunk.key) : this.isHot(chunk.key);
       if (!hot && (tick + chunk.phase) % warmEvery !== 0) continue;
       // Normally 1 (hot) or warmEvery (warm); more when the clock skipped ticks or a slot was missed.
@@ -1054,9 +1163,11 @@ export class ChunkHost {
     this.lastBusyMs = performance.now() - start;
     profiler.busyMs[0] = this.lastBusyMs;
     profiler.ticked();
-    this.broadcast(encodeStats(tick, this.lastBusyMs, stats, statsCount));
+    this.broadcastWritten(encodeStatsInto(this.statsWriter.reset(), tick, this.lastBusyMs, stats, statsCount));
     if (lockstep) {
-      for (const peer of this.peers.values()) peer.send(encodeDone(tick));
+      // Written once, then copied into each link's batch (sendBytes).
+      const done = encodeDoneInto(this.postWriter.reset(), tick);
+      for (let i = 0; i < this.peerLinks.length; i++) sendBytes(this.peerLinks[i], done.written, done.offset);
       this.running = -1;
     }
     const window = profiler.take();
@@ -1089,9 +1200,12 @@ export class ChunkHost {
     return (world as any)(this.module.gid.component).store[this.module.gid.field];
   }
 
-  private positionColumns(world: World): [Float32Array | Float64Array, Float32Array | Float64Array] {
-    const store = (world as any)(this.module.position.component).store;
-    return [store[this.module.position.x], store[this.module.position.y]];
+  /** A world's position columns (x, then y): read apart, since a fresh pair array a call was garbage per chunk per step. */
+  private positionXs(world: World): Float32Array | Float64Array {
+    return (world as any)(this.module.position.component).store[this.module.position.x];
+  }
+  private positionYs(world: World): Float32Array | Float64Array {
+    return (world as any)(this.module.position.component).store[this.module.position.y];
   }
 
   /**
@@ -1179,7 +1293,7 @@ export class ChunkHost {
     tracked.forEach(this.writeLocation);
     // A full scan found nothing new; wait for the next change before scanning again.
     this.trackDirty = false;
-    if (this.locateCount) this.broadcast(this.locateWriter.setU32(5, this.locateCount).finish());
+    if (this.locateCount) this.broadcastWritten(this.locateWriter.setU32(5, this.locateCount));
   }
   private readonly forgetUntracked = (_: number, gid: number) => {
     if (!this.trackedSet!.has(gid)) this.missing.delete(gid);
@@ -1218,19 +1332,17 @@ export class ChunkHost {
       this.sendConnection.subscriptions.forEach(this.queueSnapshot, this);
     }
     this.sendConnection = null;
-    // The last send of each snapshot (and overlay) moves its buffer instead of copying it.
+    // Every snapshot, then every overlay, each from its chunk's own buffers (kept for its next round).
     const count = this.sendCount;
     for (let i = 0; i < count; i++) {
       const chunk = this.sendOf[i];
-      this.sendTo[i].transport.send(chunk.wire!, --chunk.wiresLeft === 0);
+      sendBytes(this.sendTo[i].transport, chunk.wire!, chunk.wireLength);
     }
     for (let i = 0; i < count; i++) {
       const chunk = this.sendOf[i];
-      if (chunk.overlay) this.sendTo[i].transport.send(chunk.overlay, --chunk.overlaysLeft === 0);
+      if (chunk.overlayLength) sendBytes(this.sendTo[i].transport, chunk.overlay!, chunk.overlayLength);
     }
     for (let i = 0; i < count; i++) {
-      const chunk = this.sendOf[i];
-      chunk.wire = chunk.overlay = null;
       this.sendTo[i] = null!;
       this.sendOf[i] = null!;
     }
@@ -1243,7 +1355,7 @@ export class ChunkHost {
     if (tick % subscription.snapshotEvery !== 0) return;
     const chunk = this.chunks.get(key);
     if (!chunk) return;
-    if (chunk.wireTick !== tick || !chunk.wire) {
+    if (chunk.wireTick !== tick) {
       const slots = snapshotSlots(chunk.world);
       let snapshot = chunk.snapshot;
       if (snapshot && snapshot.count === slots && snapshot.space === chunk.space && snapshot.cx === chunk.cx && snapshot.cy === chunk.cy) clearSnapshot(snapshot, tick);
@@ -1251,16 +1363,15 @@ export class ChunkHost {
       snapshot.tint.fill(EMPTY_SLOT);
       this.module.render(chunk.world, snapshot);
       const extra = this.module.overlay?.(chunk.world, snapshot);
-      chunk.overlay = extra ? encodeOverlay(chunk.cx, chunk.cy, tick, extra, chunk.space) : null;
+      if (extra) {
+        chunk.overlay = atLeast(chunk.overlay, extra.byteLength + 16);
+        chunk.overlayLength = encodeOverlayInto(chunk.overlay, chunk.cx, chunk.cy, tick, extra, chunk.space);
+      } else chunk.overlayLength = 0;
       // Holes (removed, hidden or upstairs entities) aren't sent; the client's decode puts them back.
-      chunk.wire = packSnapshot(snapshot);
-      // Sent as it is, its buffer moves on the last send: the next snapshot gets its own.
-      if (chunk.wire === snapshot.bytes) chunk.snapshot = null;
+      chunk.wire = atLeast(chunk.wire, packedSnapshotBytes(snapshot));
+      chunk.wireLength = packSnapshotInto(snapshot, chunk.wire);
       chunk.wireTick = tick;
-      chunk.wiresLeft = chunk.overlaysLeft = 0;
     }
-    chunk.wiresLeft++;
-    if (chunk.overlay) chunk.overlaysLeft++;
     const at = this.sendCount++;
     this.sendTo[at] = this.sendConnection!;
     this.sendOf[at] = chunk;
@@ -1277,26 +1388,55 @@ export class ChunkHost {
   private handOff(chunk: Chunk) {
     const { chunkSize: size, margin, components } = this.module;
     const world = chunk.world;
-    const [xs, ys] = this.positionColumns(world);
+    const xs = this.positionXs(world);
+    const ys = this.positionYs(world);
     const positionMask = (world as any)(this.module.position.component);
     const dense = world.entitySparseSet.dense;
-    let leaving: Map<number, number[]> | null = null;
+    // Who leaves for where, in scratch (a step's Map of lists, its keys past the small-integer range, was
+    // garbage each time someone crossed); grouped below by target, in first-seen order, eids in entity order.
+    const reentered = this.handingOff;
+    const keys = reentered ? [] : this.leaveKeys;
+    const leavers = reentered ? [] : this.leaveEids;
+    const eids = reentered ? [] : this.leaveGroup;
+    keys.length = 0;
+    leavers.length = 0;
     for (let i = 0; i < dense.length; i++) {
       const eid = dense[i];
       const x = xs[eid];
       const y = ys[eid];
       if (x >= -margin && y >= -margin && x < size + margin && y < size + margin) continue;
       if (!hasPosition(world, positionMask, eid)) continue;
-      const target = spaceChunkKey(chunk.space, chunk.cx + Math.floor(x / size), chunk.cy + Math.floor(y / size));
-      leaving ??= new Map();
-      let list = leaving.get(target);
-      if (!list) leaving.set(target, (list = []));
-      list.push(eid);
+      keys.push(spaceChunkKey(chunk.space, chunk.cx + Math.floor(x / size), chunk.cy + Math.floor(y / size)));
+      leavers.push(eid);
     }
-    if (!leaving) return;
+    if (!keys.length) return;
     this.touch(world);
+    this.handingOff = true;
+    try {
+      this.handOffGroups(chunk, keys, leavers, eids);
+    }
+    finally {
+      this.handingOff = reentered;
+    }
+  }
+  /** handOff's scratch: each leaver's target chunk key and eid, and one target's eids. */
+  private readonly leaveKeys: number[] = [];
+  private readonly leaveEids: number[] = [];
+  private readonly leaveGroup: number[] = [];
+  private handingOff = false;
 
-    for (const [target, eids] of leaving) {
+  private handOffGroups(chunk: Chunk, keys: number[], leavers: number[], eids: number[]) {
+    const { components } = this.module;
+    const world = chunk.world;
+    for (let first = 0; first < keys.length; first++) {
+      const target = keys[first];
+      if (target !== target) continue;
+      eids.length = 0;
+      for (let j = first; j < keys.length; j++)
+        if (keys[j] === target) {
+          eids.push(leavers[j]);
+          keys[j] = NaN;
+        }
       const tx = chunkX(target);
       const ty = chunkY(target);
       if (this.lead > 0) {
@@ -1309,7 +1449,7 @@ export class ChunkHost {
           continue;
         }
         if (this.sealed(chunk) || !into || host === undefined || host === NO_HOST) {
-          for (const eid of eids) this.bounce(world, eid);
+          for (let i = 0; i < eids.length; i++) this.bounce(world, eids[i]);
           continue;
         }
         this.need(target);
@@ -1326,7 +1466,7 @@ export class ChunkHost {
       }
       const host = this.route.get(target);
       if (host === undefined || host === NO_HOST || host === this.selfIndex) {
-        for (const eid of eids) this.bounce(world, eid);
+        for (let i = 0; i < eids.length; i++) this.bounce(world, eids[i]);
         continue;
       }
       const rows = takeRows(world, components, eids);
@@ -1337,7 +1477,8 @@ export class ChunkHost {
 
   private bounce(world: World, eid: number) {
     const size = this.module.chunkSize;
-    const [xs, ys] = this.positionColumns(world);
+    const xs = this.positionXs(world);
+    const ys = this.positionYs(world);
     xs[eid] = Math.min(Math.max(xs[eid], 0), size - 0.01);
     ys[eid] = Math.min(Math.max(ys[eid], 0), size - 0.01);
     this.module.bounced?.(world, eid);
@@ -1373,7 +1514,8 @@ export class ChunkHost {
     const size = this.module.chunkSize;
     const dx = (fx - cx) * size;
     const dy = (fy - cy) * size;
-    const [xs, ys] = this.positionColumns(chunk.world);
+    const xs = this.positionXs(chunk.world);
+    const ys = this.positionYs(chunk.world);
     const arrived = this.module.arrived;
     const { added, rejected, rejectedCount } = putRows(chunk.world, this.module.components, rows, count, (_, eid) => {
       xs[eid] += dx;
@@ -1453,7 +1595,8 @@ export class ChunkHost {
       reply(0);
       return;
     }
-    const [xs, ys] = this.positionColumns(world);
+    const xs = this.positionXs(world);
+    const ys = this.positionYs(world);
     const { added } = putRows(world, this.module.components, message.rows, message.count);
     this.touch(world);
     for (const eid of added) {
@@ -1490,12 +1633,17 @@ const hasPosition = (world: World, component: any, eid: number) =>
 export const runChunkHostWorker = (module: ChunkModule, options: Pick<ChunkHostOptions, "shadow"> = {}) => {
   const host = new ChunkHost(module, { deferGenerates: true, ...options });
   const scope = globalThis as unknown as Parameters<typeof portTransport>[0];
-  const upstream = portTransport(scope, (data) => {
-    const control = data as { type?: string; peers?: { index: number; port: MessagePort }[] };
-    if (control?.type === "yage-chunk-peers") {
-      for (const peer of control.peers ?? []) host.addPeer(peer.index, portTransport(peer.port));
-    }
-  });
+  // To the page, a tick's messages go as one batch, in buffers the page hands back (portTransport `batch`).
+  const upstream = portTransport(
+    scope,
+    (data) => {
+      const control = data as { type?: string; peers?: { index: number; port: MessagePort }[] };
+      if (control?.type === "yage-chunk-peers") {
+        for (const peer of control.peers ?? []) host.addPeer(peer.index, portTransport(peer.port, undefined, { batch: true }));
+      }
+    },
+    { batch: true }
+  );
   host.attach(upstream);
   host.start();
   return host;

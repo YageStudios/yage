@@ -15,31 +15,58 @@ export const footprintIsRectangle = (rings: StaticFootprint, w: number, h: numbe
 
 /** Even-odd containment includes the perimeter, so a point on a wall belongs to its building. */
 export const footprintContains = (rings: StaticFootprint, point: Point) => {
+  const p = POINTS;
+  (p[0] = point.x), (p[1] = point.y);
+  return footprintContainsAt(rings, p, 0);
+};
+
+/** Points handed to the array variants by the Point ones. */
+const POINTS = new Float64Array(4);
+
+/**
+ * footprintContains for the point (p[i], p[i + 1]): read from a scratch array, so a point worked out
+ * per frame crosses no call as a boxed number (yage AGENTS.md, zero GC).
+ */
+export const footprintContainsAt = (rings: StaticFootprint, p: Float64Array, i0: number) => {
+  const px = p[i0],
+    py = p[i0 + 1];
   let inside = false;
-  for (const ring of rings)
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
     for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
       const a = ring[j],
         b = ring[i];
-      const cross = (point.x - a.x) * (b.y - a.y) - (point.y - a.y) * (b.x - a.x);
+      const cross = (px - a.x) * (b.y - a.y) - (py - a.y) * (b.x - a.x);
       if (
         Math.abs(cross) <= EPS &&
-        point.x >= Math.min(a.x, b.x) - EPS &&
-        point.x <= Math.max(a.x, b.x) + EPS &&
-        point.y >= Math.min(a.y, b.y) - EPS &&
-        point.y <= Math.max(a.y, b.y) + EPS
+        px >= Math.min(a.x, b.x) - EPS &&
+        px <= Math.max(a.x, b.x) + EPS &&
+        py >= Math.min(a.y, b.y) - EPS &&
+        py <= Math.max(a.y, b.y) + EPS
       )
         return true;
-      if (a.y > point.y !== b.y > point.y && point.x < a.x + ((point.y - a.y) * (b.x - a.x)) / (b.y - a.y)) inside = !inside;
+      if (a.y > py !== b.y > py && px < a.x + ((py - a.y) * (b.x - a.x)) / (b.y - a.y)) inside = !inside;
     }
+  }
   return inside;
 };
 
 /** Whether the screen-down segment meets the footprint, including concave edges and holes. */
 export const footprintCovers = (rings: StaticFootprint, from: Point, to: Point) => {
-  if (footprintContains(rings, from) || footprintContains(rings, to)) return true;
-  const dx = to.x - from.x,
-    dy = to.y - from.y;
-  for (const ring of rings)
+  const p = POINTS;
+  (p[0] = from.x), (p[1] = from.y), (p[2] = to.x), (p[3] = to.y);
+  return footprintCoversAt(rings, p, 0, 2);
+};
+
+/** footprintCovers for the segment from (p[i], p[i + 1]) to (p[j], p[j + 1]); see footprintContainsAt. */
+export const footprintCoversAt = (rings: StaticFootprint, p: Float64Array, i0: number, j0: number) => {
+  if (footprintContainsAt(rings, p, i0) || footprintContainsAt(rings, p, j0)) return true;
+  const fx = p[i0],
+    fy = p[i0 + 1];
+  const dx = p[j0] - fx,
+    dy = p[j0 + 1] - fy;
+  for (let r = 0; r < rings.length; r++) {
+    const ring = rings[r];
     for (let i = 0; i < ring.length; i++) {
       const a = ring[i],
         b = ring[(i + 1) % ring.length];
@@ -47,12 +74,13 @@ export const footprintCovers = (rings: StaticFootprint, from: Point, to: Point) 
         ey = b.y - a.y,
         det = dx * ey - dy * ex;
       if (Math.abs(det) <= EPS) continue;
-      const ax = a.x - from.x,
-        ay = a.y - from.y;
+      const ax = a.x - fx,
+        ay = a.y - fy;
       const t = (ax * ey - ay * ex) / det,
         u = (ax * dy - ay * dx) / det;
       if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return true;
     }
+  }
   return false;
 };
 

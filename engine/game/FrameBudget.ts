@@ -49,18 +49,17 @@ export const QUIET_FRAME_MS = 25;
 /** Quiet frames in a row before spare work may run. */
 export const SPARE_AFTER_FRAMES = 10;
 
-let started = -1;
-let spent = 0;
-let fixed = 0;
+/**
+ * The budget's clock readings (ms), in a Float64Array: a module `let` holding a fractional number boxes a fresh
+ * HeapNumber at each store, and these change every ask and every frame. STARTED and LAST_BEGIN are -1 outside a
+ * frame / before the first; WALL is performance.now() at the frame's start, whatever clock `beginFrame` was given
+ * (asks measure against it); TARGET is NaN while the target follows the display.
+ */
+const T = new Float64Array(9);
+const STARTED = 0, SPENT = 1, FIXED = 2, LAST_BEGIN = 3, BUILD_IDLE_SINCE = 4, SPARE = 5, WALL = 6, TARGET = 7, DISPLAY_TARGET = 8;
+T[STARTED] = -1; T[LAST_BEGIN] = -1; T[BUILD_IDLE_SINCE] = -1; T[TARGET] = NaN; T[DISPLAY_TARGET] = FRAME_TARGET_MS;
 let loading = false;
-let lastBegin = -1;
 let quiet = 0;
-let buildIdleSince = -1;
-let spare = 0;
-/** performance.now() at the frame's start, whatever clock `beginFrame` was given: asks measure against it. */
-let wall = 0;
-let target: number | null = null;
-let displayTarget = FRAME_TARGET_MS;
 const intervals = new Float64Array(INTERVALS);
 let intervalCount = 0;
 let frameNo = 0;
@@ -97,41 +96,41 @@ function waitedLonger(this: typeof ahead, w: Waiting, owner: string) {
 
 /** Marks a frame's start (and judges the last one, begin to begin, as quiet or not). */
 export const beginFrame = (now = performance.now()) => {
-  if (lastBegin >= 0 && now >= lastBegin && spent - spare < QUIET_SPENT_MS) {
-    if (buildIdleSince < 0) buildIdleSince = lastBegin;
-  } else buildIdleSince = -1;
-  quiet = lastBegin >= 0 && now - lastBegin < QUIET_FRAME_MS && spent - spare < QUIET_SPENT_MS ? quiet + 1 : 0;
-  if (lastBegin >= 0 && now > lastBegin) {
-    intervals[intervalCount++ % INTERVALS] = now - lastBegin;
+  if (T[LAST_BEGIN] >= 0 && now >= T[LAST_BEGIN] && T[SPENT] - T[SPARE] < QUIET_SPENT_MS) {
+    if (T[BUILD_IDLE_SINCE] < 0) T[BUILD_IDLE_SINCE] = T[LAST_BEGIN];
+  } else T[BUILD_IDLE_SINCE] = -1;
+  quiet = T[LAST_BEGIN] >= 0 && now - T[LAST_BEGIN] < QUIET_FRAME_MS && T[SPENT] - T[SPARE] < QUIET_SPENT_MS ? quiet + 1 : 0;
+  if (T[LAST_BEGIN] >= 0 && now > T[LAST_BEGIN]) {
+    intervals[intervalCount++ % INTERVALS] = now - T[LAST_BEGIN];
     // The display's rate, from the middle interval: a missed frame or two doesn't move it.
-    if (intervalCount >= RATE_AFTER && intervalCount % 30 === 0) displayTarget = Math.min(FRAME_TARGET_MS, median() * FRAME_TARGET_SHARE);
+    if (intervalCount >= RATE_AFTER && intervalCount % 30 === 0) T[DISPLAY_TARGET] = Math.min(FRAME_TARGET_MS, median() * FRAME_TARGET_SHARE);
   }
   stages.forEach(stageEnd);
   frameNo++;
   floored = false;
   waiting.forEach(dropStale, waiting);
-  lastBegin = now;
-  started = now;
-  wall = performance.now();
-  spent = 0;
-  spare = 0;
+  T[LAST_BEGIN] = now;
+  T[STARTED] = now;
+  T[WALL] = performance.now();
+  T[SPENT] = 0;
+  T[SPARE] = 0;
 };
 
 /** The frame time builders fill up to now (ms): set with setFrameTarget, else from the display's rate. */
-export const frameTarget = () => target ?? displayTarget;
+export const frameTarget = () => (T[TARGET] === T[TARGET] ? T[TARGET] : T[DISPLAY_TARGET]);
 
 /** Fixes the frame target (ms), e.g. from a quality setting; null follows the display's rate again. */
 export const setFrameTarget = (ms: number | null) => {
-  target = ms;
+  T[TARGET] = ms ?? NaN;
 };
 
 /** Marks a frame's end: what it took, less what builders spent, is the fixed cost the next frames expect. */
 export const endFrame = (now = performance.now()) => {
-  if (started < 0) return;
-  const cost = Math.max(0, now - started - spent);
-  if (!loading && spent > 0 && cost + spent > frameTarget() + 0.5) overruns++;
-  fixed = cost > fixed ? cost : fixed * 0.9 + cost * 0.1;
-  started = -1;
+  if (T[STARTED] < 0) return;
+  const cost = Math.max(0, now - T[STARTED] - T[SPENT]);
+  if (!loading && T[SPENT] > 0 && cost + T[SPENT] > frameTarget() + 0.5) overruns++;
+  T[FIXED] = cost > T[FIXED] ? cost : T[FIXED] * 0.9 + cost * 0.1;
+  T[STARTED] = -1;
 };
 
 /**
@@ -139,11 +138,11 @@ export const endFrame = (now = performance.now()) => {
  * it is `cap`. Callers still make at least one step of progress per run when it is 0.
  */
 export const frameAllowance = (cap = Infinity) => {
-  if (started < 0) return cap;
-  if (loading) return Math.max(0, LOADING_TARGET_MS - spent);
+  if (T[STARTED] < 0) return cap;
+  if (loading) return Math.max(0, LOADING_TARGET_MS - T[SPENT]);
   // The fixed work so far this frame, if it already ran past the estimate, is what the frame costs.
-  const fixedSoFar = performance.now() - wall - spent;
-  return Math.max(0, Math.min(cap, frameTarget() - Math.max(fixed, fixedSoFar) - spent));
+  const fixedSoFar = performance.now() - T[WALL] - T[SPENT];
+  return Math.max(0, Math.min(cap, frameTarget() - Math.max(T[FIXED], fixedSoFar) - T[SPENT]));
 };
 
 /**
@@ -157,7 +156,7 @@ export const frameFloor = (owner: string, allowed: number, floor: number): numbe
     waiting.delete(owner);
     return allowed;
   }
-  if (started < 0 || loading) return floor;
+  if (T[STARTED] < 0 || loading) return floor;
   let mine = waiting.get(owner);
   if (!mine) waiting.set(owner, (mine = { since: frameNo, asked: frameNo }));
   mine.asked = frameNo;
@@ -173,7 +172,7 @@ export const frameFloor = (owner: string, allowed: number, floor: number): numbe
 
 /** Reports `ms` of deferrable work done this frame. */
 export const frameSpent = (ms: number) => {
-  spent += ms;
+  T[SPENT] += ms;
 };
 
 /** Turns loading on (builders get LOADING_TARGET_MS a frame, caps aside) or off. */
@@ -186,20 +185,20 @@ export const frameQuiet = () => quiet;
 
 /** How long required builders have been idle, independently of render speed. Optional spare work is excluded. */
 export const frameBuildIdleMs = () =>
-  buildIdleSince < 0 || spent - spare >= QUIET_SPENT_MS ? 0 : lastBegin - buildIdleSince;
+  T[BUILD_IDLE_SINCE] < 0 || T[SPENT] - T[SPARE] >= QUIET_SPENT_MS ? 0 : T[LAST_BEGIN] - T[BUILD_IDLE_SINCE];
 
 /** Forgets the estimate (a new scene). */
 export const resetFrameBudget = () => {
-  started = -1;
-  spent = 0;
-  fixed = 0;
+  T[STARTED] = -1;
+  T[SPENT] = 0;
+  T[FIXED] = 0;
   loading = false;
-  lastBegin = -1;
+  T[LAST_BEGIN] = -1;
   quiet = 0;
-  buildIdleSince = -1;
-  spare = 0;
-  target = null;
-  displayTarget = FRAME_TARGET_MS;
+  T[BUILD_IDLE_SINCE] = -1;
+  T[SPARE] = 0;
+  T[TARGET] = NaN;
+  T[DISPLAY_TARGET] = FRAME_TARGET_MS;
   intervalCount = 0;
   frameNo = 0;
   floored = false;
@@ -259,7 +258,7 @@ export const frameStats = (reset = false) => {
  * time comes off the frame's room but doesn't break the quiet streak. Returns whether it ran.
  */
 export const withinSpare = (cap: number, work: (budget: number) => void): boolean => {
-  if (started >= 0 && quiet < SPARE_AFTER_FRAMES) return false;
+  if (T[STARTED] >= 0 && quiet < SPARE_AFTER_FRAMES) return false;
   const budget = frameAllowance(cap);
   if (budget <= 0) return false;
   const t = performance.now();
@@ -267,8 +266,8 @@ export const withinSpare = (cap: number, work: (budget: number) => void): boolea
     work(budget);
   } finally {
     const ms = performance.now() - t;
-    spent += ms;
-    if (started >= 0) spare += ms;
+    T[SPENT] += ms;
+    if (T[STARTED] >= 0) T[SPARE] += ms;
   }
   return true;
 };

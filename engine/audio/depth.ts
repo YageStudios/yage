@@ -2,7 +2,7 @@
 import { clamp, curveFor, finite, nonnegative, positive, randomSource } from "./dsp";
 import { hz } from "./notes";
 import type { Voice } from "./voice";
-import type { BloomOptions, CloudOptions, MaterialVoice, ResonatorOptions, SpaceOptions, StringOptions } from "./types";
+import type { BloomOptions, CloudOptions, MaterialVoice, NoiseOptions, ResonatorOptions, SpaceOptions, StringOptions } from "./types";
 
 type Context = AudioContext | OfflineAudioContext;
 const rooms = new WeakMap<Context, Map<string, AudioBuffer>>();
@@ -117,8 +117,13 @@ export function makeSpace(v: Voice, options: SpaceOptions, output: AudioNode): {
   return { input, nodes, tail: convolver.buffer.duration + pre + (echo ? delayTime * 4.108 : 0) };
 }
 
-function route(v: Voice, node: AudioNode, pan: number): StereoPannerNode {
-  const p = v.ctx.createStereoPanner(); p.pan.value = clamp(finite(pan, "layer pan"), -1, 1); node.connect(p); p.connect(v.dest); return p;
+/** Doubles handed to route() and carried round resonate()'s loop: [pan, latest end]. A
+ * computed double passed or kept across a call would be boxed on every mode. */
+const SCRATCH = new Float64Array(2);
+const PAN = 0, LATEST = 1;
+/** Pans `node` by SCRATCH[PAN] into the voice. */
+function route(v: Voice, node: AudioNode): StereoPannerNode {
+  const p = v.ctx.createStereoPanner(); p.pan.value = clamp(finite(SCRATCH[PAN], "layer pan"), -1, 1); node.connect(p); p.connect(v.dest); return p;
 }
 function shape(param: AudioParam, t: number, dur: number, peak: number, attack: number, release: number, sustain = .72): void {
   const curve = curveFor(dur), a = clamp(attack / dur, .002, .8), r = clamp(release / dur, .01, 1 - a);
@@ -177,7 +182,7 @@ export function bloom(v: Voice, t0: number, o: BloomOptions): number {
     filter.frequency.exponentialRampToValueAtTime(endCutoff, at + dur);
     shape(amp.gain, at, dur, peak * .75 / Math.sqrt(unison), attack, release, o.sustain ?? .74);
     osc.connect(filter); filter.connect(amp);
-    const pan = route(v, amp, (o.pan ?? 0) + position * width * .6);
+    SCRATCH[PAN] = (o.pan ?? 0) + position * width * .6; const pan = route(v, amp);
     v.own(osc, filter, amp, pan);
     if (motion > 0) {
       const drift = ctx.createOscillator(), depth = ctx.createGain();
@@ -210,10 +215,55 @@ const MODES: Record<MaterialVoice, readonly number[]> = {
 /** A resonator mode's strength: the fundamental 1, each overtone weaker by the strike. */
 const modeWeight = (i: number, strike: number) => (i === 0 ? 1 : Math.pow(.48 + strike * .2, i) * (i === 1 ? 1.1 : 1));
 
+/** ring()'s inputs: [mode duration, onset, level]. */
+const RING = new Float64Array(3);
+/** One mode's ringing envelope into `curve`. Its own function so the per-point loop optimizes
+ * on its own: inside resonate() it ran unoptimized and boxed every double of every point. */
+function ring(curve: number[]): void {
+  const md = RING[0], a = RING[1], level = RING[2];
+  for (let k = 0; k < curve.length; k++) {
+    const x = k / (curve.length - 1) * md;
+    const onset = Math.min(1, x / Math.max(.0018, a));
+    // Two rates: short energy transfer from the strike, then the ringing body.
+    const decay = .64 * Math.exp(-7.4 * x / md) + .36 * Math.exp(-3.9 * x / md);
+    curve[k] = level * Math.sin(onset * Math.PI / 2) * decay * Math.min(1, (md - x) / Math.min(.055, md * .23));
+  }
+  curve[0] = 0; curve[curve.length - 1] = 0;
+}
+/** resonate()'s ring curves by exact (mode duration, onset, level): a bounded LRU. A call site
+ * strikes with the same duration and peak again and again, and setValueCurveAtTime boxes every
+ * point of a double array (12 B a point, 6 KB for 512) but reads an array of numbers already
+ * boxed as it is. So each curve lives in an array of tagged elements, written once per key. */
+const RINGS = 48;
+const ringKeys = new Float64Array(RINGS * 3), ringUse = new Float64Array(RINGS);
+const ringCurves: number[][] = [];
+let ringClock = 0;
+/** A tagged-elements array (filled with null first, so double writes never make it a double array). */
+const taggedCurve = (n: number): number[] => new Array(n).fill(null);
+/** The curve ring() writes for RING's inputs, from the cache or written into it. */
+function ringCurve(): number[] {
+  const md = RING[0], a = RING[1], level = RING[2];
+  let lru = 0;
+  for (let i = 0; i < ringCurves.length; i++) {
+    const k = i * 3;
+    if (ringKeys[k] === md && ringKeys[k + 1] === a && ringKeys[k + 2] === level) { ringUse[i] = ++ringClock; return ringCurves[i]; }
+    if (ringUse[i] < ringUse[lru]) lru = i;
+  }
+  const n = curveFor(md).length;
+  let slot = lru, curve: number[];
+  if (ringCurves.length < RINGS) { slot = ringCurves.length; curve = taggedCurve(n); ringCurves.push(curve); }
+  else { curve = ringCurves[slot]; if (curve.length !== n) ringCurves[slot] = curve = taggedCurve(n); }
+  ringKeys[slot * 3] = md; ringKeys[slot * 3 + 1] = a; ringKeys[slot * 3 + 2] = level; ringUse[slot] = ++ringClock;
+  ring(curve);
+  return curve;
+}
+/** resonate()'s strike noise, refilled per call (noise() reads it before returning). */
+const STRIKE: NoiseOptions & { freq: number; dur: number; peak: number } = { color: "pink", type: "bp", freq: 1000.5, Q: .65, dur: .5, peak: .5, attack: .001, pan: undefined };
+
 export function resonate(v: Voice, t0: number, o: ResonatorOptions): number {
   if (v._stopped) return t0;
   const ctx = v.ctx, t = safeStart(v, t0);
-  let latestEnd = t;
+  SCRATCH[LATEST] = t;
   const f = hz(o.f) * v.pitch, dur = positive(o.dur ?? 3.5, "resonator duration"), peak = nonnegative(o.peak ?? .4, "resonator peak");
   const material = o.material ?? "bowl", modes = o.modes ?? MODES[material];
   if (!modes?.length || modes.length > 24) throw new RangeError("bleep-bloop: resonator needs 1–24 modes");
@@ -226,22 +276,19 @@ export function resonate(v: Voice, t0: number, o: ResonatorOptions): number {
     const md = Math.max(.009, dur / (1 + i * (material === "wood" ? .9 : .35)));
     const osc = ctx.createOscillator(), amp = ctx.createGain(); osc.frequency.value = freq;
     osc.detune.value = v.random(-.75, .75) * v.motion;
-    const curve = curveFor(md), a = Math.min(md * .25, bloomTime * (1 + i * .22)), level = peak * modeWeight(i, strike) / norm * .86;
-    for (let k = 0; k < curve.length; k++) {
-      const x = k / (curve.length - 1) * md;
-      const onset = Math.min(1, x / Math.max(.0018, a));
-      // Two rates: short energy transfer from the strike, then the ringing body.
-      const decay = .64 * Math.exp(-7.4 * x / md) + .36 * Math.exp(-3.9 * x / md);
-      curve[k] = level * Math.sin(onset * Math.PI / 2) * decay * Math.min(1, (md - x) / Math.min(.055, md * .23));
-    }
-    curve[0] = 0; curve[curve.length - 1] = 0;
-    const at = safeStart(v, t); latestEnd = Math.max(latestEnd, at + md);
+    RING[0] = md; RING[1] = Math.min(md * .25, bloomTime * (1 + i * .22)); RING[2] = peak * modeWeight(i, strike) / norm * .86;
+    const curve = ringCurve();
+    const at = safeStart(v, t); SCRATCH[LATEST] = Math.max(SCRATCH[LATEST], at + md);
     amp.gain.setValueAtTime(0, at); amp.gain.setValueCurveAtTime(curve, at, md);
-    osc.connect(amp); const pan = route(v, amp, (o.pan ?? 0) + (i % 2 ? -.08 : .08) * (o.width ?? .6));
+    osc.connect(amp); SCRATCH[PAN] = (o.pan ?? 0) + (i % 2 ? -.08 : .08) * (o.width ?? .6); const pan = route(v, amp);
     v.own(osc, amp, pan); osc.start(at); osc.stop(at + md + .008);
   }
-  if (strike > 0) v.noise(t, { color: "pink", type: "bp", freq: clamp(f * 5, 450, 3400) * v.brightness, Q: .65, dur: .018 + (1 - strike) * .025, peak: peak * strike * .16, attack: .001, pan: o.pan });
-  v._track(Math.max(t + dur, latestEnd) + .015); return latestEnd;
+  if (strike > 0) {
+    const n = STRIKE;
+    n.freq = clamp(f * 5, 450, 3400) * v.brightness; n.dur = .018 + (1 - strike) * .025; n.peak = peak * strike * .16; n.pan = o.pan;
+    v.noise(t, n); n.pan = undefined;
+  }
+  v._track(Math.max(t + dur, SCRATCH[LATEST]) + .015); return SCRATCH[LATEST];
 }
 
 /** Fractional-delay, damped Karplus–Strong string. The noise only excites the
@@ -274,7 +321,7 @@ export function string(v: Voice, t0: number, o: StringOptions): number {
   const t = safeStart(v, t0);
   const source = ctx.createBufferSource(), filter = ctx.createBiquadFilter(); source.buffer = buffer;
   filter.type = "lowpass"; filter.frequency.value = clamp((1800 + bright * 7000), 100, ctx.sampleRate * .42); filter.Q.value = .55;
-  source.connect(filter); const pan = route(v, filter, o.pan ?? 0); v.own(source, filter, pan); source.start(t); source.stop(t + dur + .008);
+  source.connect(filter); SCRATCH[PAN] = o.pan ?? 0; const pan = route(v, filter); v.own(source, filter, pan); source.start(t); source.stop(t + dur + .008);
   v._track(t + dur + .015); return t + dur;
 }
 

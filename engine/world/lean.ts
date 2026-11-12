@@ -20,7 +20,7 @@ import {
 
 import { assertNoNullableTypedColumns } from "./columns";
 import { initializeWorldContext, deleteWorld, type WorldContextSpec } from "./context";
-export { worldContext, initializeWorldContext, resetWorldContext, disposeWorldContext, deleteWorld } from "./context";
+export { worldContext, worldContextSlot, type NumberSlot, initializeWorldContext, resetWorldContext, disposeWorldContext, deleteWorld } from "./context";
 export type { WorldContextSpec } from "./context";
 
 type AnySystem = typeof SystemImpl<any> | typeof DrawSystemImpl<any>;

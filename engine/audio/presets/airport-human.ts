@@ -236,14 +236,22 @@ export function performHuman(v: Voice, t: number, frames: readonly VocalFrame[],
 
 /** Speech-shaped, deliberately non-lexical phrase. Vowels connect through actual
  * closures/consonants; emphasis sits on a word, not on every individual note. */
+/** humanPhrase's syllable widths (at most 24). */
+const PHRASE_WIDTHS = new Float64Array(24);
+/** A mouth scaled by a speaker's size. Frames only read their mouths, so a phrase's frames share them. */
+const scaled = (m: Mouth, size: number): Mouth => [m[0] * size, m[1] * size, m[2] * size];
+
 export function humanPhrase(v: Voice, t: number, o: HumanOptions & { syllables?: number; duration?: number; mood?: number } = {}): number {
   const count = Math.max(1, Math.min(24, Math.round(o.syllables ?? 5)));
   const duration = o.duration ?? count * 0.185;
   const root = o.pitch ?? v.random(112, 148), size = o.size ?? (root > 170 ? 1.1 : 0.96);
   const mood = clamp(o.mood ?? 0, 0, 1), frames: VocalFrame[] = [];
-  const mouth = (m: Mouth): Mouth => [m[0] * size, m[1] * size, m[2] * size];
-  const widths = Array.from({ length: count }, (_, i) => v.random(0.85, 1.15) * (i % 3 === 1 ? 1.22 : 1));
-  const total = widths.reduce((a, b) => a + b, 0);
+  // The closures' and the schwa's mouths, made once a phrase; each vowel's once a syllable.
+  const closed = scaled(M, size), schwa = scaled(UH, size);
+  // Each syllable's share of the phrase, drawn before any vowel (the same random order as ever).
+  const widths = PHRASE_WIDTHS;
+  let total = 0;
+  for (let i = 0; i < count; i++) total += widths[i] = v.random(0.85, 1.15) * (i % 3 === 1 ? 1.22 : 1);
   let at = 0;
   for (let i = 0; i < count; i++) {
     const dur = duration * widths[i] / total;
@@ -251,14 +259,15 @@ export function humanPhrase(v: Voice, t: number, o: HumanOptions & { syllables?:
     const p = root * (1.055 - 0.12 * i / count + (i % 3 === 1 ? 0.035 : -0.01));
     const stress = i % 3 === 1 ? 1 : 0.68 + mood * 0.08;
     const fricative = i > 0 && i % 4 === 2;
-    frames.push({ at, pitch: p, mouth: mouth(M), gain: i === 0 || i % 3 === 0 ? 0 : stress * 0.2, voiced: 0.4, breath: 0.18 });
-    frames.push({ at: at + dur * 0.13, pitch: p, mouth: mouth(M), gain: stress * 0.42, voiced: fricative ? 0 : 0.6, breath: 0.2, friction: fricative ? 0.85 : 0 });
-    frames.push({ at: at + dur * 0.35, pitch: p * 1.018, mouth: mouth(vowel), gain: stress, voiced: 0.94, breath: o.breath ?? 0.13 });
-    frames.push({ at: at + dur * 0.7, pitch: p * 0.985, mouth: mouth(vowel), gain: stress * 0.85, voiced: 0.95, breath: o.breath ?? 0.12 });
-    frames.push({ at: at + dur * 0.96, pitch: p * 0.97, mouth: mouth(i % 2 ? UH : M), gain: i % 3 === 2 ? 0.03 : stress * 0.25, voiced: 0.65, breath: 0.2 });
+    const open = scaled(vowel, size);
+    frames.push({ at, pitch: p, mouth: closed, gain: i === 0 || i % 3 === 0 ? 0 : stress * 0.2, voiced: 0.4, breath: 0.18 });
+    frames.push({ at: at + dur * 0.13, pitch: p, mouth: closed, gain: stress * 0.42, voiced: fricative ? 0 : 0.6, breath: 0.2, friction: fricative ? 0.85 : 0 });
+    frames.push({ at: at + dur * 0.35, pitch: p * 1.018, mouth: open, gain: stress, voiced: 0.94, breath: o.breath ?? 0.13 });
+    frames.push({ at: at + dur * 0.7, pitch: p * 0.985, mouth: open, gain: stress * 0.85, voiced: 0.95, breath: o.breath ?? 0.12 });
+    frames.push({ at: at + dur * 0.96, pitch: p * 0.97, mouth: i % 2 ? schwa : closed, gain: i % 3 === 2 ? 0.03 : stress * 0.25, voiced: 0.65, breath: 0.2 });
     at += dur;
   }
-  frames.push({ at: duration, pitch: root * 0.89, mouth: mouth(M), gain: 0, voiced: 0, breath: 0 });
+  frames.push({ at: duration, pitch: root * 0.89, mouth: closed, gain: 0, voiced: 0, breath: 0 });
   performHuman(v, t, frames, o); return duration;
 }
 

@@ -225,7 +225,8 @@ export class ChunkPool {
         { type: "yage-chunk-peers", peers: peers[index] },
         peers[index].map((peer) => peer.port)
       );
-      pool.addHost(portTransport(worker as any), "local");
+      // To each worker, a task's messages go as one batch, in buffers the worker hands back (portTransport `batch`).
+      pool.addHost(portTransport(worker as any, undefined, { batch: true }), "local");
     });
     return pool;
   }
@@ -234,7 +235,9 @@ export class ChunkPool {
   addHost(transport: ChunkTransport, kind: ChunkHostHandle["kind"]) {
     const handle: ChunkHostHandle = { index: this.hosts.length, transport, kind, busyMs: 0, tick: -1, chunks: 0, version: null, profile: null };
     this.hosts.push(handle);
-    transport.onMessage((bytes) => this.receive(handle, bytes));
+    // A transport that lends its messages (a batching port) is read in place: no view per message.
+    if (transport.onMessageAt) transport.onMessageAt((buffer, offset, length) => this.receiveAt(handle, buffer, offset, length));
+    else transport.onMessage((bytes) => this.receive(handle, bytes));
     // Agree on the protocol, then tell the host its index, before anything else.
     transport.send(encodeHello());
     transport.send(encodeRoute(handle.index, []));
@@ -697,36 +700,71 @@ export class ChunkPool {
   // -------------------------------------------------------------------------------------------
   // Host messages
 
+  /**
+   * A message lent as `length` bytes of `buffer` from `offset` (ChunkTransport.onMessageAt): the
+   * frequent ones (snapshots, stats, locations, overlays) are read in place, the rest from a copy
+   * of their own, as receive keeps what it is handed.
+   */
+  private receiveAt(host: ChunkHostHandle, buffer: Uint8Array, offset: number, length: number) {
+    const op = buffer[offset];
+    if (op === Op.Snapshot) {
+      const at = this.decodedAt(snapshotSpace(buffer, offset), snapshotCx(buffer, offset), snapshotCy(buffer, offset));
+      this.keepDecoded(at, decodeSnapshotInto(buffer, at < 0 ? null : this.decoded[at], offset, length), host);
+      return;
+    }
+    if (op === Op.Stats) {
+      this.receiveStats(host, this.reports.stats(buffer, offset, offset + length));
+      return;
+    }
+    if (op === Op.Locate) {
+      this.receiveLocate(host, buffer, offset, offset + length);
+      return;
+    }
+    if (op === Op.Overlay) {
+      // The game's bytes are copied out: a listener may keep them past the lent buffer.
+      this.events.overlay?.(decodeOverlayInto(buffer, this.overlayIn, offset, length, true), host.index);
+      return;
+    }
+    this.receive(host, offset === 0 && length === buffer.byteLength ? buffer : buffer.slice(offset, offset + length));
+  }
+
+  /** A decoded snapshot kept as its chunk's (found at `at`, or added), then lent to the listener. */
+  private keepDecoded(at: number, snapshot: Snapshot, host: ChunkHostHandle) {
+    if (at >= 0) this.decoded[at] = snapshot;
+    else if (this.decoded.length < DECODED_KEPT) this.decoded.push(snapshot);
+    else this.decoded[(this.decodedNext = (this.decodedNext + 1) % DECODED_KEPT)] = snapshot;
+    this.events.snapshot?.(snapshot, host.index);
+  }
+
+  private receiveStats(host: ChunkHostHandle, entries: StatsEntry[]) {
+    const reports = this.reports;
+    host.busyMs = reports.busyMs;
+    host.tick = Math.max(host.tick, reports.tick);
+    if (entries.length) this.events.stats?.(entries, host.index, reports.tick);
+    this.commit();
+  }
+
+  private receiveLocate(host: ChunkHostHandle, bytes: Uint8Array, base: number, end: number) {
+    const reports = this.reports;
+    const count = reports.locateCount(bytes, base);
+    const tick = reports.tick;
+    for (let i = 0; i < count; i++) this.events.locate?.(reports.locateAt(bytes, i, base, end), host.index, tick);
+  }
+
   private receive(host: ChunkHostHandle, bytes: Uint8Array) {
     if (bytes[0] === Op.Snapshot) {
       // Decoded into the chunk's own snapshot, reused message after message (the event's is lent).
       const at = this.decodedAt(snapshotSpace(bytes), snapshotCx(bytes), snapshotCy(bytes));
-      const kept = at < 0 ? null : this.decoded[at];
-      const snapshot = decodeSnapshotInto(bytes, kept);
-      if (at >= 0) this.decoded[at] = snapshot;
-      else if (this.decoded.length < DECODED_KEPT) this.decoded.push(snapshot);
-      else this.decoded[(this.decodedNext = (this.decodedNext + 1) % DECODED_KEPT)] = snapshot;
-      this.events.snapshot?.(snapshot, host.index);
+      this.keepDecoded(at, decodeSnapshotInto(bytes, at < 0 ? null : this.decoded[at]), host);
       return;
     }
     if (bytes[0] === Op.Stats) {
       // Into the pool's own entries (the event's are lent for the call).
-      const reports = this.reports;
-      const entries = reports.stats(bytes);
-      host.busyMs = reports.busyMs;
-      host.tick = Math.max(host.tick, reports.tick);
-      if (entries.length) this.events.stats?.(entries, host.index, reports.tick);
-      this.commit();
+      this.receiveStats(host, this.reports.stats(bytes));
       return;
     }
     if (bytes[0] === Op.Locate) {
-      const reports = this.reports;
-      const count = reports.locateCount(bytes);
-      const tick = reports.tick;
-      for (let i = 0; i < count; i++) {
-        const entry = reports.locateAt(bytes, i);
-        this.events.locate?.(entry, host.index, tick);
-      }
+      this.receiveLocate(host, bytes, 0, bytes.byteLength);
       return;
     }
     if (bytes[0] === Op.Overlay) {

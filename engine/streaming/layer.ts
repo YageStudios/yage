@@ -1014,9 +1014,9 @@ class LayerKind {
     });
   }
 
-  /** Animation clock for pulsing glows, in seconds. */
-  setTime(seconds: number) {
-    const t = seconds % 1000;
+  /** Animation clock for pulsing glows, from a time in milliseconds (taken in ms: seconds made at the call were a boxed fraction a frame). */
+  setTime(ms: number) {
+    const t = (ms / 1000) % 1000;
     this.shared.uniforms.uTime = t;
     this.shared.update();
     if (this.shadowShared) {
@@ -1148,10 +1148,27 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
   }
   private prevXView = new Int16Array(0);
   private prevYView = new Int16Array(0);
+  /** writePlaced's first `n` of the place arrays (prev, then cur, in placeX/placeY), kept while the arrays and n hold (as `prevViews`). */
+  private placeViews(n: number) {
+    if (this.placePrevX.buffer === this.placeX.buffer && this.placePrevX.length === n) return;
+    this.placePrevX = this.placeX.subarray(0, n);
+    this.placeCurX = this.placeX.subarray(n, n * 2);
+    this.placePrevY = this.placeY.subarray(0, n);
+    this.placeCurY = this.placeY.subarray(n, n * 2);
+    this.placeSpriteView = this.placeSprite.subarray(0, n);
+    this.placeTintView = this.placeTint.subarray(0, n);
+  }
+  private placePrevX = new Int16Array(0);
+  private placeCurX = new Int16Array(0);
+  private placePrevY = new Int16Array(0);
+  private placeCurY = new Int16Array(0);
+  private placeSpriteView = new Uint16Array(0);
+  private placeTintView = new Uint8Array(0);
   /** Single instances changed in place, ever (`patch`): a shadow pass's print of these meshes counts them. */
   private patched = 0;
   /** Single instances changed in place since their buffer's last upload: uploaded alone before the next draw (`flushPatches`). */
-  private patches: { buffer: PIXI.Buffer; at: number }[] = [];
+  private readonly patchBuffers: PIXI.Buffer[] = [];
+  private readonly patchAts: number[] = [];
   /** The style's sprite height (world units), for `setDetail`'s screen size. */
   readonly spriteHeight: number;
   /** Shown, and drawn with the edge and shadow passes (false: a few pixels tall, without them). */
@@ -1620,30 +1637,43 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
    */
   private patch(buffer: PIXI.Buffer, at: number) {
     this.patched++;
-    const uploads = Object.values(buffer._glBuffers);
-    if (!uploads.length || uploads.some((gl) => gl.updateID !== buffer._updateID)) return;
-    if (uploads.length > 1) {
+    // Its uploads, by context (a for-in: Object.values made an array a patch).
+    const uploads = buffer._glBuffers;
+    let contexts = 0;
+    for (const uid in uploads) {
+      if (uploads[uid].updateID !== buffer._updateID) return;
+      contexts++;
+    }
+    if (!contexts) return;
+    if (contexts > 1) {
       buffer.update();
       return;
     }
-    const last = this.patches[this.patches.length - 1];
-    if (last?.buffer === buffer && last.at === at) return;
-    this.patches.push({ buffer, at });
+    const buffers = this.patchBuffers, ats = this.patchAts, last = buffers.length - 1;
+    if (last >= 0 && buffers[last] === buffer && ats[last] === at) return;
+    buffers.push(buffer);
+    ats.push(at);
   }
 
   /** Uploads the single instances `patch` queued (one sub-upload each), before a draw of this layer's geometry. */
   flushPatches(renderer: Pick<PIXI.Renderer, "gl" | "CONTEXT_UID">) {
-    if (!this.patches.length) return;
+    const buffers = this.patchBuffers, ats = this.patchAts;
+    if (!buffers.length) return;
     const gl = renderer.gl;
-    for (const { buffer, at } of this.patches) {
+    // WebGL2 sends one element of the data itself; WebGL1 only a view of it.
+    const two = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
+    for (let i = 0; i < buffers.length; i++) {
+      const buffer = buffers[i], at = ats[i];
       const uploaded = buffer._glBuffers[renderer.CONTEXT_UID];
       const data = buffer.data as Int16Array;
       // Re-uploaded whole since (or about to be), or laid out again shorter: nothing of its own to send.
       if (!uploaded || uploaded.updateID !== buffer._updateID || at >= data.length) continue;
       gl.bindBuffer(gl.ARRAY_BUFFER, uploaded.buffer);
-      gl.bufferSubData(gl.ARRAY_BUFFER, at * data.BYTES_PER_ELEMENT, data.subarray(at, at + 1));
+      if (two) (gl as WebGL2RenderingContext).bufferSubData(gl.ARRAY_BUFFER, at * data.BYTES_PER_ELEMENT, data, at, 1);
+      else gl.bufferSubData(gl.ARRAY_BUFFER, at * data.BYTES_PER_ELEMENT, data.subarray(at, at + 1));
     }
-    empty(this.patches);
+    empty(buffers);
+    empty(ats);
   }
 
   /** The current snapshot's instances, the placed entity's slot (or its carried one past them) at its placed spot. */
@@ -1678,16 +1708,19 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     }
     const x = Math.max(-32768, Math.min(32767, this.placedX));
     const y = Math.max(-32768, Math.min(32767, this.placedY));
-    const prevX = this.placeX.subarray(0, n), curX = this.placeX.subarray(n, n * 2);
-    const prevY = this.placeY.subarray(0, n), curY = this.placeY.subarray(n, n * 2);
-    const sprite = this.placeSprite.subarray(0, n), tint = this.placeTint.subarray(0, n);
-    this.prevViews(count);
-    prevX.set(this.prevXView);
-    prevY.set(this.prevYView);
-    curX.set(snapshot.x.subarray(0, count));
-    curY.set(snapshot.y.subarray(0, count));
-    sprite.set(snapshot.sprite.subarray(0, count));
-    tint.set(snapshot.tint.subarray(0, count));
+    this.placeViews(n);
+    const prevX = this.placePrevX, curX = this.placeCurX, prevY = this.placePrevY, curY = this.placeCurY;
+    const sprite = this.placeSpriteView, tint = this.placeTintView;
+    // Copied by hand: the snapshot's arrays can be longer than its count, and a subarray of each is an object a write.
+    const pair = this.pair, px = pair.prevX, py = pair.prevY, sx = snapshot.x, sy = snapshot.y, ss = snapshot.sprite, st = snapshot.tint;
+    for (let i = 0; i < count; i++) {
+      prevX[i] = px[i];
+      prevY[i] = py[i];
+      curX[i] = sx[i];
+      curY[i] = sy[i];
+      sprite[i] = ss[i];
+      tint[i] = st[i];
+    }
     const at = carried ? count : slot;
     if (carried) {
       sprite[at] = this.carrySprite;
@@ -1712,9 +1745,15 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     this.pair.advance(now);
     this.write();
     this.flushPoses();
-    const alpha = this.pair.alpha(now);
+    const pair = this.pair;
+    pair.alphaAt(now);
+    const alpha = pair.alphaNow;
     const meshes = this.companions();
-    for (let i = 0; i < meshes.length; i++) meshes[i].shader.uniforms.uAlpha = alpha;
+    // Stored only when it changed: a fraction stored in a uniforms object is a new heap number.
+    for (let i = 0; i < meshes.length; i++) {
+      const uniforms = meshes[i].shader.uniforms;
+      if (uniforms.uAlpha !== alpha) uniforms.uAlpha = alpha;
+    }
   }
 
   // The chunk square plus its overlap margin, instead of the single template quad.
@@ -2280,7 +2319,7 @@ export class ChunkScene {
     const size = this.options.chunkSize;
     this.origin.x = Math.floor((view.minX + view.maxX) / 2 / size) * size;
     this.origin.y = Math.floor((view.minY + view.maxY) / 2 / size) * size;
-    this.entities.setTime(now / 1000);
+    this.entities.setTime(now);
     let drawn = 0;
     const sparse = !!far && !!this.options.sparse && far.zoom < this.options.sparse.below;
     this.statics.setSparse(sparse);

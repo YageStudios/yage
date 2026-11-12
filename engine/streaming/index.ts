@@ -4,6 +4,7 @@
  * it; the renderer lives in "yage/streaming/layer".
  */
 export * from "./coord";
+export * from "./chunk-map";
 export * from "./protocol";
 export * from "./transport";
 export * from "./rows";

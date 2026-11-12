@@ -28,6 +28,7 @@ import { withinFrame } from "../game/FrameBudget";
 import { depthMesh, SILHOUETTES } from "./statics";
 import type { Rect } from "./vector";
 import { chunkKey, chunkX, chunkY } from "./coord";
+import { ChunkMap } from "./chunk-map";
 import { empty } from "yage/utils/empty";
 
 export type FarBakeOptions = {
@@ -105,9 +106,9 @@ export class FarBake {
   /** The pictures, where the scene's static roots are. */
   readonly root = new PIXI.Container();
   active = false;
-  private readonly tiles = new Map<number, Tile>();
+  private readonly tiles = new ChunkMap<Tile>();
   /** Each chunk's instances: those reaching it. */
-  private readonly members = new Map<number, Set<FarInstance>>();
+  private readonly members = new ChunkMap<Set<FarInstance>>();
   /** The chunks each instance reaches. */
   private readonly keys = new Map<FarInstance, number[]>();
   private readonly watched = new WeakSet<PIXI.Container>();
@@ -253,44 +254,27 @@ export class FarBake {
     const y0 = Math.floor(view.minY / size), y1 = Math.floor(view.maxY / size);
     const cx = (view.minX + view.maxX) / 2 / size - 0.5;
     const cy = (view.minY + view.maxY) / 2 / size - 0.5;
-    const near = (key: number) => {
-      const x = chunkX(key), y = chunkY(key);
-      return { x, y, d: (x - cx) ** 2 + (y - cy) ** 2 };
-    };
     const res = (this.res = this.level(renderer, zoom, (x1 - x0 + 3) * (y1 - y0 + 3)));
-    const want = zoom * renderer.resolution;
-    for (const [key, tile] of this.tiles) {
-      const { x, y } = near(key);
-      if (x < x0 - 2 || x > x1 + 2 || y < y0 - 2 || y > y1 + 2) this.drop(key);
-      else {
-        // Blurry for this zoom, or far finer than it needs (and the budget allows): made again at `res`, shown as it is meanwhile.
-        if (!tile.dirty && tile.res !== res && (tile.res < Math.min(res, want / HYSTERESIS) || tile.res > Math.max(res, want * OVER_RES))) tile.dirty = true;
-        const near = x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1;
-        tile.faded = tile.opening;
-        tile.open = tile.faded || tile.changed;
-        tile.opening = false;
-        if (tile.sprite) tile.sprite.visible = near && !tile.open;
-        if (tile.depth) tile.depth.visible = near && !tile.open;
-        if (!tile.dirty && tintFar(tile.tint, this.tint)) tile.dirty = true;
-      }
-    }
-    this.evict(near, x0, x1, y0, y1);
+    // The frame's numbers in fields, for the bound per-tile callbacks (a closure per frame, and a point per tile, were garbage).
+    const at = this.at;
+    (at[0] = x0), (at[1] = x1), (at[2] = y0), (at[3] = y1), (at[4] = cx), (at[5] = cy), (at[6] = res), (at[7] = zoom * renderer.resolution);
+    this.tiles.forEach(this.cullTile);
+    this.evict();
     const wanted = this.wanted;
     empty(wanted);
     // A ring past the view too: a chunk's instances overhang it (a tall building rises up the
     // screen into the next), and left as they are they would stack out of order with the pictures.
     for (let y = y0 - 1; y <= y1 + 1; y++) {
       for (let x = x0 - 1; x <= x1 + 1; x++) {
-        const key = chunkKey(x, y);
-        if (!this.members.has(key)) continue;
-        const tile = this.tiles.get(key);
-        if (!tile || (tile.dirty && now - tile.at >= REBAKE_MS)) wanted.push(key);
+        if (!this.members.hasAt(x, y)) continue;
+        const tile = this.tiles.getAt(x, y);
+        if (!tile || (tile.dirty && now - tile.at >= REBAKE_MS)) wanted.push(chunkKey(x, y));
       }
     }
     if (!wanted.length) return true;
     // Missing pictures first (their buildings are live vector art, the costly kind), then stale ones.
     const missing = (key: number) => (this.tiles.get(key)?.sprite ? 1 : 0);
-    wanted.sort((a, b) => missing(a) - missing(b) || near(a).d - near(b).d);
+    wanted.sort((a, b) => missing(a) - missing(b) || this.distance(a) - this.distance(b));
     // Shared with the frame's other deferrable work; with nothing left, a bake waits for the frame's
     // one floor (FrameBudget.frameFloor) rather than always taking a picture's worth.
     withinFrame(this.options.budget ?? 4, (allowed) => {
@@ -323,18 +307,15 @@ export class FarBake {
   }
 
   /** Past the byte budget, drops the pictures furthest from the view's centre that are off its ring. */
-  private evict(near: (key: number) => { x: number; y: number; d: number }, x0: number, x1: number, y0: number, y1: number) {
+  private evict() {
     const budget = this.options.bytes ?? 192 * 1048576;
-    let bytes = 0;
-    const off: number[] = [];
-    for (const [key, tile] of this.tiles) {
-      if (!tile.sprite) continue;
-      bytes += tile.sprite.texture.width * tile.sprite.texture.height * 4;
-      const { x, y } = near(key);
-      if (x < x0 - 1 || x > x1 + 1 || y < y0 - 1 || y > y1 + 1) off.push(key);
-    }
+    const off = this.off;
+    empty(off);
+    this.evictBytes = 0;
+    this.tiles.forEach(this.measureTile);
+    let bytes = this.evictBytes;
     if (bytes <= budget) return;
-    off.sort((a, b) => near(b).d - near(a).d);
+    off.sort((a, b) => this.distance(b) - this.distance(a));
     for (const key of off) {
       if (bytes <= budget) break;
       const texture = this.tiles.get(key)!.sprite!.texture;
@@ -343,7 +324,43 @@ export class FarBake {
     }
   }
 
-  /** Bytes the pictures hold now. */
+  /** The frame's view (chunks x0, x1, y0, y1), its centre (cx, cy, in chunks), `res` and the wanted density: update's, for its callbacks. */
+  private readonly at = new Float64Array(8);
+  /** Squared distance of chunk `key` from the view's centre (update's). */
+  private distance(key: number) {
+    const dx = chunkX(key) - this.at[4], dy = chunkY(key) - this.at[5];
+    return dx * dx + dy * dy;
+  }
+  /** Culls one picture to the view (update, over the tiles): drops it well out of it, marks it stale for this zoom or tint. */
+  private readonly cullTile = (tile: Tile, key: number) => {
+    const at = this.at;
+    const x = chunkX(key), y = chunkY(key);
+    const x0 = at[0], x1 = at[1], y0 = at[2], y1 = at[3];
+    if (x < x0 - 2 || x > x1 + 2 || y < y0 - 2 || y > y1 + 2) {
+      this.drop(key);
+      return;
+    }
+    const res = at[6], want = at[7];
+    // Blurry for this zoom, or far finer than it needs (and the budget allows): made again at `res`, shown as it is meanwhile.
+    if (!tile.dirty && tile.res !== res && (tile.res < Math.min(res, want / HYSTERESIS) || tile.res > Math.max(res, want * OVER_RES))) tile.dirty = true;
+    const near = x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1;
+    tile.faded = tile.opening;
+    tile.open = tile.faded || tile.changed;
+    tile.opening = false;
+    if (tile.sprite) tile.sprite.visible = near && !tile.open;
+    if (tile.depth) tile.depth.visible = near && !tile.open;
+    if (!tile.dirty && tintFar(tile.tint, this.tint)) tile.dirty = true;
+  };
+  /** evict's tally over the tiles: the pictures' bytes, and those off the view's ring. */
+  private evictBytes = 0;
+  private readonly off: number[] = [];
+  private readonly measureTile = (tile: Tile, key: number) => {
+    if (!tile.sprite) return;
+    this.evictBytes += tile.sprite.texture.width * tile.sprite.texture.height * 4;
+    const at = this.at, x = chunkX(key), y = chunkY(key);
+    if (x < at[0] - 1 || x > at[1] + 1 || y < at[2] - 1 || y > at[3] + 1) this.off.push(key);
+  };
+
   get bytes() {
     let bytes = 0;
     for (const tile of this.tiles.values()) if (tile.sprite) bytes += tile.sprite.texture.width * tile.sprite.texture.height * 4;

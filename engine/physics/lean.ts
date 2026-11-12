@@ -22,7 +22,7 @@
  */
 import RAPIER from "@dimforge/rapier2d-deterministic-compat";
 import { Component, defaultValue, nullable, Schema, SystemImpl, type, type World } from "minecs";
-import { worldContext } from "../world/context";
+import { worldContext, worldContextSlot } from "../world/context";
 
 // -------------------------------------------------------------------------------------------
 // Loading
@@ -33,9 +33,43 @@ let loaded = false;
 /** Loads Rapier once per process (safe to call again). Await it before arming any world. */
 export const loadRapier = (): Promise<typeof RAPIER> =>
   (loading ??= RAPIER.init().then(() => {
+    quietStepClock();
+    makeRawScratch();
     loaded = true;
     return RAPIER;
   }));
+
+/**
+ * Rapier's step times its stages with performance.now (wasm-bindgen's `now` import), some 26
+ * times a step: each a fresh boxed double, the largest garbage of a worker that steps many worlds.
+ * Those timings only fill Rapier's profiling counters (never read here, and nothing the
+ * deterministic build lets reach the simulation). Rapier takes its performance object once, on its
+ * first step: quietStepClock steps a throwaway world while `performance` is STEP_CLOCK, then puts
+ * the real one back, so Rapier keeps STEP_CLOCK, which answers 0 (a small integer: nothing boxed)
+ * while stepWorld runs and the real clock otherwise. Every other caller keeps the real
+ * performance.now untouched. If something stepped a Rapier world first, Rapier kept the real
+ * object and this changes nothing.
+ */
+let stepping = false;
+let quieted = false;
+const scope = globalThis as { performance?: Performance };
+let realClock: Performance | null = null;
+const STEP_CLOCK = { now: () => (stepping ? 0 : realClock!.now()) };
+const quietStepClock = () => {
+  if (quieted || !scope.performance) return;
+  quieted = true;
+  realClock = scope.performance;
+  const own = Object.getOwnPropertyDescriptor(scope, "performance");
+  Object.defineProperty(scope, "performance", { configurable: true, enumerable: true, writable: true, value: STEP_CLOCK });
+  try {
+    const probe = new RAPIER.World({ x: 0, y: 0 });
+    probe.step();
+    probe.free();
+  } finally {
+    if (own) Object.defineProperty(scope, "performance", own);
+    else delete scope.performance;
+  }
+};
 
 /** Whether loadRapier has finished. */
 export const rapierLoaded = (): boolean => loaded;
@@ -101,28 +135,44 @@ export class LeanBody extends Schema {
   reach: number;
 }
 
+/** A body entry's doubles (BodyEntry.at): where a kinematic body was last sent, and where an off body's entity is. */
+const KIN_X = 0;
+const KIN_Y = 1;
+const OFF_X = 2;
+const OFF_Y = 3;
+
 type BodyEntry = {
-  body: RAPIER.RigidBody;
   /**
-   * Null while the body is off: Rapier keeps even a disabled collider in its query tree, and a
-   * crowd of them on one spot (people parked in one room) makes the tree's rebuild take seconds
-   * to minutes, a freeze with no error.
+   * The Rapier body's handle. Bodies and colliders are made and removed through Rapier's raw sets
+   * (makeBody, colliderFor): the World wrappers make and register raw vectors, a descriptor and a
+   * wrapper object per body and per collider. A handle is a double; this field starts null, so it
+   * holds the very heap number Rapier handed back and passing it on boxes nothing.
    */
-  collider: RAPIER.Collider | null;
+  body: number;
+  /**
+   * The body's collider handle, null while the body is off: Rapier keeps even a disabled collider in
+   * its query tree, and a crowd of them on one spot (people parked in one room) makes the tree's
+   * rebuild take seconds to minutes, a freeze with no error.
+   */
+  collider: number | null;
   kind: number;
   ghost: boolean;
   dominance: number;
   /** Became dynamic inside fixed colliders with no free spot near: meets bodies only until it is clear of them. */
   stuck: boolean;
   /**
-   * While off, where the entity is: the body (no collider, so it meets nothing) is moved there
-   * only when it turns back on, not every step, so Rapier is not handed a moved body per step.
+   * KIN_X, KIN_Y: where a kinematic body was last sent (NaN until it is), so one that stays put is not
+   * sent again. OFF_X, OFF_Y: while off, where the entity is; the body (no collider, so it meets
+   * nothing) is moved there only when it turns back on, not every step, so Rapier is not handed a
+   * moved body per step. Doubles in place, so a store boxes nothing.
    */
-  offX: number;
-  offY: number;
-  /** Where a kinematic body was last sent, x then y (NaN until it is): a body that stays put is not sent again. Doubles in place, so a store boxes nothing. */
-  kin: Float64Array;
+  at: Float64Array;
 };
+
+/** Entries of removed bodies, for the next bodies made (a few thousand at most are kept). */
+const spareEntries: BodyEntry[] = [];
+const SPARE_ENTRIES = 4096;
+const newEntry = (): BodyEntry => ({ body: null as unknown as number, collider: null, kind: 0, ghost: false, dominance: 0, stuck: false, at: new Float64Array(4) });
 
 @Component("LeanPhysics")
 export class LeanPhysics extends Schema {
@@ -243,8 +293,9 @@ export const armLeanPhysics = (world: World, options: ArmOptions): boolean => {
       throw error;
     }
   }
-  state.dt = options.dt;
-  state.maxStep = options.maxStep ?? 0.1;
+  // Through the columns: the accessor's setters, when not inlined, take each double boxed.
+  worldContextSlot(world, LeanPhysics, "dt")[0] = options.dt;
+  worldContextSlot(world, LeanPhysics, "maxStep")[0] = options.maxStep ?? 0.1;
   state.speedAt = options.speedAt ?? null;
   return true;
 };
@@ -346,19 +397,116 @@ export type LeanPosition = { component: typeof Schema; x: string; y: string };
 
 const bodyTypeOf = (kind: number) => (kind === LeanBodyKind.Dynamic ? RAPIER.RigidBodyType.Dynamic : RAPIER.RigidBodyType.KinematicPositionBased);
 
-const colliderFor = (physics: RAPIER.World, shape: any, eid: number, body: RAPIER.RigidBody, groups: number): RAPIER.Collider => {
-  const radius = shape.radius[eid];
-  const desc = radius > 0 ? RAPIER.ColliderDesc.ball(radius) : RAPIER.ColliderDesc.cuboid(Math.max(shape.hw[eid], 1e-3), Math.max(shape.hh[eid], 1e-3));
-  return physics.createCollider(desc.setCollisionGroups(groups).setFriction(0), body);
+/**
+ * Rapier's raw arguments for making bodies and colliders and for queries, made once (loadRapier):
+ * World.createRigidBody and createCollider make and register a descriptor, raw vectors, a raw
+ * rotation and shape and a wrapper per call. The descriptors stand for their defaults; only the
+ * fields set here (type, translation, dominance; shape, groups) change per body.
+ */
+let rawZero: any = null;
+let rawTurn: any = null;
+let bodyDesc: RAPIER.RigidBodyDesc | null = null;
+let colliderDesc: RAPIER.ColliderDesc | null = null;
+/** colliderDesc's solver groups (0xffffffff), held once: read off the descriptor it would box per collider. */
+let solverGroups = 0;
+const makeRawScratch = () => {
+  if (rawZero) return;
+  rawZero = RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
+  rawTurn = RAPIER.RotationOps.intoRaw(0);
+  queryAt ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
+  queryTurn ??= RAPIER.RotationOps.intoRaw(0);
+  queryWay ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
+  noGravity ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
+  linvel ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
+  // As createBody's desc was: a body of any type with rotations locked (type, translation and dominance set per body).
+  bodyDesc = new RAPIER.RigidBodyDesc(RAPIER.RigidBodyType.Dynamic).lockRotations();
+  // As colliderFor's desc was: frictionless (shape and groups set per collider).
+  colliderDesc = RAPIER.ColliderDesc.ball(1).setFriction(0);
+  solverGroups = colliderDesc.solverGroups;
 };
 
-const createBody = (physics: RAPIER.World, shape: any, eid: number, x: number, y: number): BodyEntry => {
+/**
+ * Raw shapes for bodies' colliders by size (radius, or half extents for a box), made once each: a
+ * bounded LRU (a few sizes in practice). A collider keeps its own copy of the shape, so an evicted
+ * raw shape is freed at once.
+ */
+type BodyShape = { radius: number; hw: number; hh: number; raw: any; used: number };
+const bodyShapes: BodyShape[] = [];
+const BODY_SHAPES = 32;
+let shapeUse = 0;
+const bodyShapeOf = (shape: any, eid: number): any => {
+  const radius = shape.radius[eid];
+  const ball = radius > 0;
+  const hw = ball ? 0 : Math.max(shape.hw[eid], 1e-3);
+  const hh = ball ? 0 : Math.max(shape.hh[eid], 1e-3);
+  shapeUse = (shapeUse + 1) & 0x3fffffff;
+  for (let i = 0; i < bodyShapes.length; i++) {
+    const c = bodyShapes[i];
+    if (ball ? c.radius === radius : c.radius <= 0 && c.hw === hw && c.hh === hh) {
+      c.used = shapeUse;
+      return c.raw;
+    }
+  }
+  const raw = ((ball ? new RAPIER.Ball(radius) : new RAPIER.Cuboid(hw, hh)) as any).intoRaw();
+  if (bodyShapes.length < BODY_SHAPES) bodyShapes.push({ radius: ball ? radius : 0, hw, hh, raw, used: shapeUse });
+  else {
+    let old = 0;
+    for (let i = 1; i < bodyShapes.length; i++) if (((shapeUse - bodyShapes[i].used) & 0x3fffffff) > ((shapeUse - bodyShapes[old].used) & 0x3fffffff)) old = i;
+    const c = bodyShapes[old];
+    c.raw.free();
+    c.radius = ball ? radius : 0;
+    c.hw = hw;
+    c.hh = hh;
+    c.raw = raw;
+    c.used = shapeUse;
+  }
+  return raw;
+};
+
+/** Gives the entry's body its collider (World.createCollider's raw call, with the same arguments). */
+const colliderFor = (physics: RAPIER.World, shape: any, eid: number, entry: BodyEntry, groups: number): void => {
+  const w = physics as any;
+  const d = colliderDesc as any;
+  entry.collider = w.colliders.raw.createCollider(d.enabled, bodyShapeOf(shape, eid), rawZero, rawTurn, d.massPropsMode, d.mass, rawZero, d.principalAngularInertia,
+    d.density, d.friction, d.restitution, d.frictionCombineRule, d.restitutionCombineRule, d.isSensor, groups, solverGroups, d.activeCollisionTypes,
+    d.activeHooks, d.activeEvents, d.contactForceEventThreshold, d.contactSkin, true, entry.body, w.bodies.raw);
+};
+
+/** Removes the entry's collider (World.removeCollider's raw call). */
+const dropCollider = (physics: RAPIER.World, entry: BodyEntry) => {
+  const w = physics as any;
+  w.colliders.raw.remove(entry.collider, w.islands.raw, w.bodies.raw, false);
+  entry.collider = null;
+};
+
+const setGroups = (physics: RAPIER.World, entry: BodyEntry, groups: number) => {
+  (physics as any).colliders.raw.coSetCollisionGroups(entry.collider, groups);
+};
+
+/** A body (World.createRigidBody's raw call, with the same arguments) at (AT[0], AT[1]), and its collider unless off. */
+const createBody = (physics: RAPIER.World, shape: any, eid: number): BodyEntry => {
   const kind = shape.kind[eid];
   const dominance = shape.dominance[eid];
-  const desc = new RAPIER.RigidBodyDesc(bodyTypeOf(kind)).setTranslation(x, y).lockRotations().setDominanceGroup(dominance);
-  const body = physics.createRigidBody(desc);
-  const collider = kind === LeanBodyKind.Off ? null : colliderFor(physics, shape, eid, body, SOLID_BODY);
-  return { body, collider, kind, ghost: false, dominance, stuck: false, offX: x, offY: y, kin: new Float64Array([NaN, NaN]) };
+  const w = physics as any;
+  const d = bodyDesc as any;
+  queryAt.x = AT[0];
+  queryAt.y = AT[1];
+  const entry = spareEntries.pop() ?? newEntry();
+  entry.body = w.bodies.raw.createRigidBody(d.enabled, queryAt, rawTurn, d.gravityScale, d.mass, d.massOnly, rawZero, rawZero, d.angvel, d.principalAngularInertia,
+    d.translationsEnabledX, d.translationsEnabledY, d.rotationsEnabled, d.linearDamping, d.angularDamping, bodyTypeOf(kind), d.canSleep, d.sleeping,
+    d.softCcdPrediction, d.ccdEnabled, dominance, d.additionalSolverIterations);
+  entry.collider = null;
+  if (kind !== LeanBodyKind.Off) colliderFor(physics, shape, eid, entry, SOLID_BODY);
+  entry.kind = kind;
+  entry.ghost = false;
+  entry.dominance = dominance;
+  entry.stuck = false;
+  const at = entry.at;
+  at[OFF_X] = AT[0];
+  at[OFF_Y] = AT[1];
+  at[KIN_X] = NaN;
+  at[KIN_Y] = NaN;
+  return entry;
 };
 
 // -------------------------------------------------------------------------------------------
@@ -416,14 +564,15 @@ const coreOf = (shape: any, eid: number): RAPIER.Shape => {
 /** The cores' raw shapes, made once each (a few sizes, kept as long as the cores are). */
 const rawCores = new Map<RAPIER.Shape, any>();
 
-/** The shape at (x, y) is inside a fixed collider (World.intersectionWithShape's query, through reused raw arguments). */
-const inWall = (physics: RAPIER.World, core: RAPIER.Shape, x: number, y: number): boolean => {
-  queryAt ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
-  queryTurn ??= RAPIER.RotationOps.intoRaw(0);
+/**
+ * The shape at (at[0], at[1]) is inside a fixed collider (World.intersectionWithShape's query, through
+ * reused raw arguments). The point comes in a scratch array, so no double crosses the call.
+ */
+const inWall = (physics: RAPIER.World, core: RAPIER.Shape, at: Float64Array): boolean => {
   let shape = rawCores.get(core);
   if (!shape) rawCores.set(core, (shape = (core as any).intoRaw()));
-  queryAt.x = x;
-  queryAt.y = y;
+  queryAt.x = at[0];
+  queryAt.y = at[1];
   const w = physics as any;
   return w.broadPhase.raw.intersectionWithShape(w.narrowPhase.raw, w.bodies.raw, w.colliders.raw, queryAt, queryTurn, shape, undefined, WALLS_ONLY, null, null, noPredicate) != null;
 };
@@ -435,24 +584,33 @@ const inWall = (physics: RAPIER.World, core: RAPIER.Shape, x: number, y: number)
 let noGravity: any = null;
 const stepWorld = (physics: RAPIER.World) => {
   const w = physics as any;
-  if (w.gravity.x !== 0 || w.gravity.y !== 0) { physics.step(); return; }
-  noGravity ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
-  w.physicsPipeline.raw.step(noGravity, w.integrationParameters.raw, w.islands.raw, w.broadPhase.raw, w.narrowPhase.raw, w.bodies.raw, w.colliders.raw, w.impulseJoints.raw, w.multibodyJoints.raw, w.ccdSolver.raw);
+  stepping = true;
+  try {
+    if (w.gravity.x !== 0 || w.gravity.y !== 0) physics.step();
+    else {
+      w.physicsPipeline.raw.step(noGravity, w.integrationParameters.raw, w.islands.raw, w.broadPhase.raw, w.narrowPhase.raw, w.bodies.raw, w.colliders.raw, w.impulseJoints.raw, w.multibodyJoints.raw, w.ccdSolver.raw);
+    }
+  } finally {
+    stepping = false;
+  }
 };
 
-/** The nearest spot clear of fixed colliders around (x, y), rings outward in a fixed order, into AT; false when none is near. */
-const freeSpot = (physics: RAPIER.World, core: RAPIER.Shape, size: number, x: number, y: number): boolean => {
+/** freeSpot's candidate spot. */
+const PROBE = new Float64Array(2);
+
+/** The nearest spot clear of fixed colliders around (AT[0], AT[1]), rings outward in a fixed order, into AT; false when none is near. */
+const freeSpot = (physics: RAPIER.World, core: RAPIER.Shape, size: number): boolean => {
   const gap = Math.max(size, 0.05) * 0.5;
   for (let ring = 1; ring <= RINGS; ring++) {
     const r = ring * gap;
     const around = 8 * ring;
     for (let k = 0; k < around; k++) {
       const a = (k / around) * Math.PI * 2;
-      const cx = x + Math.cos(a) * r;
-      const cy = y + Math.sin(a) * r;
-      if (!inWall(physics, core, cx, cy)) {
-        AT[0] = cx;
-        AT[1] = cy;
+      PROBE[0] = AT[0] + Math.cos(a) * r;
+      PROBE[1] = AT[1] + Math.sin(a) * r;
+      if (!inWall(physics, core, PROBE)) {
+        AT[0] = PROBE[0];
+        AT[1] = PROBE[1];
         return true;
       }
     }
@@ -460,25 +618,25 @@ const freeSpot = (physics: RAPIER.World, core: RAPIER.Shape, size: number, x: nu
   return false;
 };
 
-/** A body just made dynamic: out of any wall it is in (see guards above). */
-const clearOfWalls = (physics: RAPIER.World, entry: BodyEntry, shape: any, eid: number, x: number, y: number): void => {
-  AT[0] = x;
-  AT[1] = y;
+/** A body just made dynamic, at (AT[0], AT[1]): out of any wall it is in (see guards above), its position left in AT. */
+const clearOfWalls = (physics: RAPIER.World, entry: BodyEntry, shape: any, eid: number): void => {
   const core = coreOf(shape, eid);
-  if (!entry.collider || !inWall(physics, core, x, y)) return;
+  if (entry.collider === null || !inWall(physics, core, AT)) return;
   const size = shape.radius[eid] > 0 ? shape.radius[eid] : Math.max(shape.hw[eid], shape.hh[eid]);
-  if (freeSpot(physics, core, size, x, y)) {
-    (entry.body as any).rawSet.rbSetTranslation(entry.body.handle, AT[0], AT[1], false);
+  const x = AT[0];
+  const y = AT[1];
+  if (freeSpot(physics, core, size)) {
+    (physics as any).bodies.raw.rbSetTranslation(entry.body, AT[0], AT[1], false);
     guards.nudged++;
     if (!warnedNudge) {
       warnedNudge = true;
       console.warn(`yage lean physics: entity ${eid} became dynamic inside a fixed collider at (${x.toFixed(2)}, ${y.toFixed(2)}); moved to the nearest free spot (${AT[0].toFixed(2)}, ${AT[1].toFixed(2)}). Logged once.`);
     }
-    readAt(entry.body);
+    readAt(physics, entry);
     return;
   }
   entry.stuck = true;
-  entry.collider!.setCollisionGroups(GHOST_BODY);
+  setGroups(physics, entry, GHOST_BODY);
   guards.stuck++;
   if (!warnedStuck) {
     warnedStuck = true;
@@ -497,14 +655,12 @@ const syncQueries = (state: LeanPhysics, physics: RAPIER.World) => {
 const setKind = (physics: RAPIER.World, shape: any, eid: number, entry: BodyEntry, kind: number) => {
   if (entry.kind === kind) return;
   const wasDynamic = entry.kind === LeanBodyKind.Dynamic;
-  if (wasDynamic !== (kind === LeanBodyKind.Dynamic)) entry.body.setBodyType(bodyTypeOf(kind), true);
-  if (kind === LeanBodyKind.Off && entry.collider) {
-    physics.removeCollider(entry.collider, false);
-    entry.collider = null;
-  } else if (kind !== LeanBodyKind.Off && !entry.collider) entry.collider = colliderFor(physics, shape, eid, entry.body, entry.ghost || entry.stuck ? GHOST_BODY : SOLID_BODY);
-  if (kind !== LeanBodyKind.Dynamic) setLinvel(entry.body, 0, 0, false);
-  entry.kin[0] = NaN;
-  entry.kin[1] = NaN;
+  if (wasDynamic !== (kind === LeanBodyKind.Dynamic)) (physics as any).bodies.raw.rbSetBodyType(entry.body, bodyTypeOf(kind), true);
+  if (kind === LeanBodyKind.Off && entry.collider !== null) dropCollider(physics, entry);
+  else if (kind !== LeanBodyKind.Off && entry.collider === null) colliderFor(physics, shape, eid, entry, entry.ghost || entry.stuck ? GHOST_BODY : SOLID_BODY);
+  if (kind !== LeanBodyKind.Dynamic) stopBody(physics, entry, false);
+  entry.at[KIN_X] = NaN;
+  entry.at[KIN_Y] = NaN;
   entry.kind = kind;
 };
 
@@ -513,7 +669,15 @@ const setKind = (physics: RAPIER.World, shape: any, eid: number, entry: BodyEntr
  * entities in ascending order, and the bodies' start/way scratch. A step whose membership is unchanged
  * reuses the order instead of copying and sorting it again; the arrays grow, never shrink.
  */
-type StepScratch = { members: number[]; sorted: number[]; count: number; from: Float64Array };
+type StepScratch = {
+  members: number[];
+  sorted: number[];
+  count: number;
+  from: Float64Array;
+  /** The Rapier world `timestep` was last set on, and to what: an unchanged timestep is not set again (the setter takes its double boxed). */
+  physics: RAPIER.World | null;
+  timestep: Float64Array;
+};
 const byNumber = (a: number, b: number) => a - b;
 const scratchOf = new WeakMap<World, StepScratch>();
 
@@ -521,7 +685,7 @@ const scratchOf = new WeakMap<World, StepScratch>();
 const sortedMembers = (world: World, entities: readonly number[]): StepScratch => {
   const n = entities.length;
   let scratch = scratchOf.get(world);
-  if (!scratch) scratchOf.set(world, (scratch = { members: [], sorted: [], count: -1, from: new Float64Array(0) }));
+  if (!scratch) scratchOf.set(world, (scratch = { members: [], sorted: [], count: -1, from: new Float64Array(0), physics: null, timestep: new Float64Array(1) }));
   let same = scratch.count === n;
   for (let i = 0; same && i < n; i++) same = scratch.members[i] === entities[i];
   if (same) return scratch;
@@ -569,9 +733,9 @@ let linvel: ReturnType<typeof RAPIER.VectorOps.intoRaw> | null = null;
 const AT = new Float64Array(2);
 let borrowed: any = null;
 let borrowing = false;
-const readAt = (body: RAPIER.RigidBody) => {
+const readAt = (physics: RAPIER.World, entry: BodyEntry) => {
   if (!borrowed) {
-    const RawVector = (linvel ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 })).constructor as any;
+    const RawVector = linvel!.constructor as any;
     const wrap = RawVector.__wrap;
     borrowed = Object.create(RawVector.prototype);
     RawVector.__wrap = function (this: unknown, ptr: number) {
@@ -583,7 +747,7 @@ const readAt = (body: RAPIER.RigidBody) => {
   borrowing = true;
   let raw: any;
   try {
-    raw = (body as any).rawSet.rbTranslation(body.handle);
+    raw = (physics as any).bodies.raw.rbTranslation(entry.body);
   } finally {
     borrowing = false;
   }
@@ -592,28 +756,39 @@ const readAt = (body: RAPIER.RigidBody) => {
   raw.free();
 };
 
-/** Sends a kinematic body to its entry's `kin` (read here, so no double crosses a call). */
-const kinematicTo = (entry: BodyEntry) => {
-  (entry.body as any).rawSet.rbSetNextKinematicTranslation(entry.body.handle, entry.kin[0], entry.kin[1]);
+/** Sends a kinematic body to its entry's KIN_X, KIN_Y (read here, so no double crosses a call). */
+const kinematicTo = (physics: RAPIER.World, entry: BodyEntry) => {
+  (physics as any).bodies.raw.rbSetNextKinematicTranslation(entry.body, entry.at[KIN_X], entry.at[KIN_Y]);
+};
+
+/** Moves an off body that turns back on to where its entity is (OFF_X, OFF_Y). */
+const placeOff = (physics: RAPIER.World, entry: BodyEntry) => {
+  (physics as any).bodies.raw.rbSetTranslation(entry.body, entry.at[OFF_X], entry.at[OFF_Y], false);
 };
 
 /** A dynamic body's velocity (HEAD[0], HEAD[1]) and soft CCD distance (HEAD[2]), passed in scratch so no double is boxed at the call. */
 const HEAD = new Float64Array(3);
-const headBody = (body: RAPIER.RigidBody) => {
-  linvel ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
-  linvel.x = HEAD[0];
-  linvel.y = HEAD[1];
-  const rawSet = (body as any).rawSet;
-  rawSet.rbSetLinvel(body.handle, linvel, true);
-  rawSet.rbSetSoftCcdPrediction(body.handle, HEAD[2]);
+const headBody = (physics: RAPIER.World, entry: BodyEntry) => {
+  const v = linvel!;
+  v.x = HEAD[0];
+  v.y = HEAD[1];
+  const rawSet = (physics as any).bodies.raw;
+  rawSet.rbSetLinvel(entry.body, v, true);
+  rawSet.rbSetSoftCcdPrediction(entry.body, HEAD[2]);
 };
 
-const setLinvel = (body: RAPIER.RigidBody, x: number, y: number, wake: boolean) => {
-  linvel ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
-  linvel.x = x;
-  linvel.y = y;
-  (body as any).rawSet.rbSetLinvel(body.handle, linvel, wake);
+/** Stops a body (velocity zero, through a raw zero vector kept as it is). */
+const stopBody = (physics: RAPIER.World, entry: BodyEntry, wake: boolean) => {
+  (physics as any).bodies.raw.rbSetLinvel(entry.body, rawZero, wake);
 };
+
+/**
+ * The step budget's clock is read on one armed step in STEP_CLOCK_EVERY (process-wide): each read
+ * hands back a fresh boxed double, two a step per world. A world whose steps run long (the freeze the
+ * budget watches for) is still caught within a few steps.
+ */
+const STEP_CLOCK_EVERY = 16;
+let clockTick = 0;
 
 /**
  * Steps the world's bodies once: creates the missing ones (in entity order, so runs repeat
@@ -623,10 +798,13 @@ const setLinvel = (body: RAPIER.RigidBody, x: number, y: number, wake: boolean) 
 export const stepLeanPhysics = (world: World, position: LeanPosition, entities: readonly number[]): void => {
   const state = leanPhysicsOf(world);
   const physics = state.world;
-  const dt = state.dt;
+  // The doubles through their columns (the accessor's getters, when not inlined, box what they read).
+  const dtSlot = worldContextSlot(world, LeanPhysics, "dt");
+  const dt = dtSlot[0];
+  const maxStep = worldContextSlot(world, LeanPhysics, "maxStep")[0];
   const speedAt = state.speedAt;
   const tile = speedAt ? tileSpeeds.get(speedAt) : undefined;
-  state.dt = 0;
+  dtSlot[0] = 0;
   state.speedAt = null;
   if (!physics || !(dt > 0)) return;
   const bodies = state.bodies!;
@@ -635,9 +813,12 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
   const xs: Float32Array | Float64Array = store[position.x];
   const ys: Float32Array | Float64Array = store[position.y];
 
-  const substeps = Math.max(1, Math.ceil(dt / state.maxStep - 1e-9));
+  const substeps = Math.max(1, Math.ceil(dt / maxStep - 1e-9));
   const scratch = sortedMembers(world, entities);
   const sorted = scratch.sorted;
+  // syncQueries steps with timestep 0 when there are fixed colliders to take in.
+  if (state.synced !== state.fixed || scratch.physics !== physics) scratch.timestep[0] = NaN;
+  scratch.physics = physics;
   syncQueries(state, physics);
   const n = entities.length;
   // Where each body started this step, and its way to the entity's position (written, and read, for dynamic bodies only).
@@ -651,30 +832,30 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
     const kind = shape.kind[eid];
     let becameDynamic = kind === LeanBodyKind.Dynamic;
     if (!entry) {
-      entry = createBody(physics, shape, eid, x, y);
+      AT[0] = x;
+      AT[1] = y;
+      entry = createBody(physics, shape, eid);
       bodies.set(eid, entry);
     } else becameDynamic &&= entry.kind !== LeanBodyKind.Dynamic;
-    if (entry.kind === LeanBodyKind.Off && kind !== LeanBodyKind.Off) (entry.body as any).rawSet.rbSetTranslation(entry.body.handle, entry.offX, entry.offY, false);
+    if (entry.kind === LeanBodyKind.Off && kind !== LeanBodyKind.Off) placeOff(physics, entry);
     setKind(physics, shape, eid, entry, kind);
-    // Where a dynamic body is now (read once: each read crosses into wasm).
+    // Where a dynamic body is now, in AT (read once: each read crosses into wasm). `has` says AT holds it.
     let has = false;
-    let ax = 0;
-    let ay = 0;
     if (entry.stuck) {
       let clear = kind !== LeanBodyKind.Dynamic;
       if (!clear) {
-        readAt(entry.body);
-        (ax = AT[0]), (ay = AT[1]), (has = true);
-        clear = !inWall(physics, coreOf(shape, eid), ax, ay);
+        readAt(physics, entry);
+        has = true;
+        clear = !inWall(physics, coreOf(shape, eid), AT);
       }
       if (clear) {
         entry.stuck = false;
-        entry.collider?.setCollisionGroups(entry.ghost ? GHOST_BODY : SOLID_BODY);
+        if (entry.collider !== null) setGroups(physics, entry, entry.ghost ? GHOST_BODY : SOLID_BODY);
       }
     }
     const dominance = shape.dominance[eid];
     if (entry.dominance !== dominance) {
-      entry.body.setDominanceGroup(dominance);
+      (physics as any).bodies.raw.rbSetDominanceGroup(entry.body, dominance);
       entry.dominance = dominance;
     }
     if (kind === LeanBodyKind.Dynamic && !entry.stuck) {
@@ -682,38 +863,38 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
       const was = entry.ghost;
       const slack = shape.slack[eid];
       if (slack > 0) {
-        if (!has) readAt(entry.body), (ax = AT[0]), (ay = AT[1]), (has = true);
-        const far = Math.sqrt((x - ax) * (x - ax) + (y - ay) * (y - ay));
+        if (!has) readAt(physics, entry), (has = true);
+        const far = Math.sqrt((x - AT[0]) * (x - AT[0]) + (y - AT[1]) * (y - AT[1]));
         entry.ghost = entry.ghost ? far > slack * 0.25 : far > slack;
       } else entry.ghost = false;
-      if (entry.ghost !== was) entry.collider!.setCollisionGroups(entry.ghost ? GHOST_BODY : SOLID_BODY);
+      if (entry.ghost !== was) setGroups(physics, entry, entry.ghost ? GHOST_BODY : SOLID_BODY);
       if (!entry.ghost && (becameDynamic || was)) {
-        if (!has) readAt(entry.body), (ax = AT[0]), (ay = AT[1]);
-        clearOfWalls(physics, entry, shape, eid, ax, ay);
-        (ax = AT[0]), (ay = AT[1]), (has = true);
+        if (!has) readAt(physics, entry);
+        clearOfWalls(physics, entry, shape, eid);
+        has = true;
       }
     }
     // Off and kinematic bodies go straight to the entity's position (their start is never read).
     if (kind === LeanBodyKind.Off) {
-      entry.offX = x;
-      entry.offY = y;
+      entry.at[OFF_X] = x;
+      entry.at[OFF_Y] = y;
       continue;
     }
     if (kind === LeanBodyKind.Kinematic) {
       // One that stays put is left alone: Rapier then treats it as still and wakes nothing round it.
-      const kin = entry.kin;
-      if (x !== kin[0] || y !== kin[1]) {
-        kin[0] = x;
-        kin[1] = y;
-        kinematicTo(entry);
+      const at = entry.at;
+      if (x !== at[KIN_X] || y !== at[KIN_Y]) {
+        at[KIN_X] = x;
+        at[KIN_Y] = y;
+        kinematicTo(physics, entry);
       }
       continue;
     }
-    if (!has) readAt(entry.body), (ax = AT[0]), (ay = AT[1]);
-    from[i * 4] = ax;
-    from[i * 4 + 1] = ay;
-    const dx = x - ax;
-    const dy = y - ay;
+    if (!has) readAt(physics, entry);
+    from[i * 4] = AT[0];
+    from[i * 4 + 1] = AT[1];
+    const dx = x - AT[0];
+    const dy = y - AT[1];
     from[i * 4 + 2] = dx;
     from[i * 4 + 3] = dy;
     const distance = Math.sqrt(dx * dx + dy * dy);
@@ -722,12 +903,12 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
     if (cap > 0 && speed > cap) speed = cap;
     if (tile) {
       // tileSpeed's lookup, in place (the same sums).
-      const ti = Math.floor((ax - tile.x0) / tile.size), tj = Math.floor((ay - tile.y0) / tile.size);
+      const ti = Math.floor((AT[0] - tile.x0) / tile.size), tj = Math.floor((AT[1] - tile.y0) / tile.size);
       if (ti >= 0 && tj >= 0 && ti < tile.columns && tj < tile.rows) {
         const t = tile.tiles[tj * tile.columns + ti];
         if (t < tile.factors.length) speed *= Math.max(0, tile.factors[t]);
       }
-    } else if (speedAt) speed *= Math.max(0, speedAt(ax, ay));
+    } else if (speedAt) speed *= Math.max(0, speedAt(AT[0], AT[1]));
     const scale = distance > 0 ? speed / distance : 0;
     // Rapier wakes a body only when its velocity changes: one with nowhere to go (zero, as left after
     // the last step) is not woken, and sleeps once still a while, until a new way to go or a touch wakes it.
@@ -736,15 +917,21 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
     HEAD[0] = dx * scale;
     HEAD[1] = dy * scale;
     HEAD[2] = (speed * dt) / substeps;
-    headBody(entry.body);
+    headBody(physics, entry);
   }
 
-  physics.timestep = dt / substeps;
+  const timestep = dt / substeps;
+  if (timestep !== scratch.timestep[0]) {
+    scratch.timestep[0] = timestep;
+    physics.timestep = scratch.timestep[0];
+  }
   // The clock only decides the log below; the step is the same either way.
-  const started = performance.now();
+  clockTick = (clockTick + 1) % STEP_CLOCK_EVERY;
+  const timed = clockTick === 0;
+  const started = timed ? performance.now() : 0;
   for (let s = 0; s < substeps; s++) stepWorld(physics);
   state.synced = state.fixed;
-  const took = performance.now() - started;
+  const took = timed ? performance.now() - started : 0;
   if (took > stepBudgetMs) {
     guards.slowSteps++;
     if (!warnedSlow) {
@@ -760,16 +947,14 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
       shape.reach[eid] = 1;
       continue;
     }
-    readAt(entry.body);
-    const atX = AT[0];
-    const atY = AT[1];
-    setLinvel(entry.body, 0, 0, false);
+    readAt(physics, entry);
+    stopBody(physics, entry, false);
     const dx = from[i * 4 + 2];
     const dy = from[i * 4 + 3];
     const want = dx * dx + dy * dy;
-    shape.reach[eid] = want > 1e-12 ? ((atX - from[i * 4]) * dx + (atY - from[i * 4 + 1]) * dy) / want : 1;
-    xs[eid] = atX;
-    ys[eid] = atY;
+    shape.reach[eid] = want > 1e-12 ? ((AT[0] - from[i * 4]) * dx + (AT[1] - from[i * 4 + 1]) * dy) / want : 1;
+    xs[eid] = AT[0];
+    ys[eid] = AT[1];
   }
 };
 
@@ -784,8 +969,21 @@ export const removeLeanBody = (world: World, eid: number): void => {
   }
   const entry = state.bodies?.get(eid);
   if (!entry || !state.world) return;
-  state.world.removeRigidBody(entry.body);
+  // World.removeRigidBody's raw call (its colliders go with it).
+  const w = state.world as any;
+  w.bodies.raw.remove(entry.body, w.islands.raw, w.colliders.raw, w.impulseJoints.raw, w.multibodyJoints.raw);
   state.bodies!.delete(eid);
+  entry.body = null as unknown as number;
+  entry.collider = null;
+  if (spareEntries.length < SPARE_ENTRIES) spareEntries.push(entry);
+};
+
+/** Moves an entity's body to (x, y) at once, waking it (for tests and teleports; the entity's position is the game's to set). */
+export const placeLeanBody = (world: World, eid: number, x: number, y: number): void => {
+  const state = leanPhysicsOf(world);
+  const entry = state.bodies?.get(eid);
+  if (!entry || !state.world) return;
+  (state.world as any).bodies.raw.rbSetTranslation(entry.body, x, y, true);
 };
 
 /**

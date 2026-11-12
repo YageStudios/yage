@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spaceChunkKey } from "yage/streaming/coord";
 import { createSnapshot, encodeDone, encodeHello, remoteSnapshotEvery, replaceableKey } from "yage/streaming/protocol";
-import { socketTransport, type BackpressureOptions } from "yage/streaming/transport";
+import { portTransport, socketTransport, type BackpressureOptions } from "yage/streaming/transport";
 
 /** A ws-like socket whose wire drains `rate` bytes a millisecond (Infinity: as fast as it is sent). */
 const fakeSocket = (rate = Infinity, readyState = 1) => {
@@ -213,5 +213,62 @@ describe("socket backpressure", () => {
     expect(held.stats.dropped).toBeGreaterThan(0);
     expect(held.lateMedianAge).toBeLessThan(700);
     expect(held.stats.peakQueuedBytes).toBeLessThan(8 * 700 + 4096);
+  });
+});
+
+describe("port batching", () => {
+  /** Lets the ports' messages (and their microtask flushes) arrive. */
+  const settle = async () => {
+    for (let i = 0; i < 4; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+
+  it("delivers a batch's messages in order, as sent, and hands the batch back for reuse", async () => {
+    const channel = new MessageChannel();
+    const sender = portTransport(channel.port1 as any, undefined, { batch: true });
+    const receiver = portTransport(channel.port2 as any);
+    const got: number[][] = [];
+    receiver.onMessage((bytes) => got.push(Array.from(bytes)));
+    // What comes back to the sender: the batch buffers, by identity.
+    const handedBack: ArrayBuffer[] = [];
+    channel.port1.addEventListener("message", (event) => handedBack.push(event.data as ArrayBuffer));
+    const scratch = new Uint8Array([9, 1, 2, 3, 4, 5]);
+    sender.send(new Uint8Array([1, 2, 3]));
+    sender.sendFrom?.(scratch, 1, 4);
+    scratch.fill(0); // sendFrom copied: what the caller does after doesn't reach the wire
+    sender.send(new Uint8Array([7]), true);
+    await settle();
+    expect(got).toEqual([[1, 2, 3], [1, 2, 3, 4], [7]]);
+    expect(handedBack.length).toBe(1);
+    // The second round goes in the buffer the receiver handed back.
+    const reused = handedBack[0];
+    const sent: unknown[] = [];
+    const post = channel.port1.postMessage.bind(channel.port1);
+    channel.port1.postMessage = ((data: unknown, transfer: Transferable[]) => (sent.push(data), post(data, transfer))) as typeof channel.port1.postMessage;
+    sender.send(new Uint8Array([5, 6]));
+    await settle();
+    expect(got[3]).toEqual([5, 6]);
+    expect(sent.length).toBe(1);
+    expect(sent[0]).toBe(reused);
+    sender.close?.();
+    receiver.close?.();
+  });
+
+  it("lends each message in place to onMessageAt", async () => {
+    const channel = new MessageChannel();
+    const sender = portTransport(channel.port1 as any, undefined, { batch: true });
+    const receiver = portTransport(channel.port2 as any);
+    const got: number[][] = [];
+    receiver.onMessageAt?.((buffer, offset, length) => got.push(Array.from(buffer.subarray(offset, offset + length))));
+    sender.send(new Uint8Array([1]));
+    sender.send(new Uint8Array(70 * 1024).fill(3)); // grows the batch past its first buffer
+    sender.send(new Uint8Array([2, 2]));
+    await settle();
+    expect(got.length).toBe(3);
+    expect(got[0]).toEqual([1]);
+    expect(got[1].length).toBe(70 * 1024);
+    expect(got[1].every((b) => b === 3)).toBe(true);
+    expect(got[2]).toEqual([2, 2]);
+    sender.close?.();
+    receiver.close?.();
   });
 });

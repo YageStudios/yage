@@ -64,7 +64,7 @@ export function formant(v: Voice, t0: number, o: FormantOptions): number {
   }
   curve[0]=0;curve[curve.length-1]=0;env.gain.setValueCurveAtTime(curve,t,dur);
   sum.connect(hp);hp.connect(lp);lp.connect(env);env.connect(pan);pan.connect(v.dest);
-  v.own(osc,...nodes);
+  v.ownList(osc,nodes);
   if(vibrato){const lfo=ctx.createOscillator(), depth=ctx.createGain();lfo.frequency.value=rate;depth.gain.value=freqs[0]*vibrato;lfo.connect(depth);depth.connect(osc.frequency);v.own(lfo,depth);lfo.start(t);lfo.stop(t+dur+.006);}
   osc.start(t);osc.stop(t+dur+.006);
   if(breath) v.noise(t,{color:'pink',type:'bp',freq:bands[0].freq,freq2:bands[0].end??bands[0].freq,Q:.75,dur,peak:peak*breath,pan:panValue,fade:{in:a,hold:Math.max(a,dur-r),out:r}});

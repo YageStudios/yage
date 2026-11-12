@@ -201,6 +201,10 @@ export class ByteWriter {
     this.view.setUint32(at, value, true);
     return this;
   }
+  /** The writer's own buffer: its first `offset` bytes are what is written (rewritten after `reset`). */
+  get written(): Uint8Array {
+    return this.bytes;
+  }
   /** A copy of the written bytes in a buffer of exactly that size (safe to transfer). */
   finish(): Uint8Array {
     return this.bytes.slice(0, this.offset);
@@ -343,7 +347,7 @@ export const encodeCommit = (tick: number, maxLead: number) =>
 
 export const encodeLockstep = (lead: number) => new ByteWriter(4).u8(Op.Lockstep).u8(0).u16(lead).finish();
 
-export const encodeLimit = (tick: number) => new ByteWriter(8).u8(Op.Limit).u8(0).u16(0).u32(tick).finish();
+export const encodeLimit = (tick: number) => TICK_WRITER.reset().u8(Op.Limit).u8(0).u16(0).u32(tick).finish();
 
 /** `bytes` (a client -> host message) applied at the start of `tick`. */
 export const encodeAt = (tick: number, bytes: Uint8Array) => new ByteWriter(bytes.byteLength + 8).u8(Op.At).u8(0).u16(0).u32(tick).raw(bytes).finish();
@@ -356,12 +360,42 @@ export enum PostKind {
 
 /** Post `seq` of chunk `source` (a space chunk key) made on its tick, applied at the start of `tick`. */
 export const encodePost = (tick: number, kind: PostKind, source: number, seq: number, bytes: Uint8Array) =>
-  new ByteWriter(bytes.byteLength + 24).u8(Op.Post).u8(kind).u16(0).u32(tick).f64(source).u32(seq).raw(bytes).finish();
+  encodePostInto(new ByteWriter(bytes.byteLength + 24), tick, kind, source, seq, bytes).finish();
+/** encodePost into `writer` (reset by the caller), for a sender that copies `writer.written` out. */
+export const encodePostInto = (writer: ByteWriter, tick: number, kind: PostKind, source: number, seq: number, bytes: Uint8Array) =>
+  writer.u8(Op.Post).u8(kind).u16(0).u32(tick).f64(source).u32(seq).raw(bytes);
 
-export const encodeDone = (tick: number) => new ByteWriter(8).u8(Op.Done).u8(0).u16(0).u32(tick).finish();
+export const encodeDone = (tick: number) => encodeDoneInto(TICK_WRITER.reset(), tick).finish();
+/** encodeDone into `writer` (reset by the caller), for a sender that copies `writer.written` out. */
+export const encodeDoneInto = (writer: ByteWriter, tick: number) => writer.u8(Op.Done).u8(0).u16(0).u32(tick);
+/** encodeDone and encodeLimit write here, then copy out exactly what they wrote. */
+const TICK_WRITER = new ByteWriter(8);
 
 /** A host that hasn't run a tick runs `tick` next, as if every tick before it had run (v8). */
 export const encodeResume = (tick: number) => new ByteWriter(8).u8(Op.Resume).u8(0).u16(0).u32(tick).finish();
+
+/**
+ * The per-tick control messages (Limit, Resume, Commit) and Speed, read in place at `base`: the fields
+ * decodeMessage gives for them, without a message object. The tick of Limit, Resume or Commit.
+ */
+export const controlTickAt = (bytes: Uint8Array, base: number) => u32At(bytes, base + 4);
+/** A Post read in place at `base` (its fixed head is 20 bytes): the fields decodeMessage gives, into `out`, and its bytes copied. */
+export const POST_HEAD = 20;
+export const postAt = (bytes: Uint8Array, base: number, length: number, out: { kind: PostKind; tick: number; source: number; seq: number }) => {
+  out.kind = bytes[base + 1] as PostKind;
+  out.tick = u32At(bytes, base + 4);
+  out.source = f64At(bytes, base + 8);
+  out.seq = u32At(bytes, base + 16);
+  return bytes.slice(base + POST_HEAD, base + length);
+};
+/** Commit's maxLead, or Speed's hundredths. */
+export const controlU16At = (bytes: Uint8Array, base: number) => u16At(bytes, base + 2);
+/** Whether `length` bytes at `base` are a whole Limit, Resume, Commit or Speed (read with controlTickAt/controlU16At). */
+export const isControlAt = (bytes: Uint8Array, base: number, length: number) => {
+  const op = bytes[base];
+  if (op === Op.Speed) return length >= 4;
+  return (op === Op.Limit || op === Op.Resume || op === Op.Commit) && length >= 8;
+};
 
 // ---------------------------------------------------------------------------------------------
 // Save (v7): a checkpoint's chunks, taken where they run without unloading them. Each chunk's
@@ -647,13 +681,36 @@ const isEmpty = (s: Snapshot, i: number) => s.tint[i] === EMPTY_SLOT && s.gid[i]
  * their entity ids either way; decodeSnapshot turns a sparse message back into the dense snapshot.
  */
 export const packSnapshot = (s: Snapshot): Uint8Array => {
+  const size = packedSnapshotBytes(s);
+  if (size >= s.bytes.byteLength) return s.bytes;
+  const out = new Uint8Array(size);
+  packSnapshotInto(s, out);
+  return out;
+};
+
+/** How many bytes packSnapshot's message for `s` takes (dense or sparse, whichever is smaller). */
+export const packedSnapshotBytes = (s: Snapshot): number => {
+  const count = s.count;
+  let filled = 0;
+  for (let i = 0; i < count; i++) if (!isEmpty(s, i)) filled++;
+  return Math.min(s.bytes.byteLength, sparseSnapshotBytes(count, filled));
+};
+
+/**
+ * packSnapshot's message written into `out` from its start (at least packedSnapshotBytes long; the
+ * rest is left as it was): returns its length. Nothing is allocated, so a sender can reuse `out`.
+ */
+export const packSnapshotInto = (s: Snapshot, out: Uint8Array): number => {
   const count = s.count;
   let filled = 0;
   for (let i = 0; i < count; i++) if (!isEmpty(s, i)) filled++;
   const size = sparseSnapshotBytes(count, filled);
-  if (size >= s.bytes.byteLength) return s.bytes;
-  const out = new Uint8Array(size);
+  if (size >= s.bytes.byteLength) {
+    out.set(s.bytes);
+    return s.bytes.byteLength;
+  }
   for (let k = 0; k < SNAPSHOT_HEADER; k++) out[k] = s.bytes[k];
+  for (let k = SPARSE_HEAD; k < SPARSE_HEAD + bitmapBytes(count); k++) out[k] = 0;
   out[1] = SnapshotFormat.Sparse;
   putLE(out, SNAPSHOT_HEADER, filled, 4);
   // Written byte by byte, little-endian (as decodeSnapshot reads them): no views to allocate.
@@ -673,7 +730,7 @@ export const packSnapshot = (s: Snapshot): Uint8Array => {
     out[tintAt + j] = s.tint[i];
     j++;
   }
-  return out;
+  return size;
 };
 
 /** Little-endian reads at any offset (socket frames may arrive unaligned): no views, no slice. */
@@ -706,10 +763,10 @@ const writeHeader = (b: Uint8Array, space: number, cx: number, cy: number, tick:
 };
 
 /** Puts a sparse message's filled slots into `out` (count slots, every slot already empty). */
-const unpackSparse = (bytes: Uint8Array, count: number, out: Snapshot) => {
-  const filled = bytes.byteLength >= SPARSE_HEAD ? u32At(bytes, SNAPSHOT_HEADER) : 0;
-  if (bytes.byteLength < sparseSnapshotBytes(count, filled)) throw new Error("Truncated chunk snapshot");
-  const bitsAt = SPARSE_HEAD;
+const unpackSparse = (bytes: Uint8Array, count: number, out: Snapshot, base = 0, length = bytes.byteLength - base) => {
+  const filled = length >= SPARSE_HEAD ? u32At(bytes, base + SNAPSHOT_HEADER) : 0;
+  if (length < sparseSnapshotBytes(count, filled)) throw new Error("Truncated chunk snapshot");
+  const bitsAt = base + SPARSE_HEAD;
   const bitsEnd = bitsAt + bitmapBytes(count);
   const gidAt = bitsEnd;
   const xAt = gidAt + filled * 4;
@@ -748,23 +805,23 @@ export const decodeSnapshot = (input: Uint8Array): Snapshot => {
 };
 
 /** The chunk (space, cx, cy) a snapshot message is for, as `spaceChunkKey` would key it (without decoding it). */
-export const snapshotSpace = (input: Uint8Array) => u16At(input, 2);
-export const snapshotCx = (input: Uint8Array) => i32At(input, 4);
-export const snapshotCy = (input: Uint8Array) => i32At(input, 8);
+export const snapshotSpace = (input: Uint8Array, base = 0) => u16At(input, base + 2);
+export const snapshotCx = (input: Uint8Array, base = 0) => i32At(input, base + 4);
+export const snapshotCy = (input: Uint8Array, base = 0) => i32At(input, base + 8);
 
 /**
  * Decodes a snapshot message into `into`, a snapshot of its own (dense, never views onto the
  * message), when it has the message's slot count; else into a new one. Returns the one written:
  * a receiver keeps that per chunk and decodes nothing new while the chunk's count holds.
  */
-export const decodeSnapshotInto = (input: Uint8Array, into: Snapshot | null): Snapshot => {
-  const space = u16At(input, 2);
-  const cx = i32At(input, 4);
-  const cy = i32At(input, 8);
-  const tick = u32At(input, 12);
-  const count = u32At(input, 16);
-  const sparse = input[1] === SnapshotFormat.Sparse;
-  if (!sparse && input.byteLength < snapshotBytes(count)) throw new Error("Truncated chunk snapshot");
+export const decodeSnapshotInto = (input: Uint8Array, into: Snapshot | null, base = 0, length = input.byteLength - base): Snapshot => {
+  const space = u16At(input, base + 2);
+  const cx = i32At(input, base + 4);
+  const cy = i32At(input, base + 8);
+  const tick = u32At(input, base + 12);
+  const count = u32At(input, base + 16);
+  const sparse = input[base + 1] === SnapshotFormat.Sparse;
+  if (!sparse && length < snapshotBytes(count)) throw new Error("Truncated chunk snapshot");
   const out = into && into.count === count && into.bytes.byteLength === snapshotBytes(count) ? into : createSnapshot(cx, cy, tick, count, space);
   out.space = space;
   out.cx = cx;
@@ -779,11 +836,11 @@ export const decodeSnapshotInto = (input: Uint8Array, into: Snapshot | null): Sn
       out.sprite.fill(0);
     }
     out.tint.fill(EMPTY_SLOT);
-    unpackSparse(input, count, out);
+    unpackSparse(input, count, out, base, length);
     writeHeader(b, space, cx, cy, tick, count);
-  } else if (input.byteLength === b.byteLength) b.set(input);
-  else for (let i = 0; i < b.byteLength; i++) b[i] = input[i];
-  out.wire = input.byteLength;
+  } else if (base === 0 && input.byteLength === b.byteLength) b.set(input);
+  else for (let i = 0; i < b.byteLength; i++) b[i] = input[base + i];
+  out.wire = length;
   return out;
 };
 
@@ -846,25 +903,25 @@ export class HostReportReader {
   private readonly byCount: StatsEntry[][] = [];
 
   /** Reads a Stats message into `entries`; each entry's bytes are its own (kept while their length holds). */
-  stats(b: Uint8Array) {
-    this.tick = u32At(b, 1);
-    this.busyMs = f32At(b, 5);
-    const count = u32At(b, 9);
+  stats(b: Uint8Array, base = 0, end = b.byteLength) {
+    this.tick = u32At(b, base + 1);
+    this.busyMs = f32At(b, base + 5);
+    const count = u32At(b, base + 9);
     const slots = this.slots;
     let entries = this.byCount[count];
     if (!entries) {
       while (slots.length < count) slots.push({ space: 0, cx: 0, cy: 0, bytes: NO_BYTES });
       entries = this.byCount[count] = slots.slice(0, count);
     }
-    let at = 13;
+    let at = base + 13;
     for (let i = 0; i < count; i++) {
       const entry = entries[i];
       entry.space = u16At(b, at);
       entry.cx = i32At(b, at + 2);
       entry.cy = i32At(b, at + 6);
       at += 12;
-      if (at > b.byteLength) throw new RangeError("Truncated stats message");
-      const length = Math.min(u16At(b, at - 2), b.byteLength - at);
+      if (at > end) throw new RangeError("Truncated stats message");
+      const length = Math.min(u16At(b, at - 2), end - at);
       let bytes = entry.bytes;
       if (bytes.byteLength !== length) entry.bytes = bytes = new Uint8Array(length);
       for (let k = 0; k < length; k++) bytes[k] = b[at + k];
@@ -875,15 +932,15 @@ export class HostReportReader {
   }
 
   /** How many entries a Locate message holds (its tick into `tick`). */
-  locateCount(b: Uint8Array) {
-    this.tick = u32At(b, 1);
-    return u32At(b, 5);
+  locateCount(b: Uint8Array, base = 0) {
+    this.tick = u32At(b, base + 1);
+    return u32At(b, base + 5);
   }
 
   /** Reads a Locate message's entry `i` into `located`. */
-  locateAt(b: Uint8Array, i: number) {
-    const at = 9 + i * 23;
-    if (at + 23 > b.byteLength) throw new RangeError("Truncated locate message");
+  locateAt(b: Uint8Array, i: number, base = 0, end = b.byteLength) {
+    const at = base + 9 + i * 23;
+    if (at + 23 > end) throw new RangeError("Truncated locate message");
     const e = this.located;
     e.gid = u32At(b, at);
     e.space = u16At(b, at + 4);
@@ -908,13 +965,17 @@ export type StatsEntry = { cx: number; cy: number; bytes: Uint8Array; space?: nu
  * chunks it stepped.
  */
 /** The first `count` entries (all by default). */
-export const encodeStats = (tick: number, busyMs: number, entries: readonly StatsEntry[], count = entries.length) => {
-  const writer = STATS_WRITER.reset().u8(Op.Stats).u32(tick).f32(busyMs).u32(count);
+export const encodeStats = (tick: number, busyMs: number, entries: readonly StatsEntry[], count = entries.length) =>
+  encodeStatsInto(STATS_WRITER.reset(), tick, busyMs, entries, count).finish();
+
+/** encodeStats's message written on to `writer` (returned): a sender that keeps a writer allocates nothing. */
+export const encodeStatsInto = (writer: ByteWriter, tick: number, busyMs: number, entries: readonly StatsEntry[], count = entries.length) => {
+  writer.u8(Op.Stats).u32(tick).f32(busyMs).u32(count);
   for (let i = 0; i < count; i++) {
     const entry = entries[i];
     writer.u16(entry.space ?? 0).i32(entry.cx).i32(entry.cy).u16(entry.bytes.byteLength).raw(entry.bytes);
   }
-  return writer.finish();
+  return writer;
 };
 /** encodeStats writes here, then copies out exactly what it wrote. */
 const STATS_WRITER = new ByteWriter(1024);
@@ -948,25 +1009,36 @@ export const encodeProfile = (profile: HostProfile) => {
 /** Overlay header: op u8, pad u8, space u16, cx i32, cy i32, tick u32; then the game's bytes. */
 export const encodeOverlay = (cx: number, cy: number, tick: number, bytes: Uint8Array, space = 0) => {
   const out = new Uint8Array(bytes.byteLength + 16);
+  encodeOverlayInto(out, cx, cy, tick, bytes, space);
+  return out;
+};
+
+/** encodeOverlay's message written into `out` from its start (at least the game's bytes + 16 long): returns its length. */
+export const encodeOverlayInto = (out: Uint8Array, cx: number, cy: number, tick: number, bytes: Uint8Array, space = 0) => {
   out[0] = Op.Overlay;
+  out[1] = 0;
   putLE(out, 2, space, 2);
   putLE(out, 4, cx, 4);
   putLE(out, 8, cy, 4);
   putLE(out, 12, tick, 4);
   out.set(bytes, 16);
-  return out;
+  return bytes.byteLength + 16;
 };
 
 export type OverlayMessage = { space: number; cx: number; cy: number; tick: number; bytes: Uint8Array };
 
-/** Reads an Overlay message into `into` (its bytes a view onto the message), as decodeMessage would give it. */
-export const decodeOverlayInto = (input: Uint8Array, into: OverlayMessage): OverlayMessage => {
-  if (input.byteLength < 16) throw new RangeError("Truncated overlay message");
-  into.space = u16At(input, 2);
-  into.cx = i32At(input, 4);
-  into.cy = i32At(input, 8);
-  into.tick = u32At(input, 12);
-  into.bytes = input.subarray(16);
+/**
+ * Reads an Overlay message (`length` bytes of `input` from `base`) into `into`, as decodeMessage would
+ * give it: its bytes a view onto the message, or with `copy` (the message is lent) a copy of them.
+ */
+export const decodeOverlayInto = (input: Uint8Array, into: OverlayMessage, base = 0, length = input.byteLength - base, copy = false): OverlayMessage => {
+  if (length < 16) throw new RangeError("Truncated overlay message");
+  into.space = u16At(input, base + 2);
+  into.cx = i32At(input, base + 4);
+  into.cy = i32At(input, base + 8);
+  into.tick = u32At(input, base + 12);
+  // A lent message (copy) is rewritten after the call: the game's bytes, which a listener may keep, are copied out.
+  into.bytes = copy ? input.slice(base + 16, base + length) : input.subarray(base + 16, base + length);
   return into;
 };
 

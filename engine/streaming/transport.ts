@@ -19,7 +19,19 @@ export interface ChunkTransport {
    * it; the caller must not touch `bytes` afterwards.
    */
   send(bytes: Uint8Array, transfer?: boolean): void;
+  /**
+   * Sends `length` bytes of `source` from `offset` as one message, copied before it returns: the
+   * caller keeps `source` and may write it again at once. Only a transport that copies anyway (a
+   * batching port) has it; without it, send a copy of exactly those bytes.
+   */
+  sendFrom?(source: Uint8Array, offset: number, length: number): void;
   onMessage(handler: (bytes: Uint8Array) => void): void;
+  /**
+   * As onMessage, but each message as `length` bytes of `buffer` from `offset`, lent for the call
+   * only (a batch's buffer goes back to its sender after it): copy what you keep. No view is made
+   * per message. A transport without it hands each message to onMessage.
+   */
+  onMessageAt?(handler: (buffer: Uint8Array, offset: number, length: number) => void): void;
   close?(): void;
   /** A network transport's sending so far (`backpressure`). */
   stats?(): TransportStats;
@@ -166,18 +178,136 @@ type PortLike = {
 const ownsBuffer = (bytes: Uint8Array) => bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
 
 /**
+ * Port batches (portTransport `batch`): a sender's messages of one task go as one ArrayBuffer,
+ * first byte BATCH, then pad to 4, the u32 end of what is written, then each message as a u32
+ * length and its bytes (padded to 4). The receiver hands the buffer back with first byte RETURNED
+ * once it has delivered every message, and the sender writes its next batches into it. No
+ * protocol op is either (ops are below 64).
+ */
+const BATCH = 0xfb;
+const RETURNED = 0xfc;
+const BATCH_HEAD = 8;
+/** A new batch buffer's least size; and how many handed-back buffers a sender keeps. */
+const BATCH_MIN = 64 * 1024;
+const BATCH_KEPT = 8;
+const align4 = (n: number) => (n + 3) & ~3;
+const u32At = (b: Uint8Array, at: number) => (b[at] | (b[at + 1] << 8) | (b[at + 2] << 16) | (b[at + 3] << 24)) >>> 0;
+const putU32 = (b: Uint8Array, at: number, value: number) => {
+  b[at] = value & 255;
+  b[at + 1] = (value >>> 8) & 255;
+  b[at + 2] = (value >>> 16) & 255;
+  b[at + 3] = (value >>> 24) & 255;
+};
+
+export type PortTransportOptions = {
+  /**
+   * Batch what this side sends: every message of a task goes in one buffer at the task's end
+   * (a microtask), in order, written into buffers the receiver hands back (one message event and
+   * no new buffer per message). The receiving portTransport unbatches whatever it is sent.
+   */
+  batch?: boolean;
+};
+
+/**
  * A Worker, MessagePort or worker-global `self`. Messages are ArrayBuffers; other message shapes
  * (such as setup objects carrying ports) are passed to `onControl`.
  */
-export const portTransport = (port: PortLike, onControl?: (data: unknown, event: MessageEvent) => void): ChunkTransport => {
+export const portTransport = (port: PortLike, onControl?: (data: unknown, event: MessageEvent) => void, options: PortTransportOptions = {}): ChunkTransport => {
   let handler: ((bytes: Uint8Array) => void) | null = null;
+  let handlerAt: ((buffer: Uint8Array, offset: number, length: number) => void) | null = null;
   const pending: Uint8Array[] = [];
+  /** One-entry transfer list, reused (postMessage reads it during the call). */
+  const transferList: Transferable[] = [];
+
+  // Sending, batched: the batch being written (null: none this task) and the buffers handed back.
+  const batching = !!options.batch;
+  const kept: ArrayBuffer[] = [];
+  let out: Uint8Array | null = null;
+  let outAt = 0;
+  /** A buffer for a batch of at least `need` bytes: a handed-back one that holds it, else a new one. */
+  const bufferFor = (need: number): Uint8Array => {
+    for (let i = kept.length - 1; i >= 0; i--) {
+      const buffer = kept[i];
+      if (buffer.byteLength < need) continue;
+      kept[i] = kept[kept.length - 1];
+      kept.pop();
+      return new Uint8Array(buffer);
+    }
+    let size = BATCH_MIN;
+    while (size < need) size *= 2;
+    return new Uint8Array(size);
+  };
+  const flush = () => {
+    const batch = out;
+    if (!batch) return;
+    out = null;
+    batch[0] = BATCH;
+    putU32(batch, 4, outAt);
+    transferList[0] = batch.buffer;
+    port.postMessage(batch.buffer, transferList);
+    empty(transferList);
+  };
+  /** Room for one more message of `length` bytes in this task's batch (made, or moved to a bigger buffer). */
+  const room = (length: number) => {
+    const need = 4 + align4(length);
+    if (!out) {
+      out = bufferFor(BATCH_HEAD + need);
+      outAt = BATCH_HEAD;
+      queueMicrotask(flush);
+    } else if (outAt + need > out.byteLength) {
+      const bigger = bufferFor(outAt + need);
+      for (let k = 0; k < outAt; k++) bigger[k] = out[k];
+      if (kept.length < BATCH_KEPT) kept.push(out.buffer as ArrayBuffer);
+      out = bigger;
+    }
+    putU32(out!, outAt, length);
+    outAt += 4;
+  };
+  const append = (source: Uint8Array, offset: number, length: number) => {
+    room(length);
+    const batch = out!;
+    if (offset === 0 && length === source.byteLength) batch.set(source, outAt);
+    else for (let k = 0; k < length; k++) batch[outAt + k] = source[offset + k];
+    outAt += align4(length);
+  };
+
+  // Receiving.
+  const deliver = (buffer: Uint8Array, offset: number, length: number) => {
+    if (handlerAt) handlerAt(buffer, offset, length);
+    else if (handler) handler(offset === 0 && length === buffer.byteLength ? buffer : buffer.slice(offset, offset + length));
+    else pending.push(offset === 0 && length === buffer.byteLength ? buffer : buffer.slice(offset, offset + length));
+  };
+  /** Each message of a batch in order, then the buffer back to its sender (a throwing handler's error after). */
+  const unbatch = (data: ArrayBuffer, bytes: Uint8Array) => {
+    const end = Math.min(u32At(bytes, 4), bytes.byteLength);
+    let failed = false;
+    let error: unknown = null;
+    for (let at = BATCH_HEAD; at + 4 <= end; ) {
+      const length = u32At(bytes, at);
+      at += 4;
+      if (at + length > end) break;
+      try {
+        deliver(bytes, at, length);
+      } catch (thrown) {
+        if (!failed) (failed = true), (error = thrown);
+      }
+      at += align4(length);
+    }
+    bytes[0] = RETURNED;
+    transferList[0] = data;
+    port.postMessage(data, transferList);
+    empty(transferList);
+    if (failed) throw error;
+  };
   const listener = (event: MessageEvent) => {
     const data = event.data;
     if (data instanceof ArrayBuffer) {
       const bytes = new Uint8Array(data);
-      if (handler) handler(bytes);
-      else pending.push(bytes);
+      const first = bytes.byteLength >= BATCH_HEAD ? bytes[0] : -1;
+      if (first === RETURNED) {
+        if (batching && kept.length < BATCH_KEPT) kept.push(data);
+      } else if (first === BATCH) unbatch(data, bytes);
+      else deliver(bytes, 0, bytes.byteLength);
     } else {
       onControl?.(data, event);
     }
@@ -187,18 +317,32 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
   port.start?.();
   return {
     send(bytes, transfer = false) {
-      if (transfer && ownsBuffer(bytes)) {
-        port.postMessage(bytes.buffer, [bytes.buffer as ArrayBuffer]);
+      if (batching) append(bytes, 0, bytes.byteLength);
+      else if (transfer && ownsBuffer(bytes)) {
+        transferList[0] = bytes.buffer as ArrayBuffer;
+        port.postMessage(bytes.buffer, transferList);
+        empty(transferList);
       } else {
         const copy = bytes.slice();
-        port.postMessage(copy.buffer, [copy.buffer]);
+        transferList[0] = copy.buffer;
+        port.postMessage(copy.buffer, transferList);
+        empty(transferList);
       }
     },
+    ...(batching ? { sendFrom: append } : null),
     onMessage(next) {
       handler = next;
       while (pending.length) next(pending.shift()!);
     },
+    onMessageAt(next) {
+      handlerAt = next;
+      while (pending.length) {
+        const bytes = pending.shift()!;
+        next(bytes, 0, bytes.byteLength);
+      }
+    },
     close() {
+      flush();
       port.close?.();
       port.terminate?.();
     },

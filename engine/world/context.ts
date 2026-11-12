@@ -14,7 +14,9 @@ export interface WorldContextSpec {
   dispose?(context: World, entity: number): void;
 }
 
-type Context = { spec: WorldContextSpec; world: World | null; entity: number; accessors: Map<Constructor<Schema>, Schema> };
+type Context = { spec: WorldContextSpec; world: World | null; entity: number; accessors: Map<Constructor<Schema>, Schema>; slots: Map<Constructor<Schema>, Record<string, NumberSlot>> };
+/** A numeric context field's slot: one element of its column, read and written at [0]. */
+export type NumberSlot = { [index: number]: number; readonly length: number };
 const CONTEXT = Symbol("yage world context");
 const DISPOSED = Symbol("yage disposed world");
 type ContextOwner = World & { [CONTEXT]?: Context; [DISPOSED]?: boolean };
@@ -40,7 +42,7 @@ export const initializeWorldContext = (world: World, spec: WorldContextSpec): vo
     }
     throw error;
   }
-  owner[CONTEXT] = { spec, world: context, entity, accessors: new Map() };
+  owner[CONTEXT] = { spec, world: context, entity, accessors: new Map(), slots: new Map() };
 };
 
 /** Access the actual schema component on the companion singleton entity. */
@@ -50,6 +52,34 @@ export const worldContext = <T extends Schema>(world: World, schema: Constructor
   if (!context.world.componentMap.has(schema as unknown as typeof Schema)) throw new Error(`yage world context: unregistered schema ${schema.name}`);
   const accessor = context.accessors.get(schema) as T | undefined;
   return accessor ?? accessorOf(context, schema);
+};
+
+/**
+ * A numeric field's slot on the companion entity: a one-element view of its column, read and written at [0].
+ *
+ * A getter that is not inlined hands its double back boxed, a heap number per read: in a system's big runAll the
+ * inlining budget runs out, so `const { t } = step` cost a heap number per read wherever it did. `slot[0]` is a typed
+ * array read at the caller and never boxes. Made once per field and context (a reset context makes new ones; a slot
+ * of a disposed context reads its last values, so hold one no longer than the step it was asked for).
+ */
+export const worldContextSlot = <T extends Schema>(world: World, schema: Constructor<T>, field: NumericKeys<T>): NumberSlot => {
+  const context = (world as ContextOwner)[CONTEXT];
+  if (!context?.world) throw new Error("yage world context: no live context");
+  return context.slots.get(schema)?.[field as string] ?? slotOf(context, schema, field as string);
+};
+type NumericKeys<T> = { [K in keyof T]: T[K] extends number ? K : never }[keyof T] & string;
+/** worldContextSlot's view, made on first ask (apart, so the hit path makes nothing). */
+const slotOf = (context: Context, schema: Constructor<Schema>, field: string): NumberSlot => {
+  const live = context.world!;
+  if (!live.componentMap.has(schema as unknown as typeof Schema)) throw new Error(`yage world context: unregistered schema ${schema.name}`);
+  const component = live(schema as unknown as typeof Schema) as unknown as FieldSource & { store: Record<string, unknown> };
+  const column = component.store[field];
+  if (!ArrayBuffer.isView(column) || column instanceof DataView || component.booleanKeys?.has(field))
+    throw new Error(`yage world context: ${schema.name}.${field} is not a numeric column`);
+  const typed = column as unknown as { subarray(begin: number, end: number): NumberSlot };
+  let slots = context.slots.get(schema);
+  if (!slots) context.slots.set(schema, (slots = {}));
+  return (slots[field] = typed.subarray(context.entity, context.entity + 1));
 };
 
 /**
@@ -155,6 +185,7 @@ export const disposeWorldContext = (world: World): void => {
   const storage = context.world;
   context.world = null;
   context.accessors.clear();
+  context.slots.clear();
   try { context.spec.dispose?.(storage, context.entity); } finally { deleteEcsWorld(storage); }
 };
 

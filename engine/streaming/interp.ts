@@ -36,7 +36,8 @@ export class SnapshotPair {
   prevTick = 0;
   /** When the newest snapshot arrived, and the smoothed interval between arrivals (ms). */
   receivedAt = 0;
-  interval: number;
+  /** (Initialised to a fraction so the field holds doubles in place: declared bare it starts undefined, and every store boxes.) */
+  interval = 0.5;
   /** Arrived and not yet reached by the drawn tick, oldest first (a new array: inspection only). */
   get queue(): readonly Snapshot[] {
     const out: Snapshot[] = [];
@@ -130,12 +131,24 @@ export class SnapshotPair {
 
   /** 0 at the previous snapshot's tick, 1 at the current one's, by the drawn tick at `now`. */
   alpha(now: number) {
-    if (!this.current) return 1;
-    const span = this.current.tick - this.prevTick;
-    if (span <= 0) return 1;
-    this.reach(now);
-    return Math.min(1, Math.max(0, (this.reached - this.prevTick) / span));
+    this.alphaAt(now);
+    return this.alphaNow;
   }
+  /** `alpha(now)` into `alphaNow` (a fraction returned from a call is a new heap number). */
+  alphaAt(now: number) {
+    if (!this.current) {
+      this.alphaNow = 1;
+      return;
+    }
+    const span = this.current.tick - this.prevTick;
+    if (span <= 0) {
+      this.alphaNow = 1;
+      return;
+    }
+    this.reach(now);
+    this.alphaNow = Math.min(1, Math.max(0, (this.reached - this.prevTick) / span));
+  }
+  alphaNow = 0.5;
 
   private apply(next: Snapshot) {
     const count = next.count;

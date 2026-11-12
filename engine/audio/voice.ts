@@ -9,42 +9,80 @@ import type { AdditiveOptions, FadeOptions, FilterKind, FilterOptions, FmOptions
 
 type Cleanup = () => void;
 type Timer = number;
-type Point = { f: Frequency; at: number; glide: GlideKind };
+
 const filterType = (type?: FilterKind): BiquadFilterType => type === "hp" ? "highpass" : type === "bp" ? "bandpass" : "lowpass";
 
+/** Scratch for numbered()/points(): one frequency path at a time, consumed by frequency() before the next is built. */
+/** Pops `a` empty, keeping its storage (audio builds on its own, so not yage/utils/empty). */
+const empty = <T>(a: T[]): void => { while (a.length) a.pop(); };
+const NUMBERED: Frequency[] = [], NUMBERED_AT: number[] = [];
+const PATH_F: Frequency[] = [], PATH_GLIDE: GlideKind[] = [];
+let PATH_AT = new Float64Array(16);
+const digits = (key: string, from: number): boolean => {
+  if (key.length <= from) return false;
+  for (let i = from; i < key.length; i++) { const c = key.charCodeAt(i); if (c < 48 || c > 57) return false; }
+  return true;
+};
+/** `prefix2`, `prefix3`, ... keys of `source` in index order, into NUMBERED. */
 function numbered(source: object, prefix: string): Frequency[] {
-  return Object.entries(source).flatMap(([key, value]) => {
-    const match = new RegExp(`^${prefix}(\\d+)$`).exec(key);
-    if (!match || Number(match[1]) < 2 || value == null) return [];
+  empty(NUMBERED); empty(NUMBERED_AT);
+  for (const key in source) {
+    if (!Object.prototype.hasOwnProperty.call(source, key) || !key.startsWith(prefix) || !digits(key, prefix.length)) continue;
+    const index = Number(key.slice(prefix.length)), value = (source as Record<string, unknown>)[key];
+    if (index < 2 || value == null) continue;
     if (typeof value !== "string" && typeof value !== "number") throw new TypeError(`bleep-bloop: ${key} must be a frequency`);
-    return [{ index: Number(match[1]), value }];
-  }).sort((a, b) => a.index - b.index).map(p => p.value);
+    // Stable insertion by index.
+    let i = NUMBERED.length; NUMBERED.push(value); NUMBERED_AT.push(index);
+    while (i > 0 && NUMBERED_AT[i - 1] > index) { NUMBERED[i] = NUMBERED[i - 1]; NUMBERED_AT[i] = NUMBERED_AT[i - 1]; i--; }
+    NUMBERED[i] = value; NUMBERED_AT[i] = index;
+  }
+  return NUMBERED;
 }
-function points(first: Frequency | undefined, rest: Frequency[], path: FrequencyPoint[] | undefined, dur: number, glide: GlideKind): Point[] {
-  const input: FrequencyPoint[] = path?.length ? path : [first, ...rest].filter((f): f is Frequency => f != null);
-  const result = input.map((p, i) => {
-    const at = input.length < 2 ? 0 : i * dur / (input.length - 1);
-    return typeof p === "object" ? { f: p.f, at: clamp(finite(p.at ?? at, "frequency point time"), 0, dur), glide: p.glide ?? glide } : { f: p, at, glide };
-  }).sort((a, b) => a.at - b.at);
-  for (const p of result) hz(p.f);
-  return result;
+function pathPoint(f: Frequency, at: number, glide: GlideKind): void {
+  let i = PATH_F.length;
+  if (i >= PATH_AT.length) { const grown = new Float64Array(PATH_AT.length * 2); grown.set(PATH_AT); PATH_AT = grown; }
+  PATH_F.push(f); PATH_GLIDE.push(glide);
+  // Stable insertion by time.
+  while (i > 0 && PATH_AT[i - 1] > at) { PATH_F[i] = PATH_F[i - 1]; PATH_GLIDE[i] = PATH_GLIDE[i - 1]; PATH_AT[i] = PATH_AT[i - 1]; i--; }
+  PATH_F[i] = f; PATH_GLIDE[i] = glide; PATH_AT[i] = at;
 }
-function frequency(param: AudioParam, path: Point[], t: number, pitch: number, nyquist: number): void {
-  if (!path.length) return;
-  const value = (f: Frequency) => clamp(hz(f) * pitch, 1, nyquist);
+/** The frequency path into PATH_F/PATH_AT/PATH_GLIDE, sorted by time; returns its length. */
+function points(first: Frequency | undefined, rest: Frequency[], path: FrequencyPoint[] | undefined, dur: number, glide: GlideKind): number {
+  empty(PATH_F); empty(PATH_GLIDE);
+  if (path?.length) {
+    const n = path.length;
+    for (let i = 0; i < n; i++) {
+      const p = path[i], at = n < 2 ? 0 : i * dur / (n - 1);
+      if (typeof p === "object") pathPoint(p.f, clamp(finite(p.at ?? at, "frequency point time"), 0, dur), p.glide ?? glide);
+      else pathPoint(p, at, glide);
+    }
+  } else {
+    let n = first != null ? 1 : 0, i = 0;
+    for (let k = 0; k < rest.length; k++) if (rest[k] != null) n++;
+    if (first != null) pathPoint(first, n < 2 ? 0 : i++ * dur / (n - 1), glide);
+    for (let k = 0; k < rest.length; k++) if (rest[k] != null) pathPoint(rest[k], n < 2 ? 0 : i++ * dur / (n - 1), glide);
+  }
+  for (let i = 0; i < PATH_F.length; i++) hz(PATH_F[i]);
+  return PATH_F.length;
+}
+const pathValue = (f: Frequency, pitch: number, nyquist: number): number => clamp(hz(f) * pitch, 1, nyquist);
+/** Schedules the path points() built. */
+function frequency(param: AudioParam, n: number, t: number, pitch: number, nyquist: number): void {
+  if (!n) return;
   // Initialize at onset even when the first explicitly timed point is later.
-  param.setValueAtTime(value(path[0].f), t);
-  for (const [i, p] of path.entries()) {
-    if (i === 0 && p.at === 0) continue;
-    if (p.at === 0 || p.glide === "step") param.setValueAtTime(value(p.f), t + p.at);
-    else if (p.glide === "lin") param.linearRampToValueAtTime(value(p.f), t + p.at);
-    else param.exponentialRampToValueAtTime(value(p.f), t + p.at);
+  param.setValueAtTime(pathValue(PATH_F[0], pitch, nyquist), t);
+  for (let i = 0; i < n; i++) {
+    const at = PATH_AT[i], glide = PATH_GLIDE[i];
+    if (i === 0 && at === 0) continue;
+    if (at === 0 || glide === "step") param.setValueAtTime(pathValue(PATH_F[i], pitch, nyquist), t + at);
+    else if (glide === "lin") param.linearRampToValueAtTime(pathValue(PATH_F[i], pitch, nyquist), t + at);
+    else param.exponentialRampToValueAtTime(pathValue(PATH_F[i], pitch, nyquist), t + at);
   }
 }
-function envelope(param: AudioParam, t: number, dur: number, o: { a?: number; attack?: number; fadeIn?: number; fadeOut?: number; fade?: FadeOptions; peak?: number; sustain?: number; flat?: boolean }, defaultPeak: number): void {
+function envelope(param: AudioParam, t: number, dur: number, o: { a?: number; attack?: number; fadeIn?: number; fadeOut?: number; fade?: FadeOptions; peak?: number; sustain?: number; flat?: boolean }, defaultPeak: number, defaultAttack = 0.004): void {
   const peak = nonnegative(o.peak ?? defaultPeak, "peak");
   const sustain = nonnegative(o.sustain ?? EPSILON, "sustain");
-  const attack = clamp(nonnegative(o.fade?.in ?? o.fadeIn ?? o.attack ?? o.a ?? 0.004, "attack"), Math.min(0.001, dur / 4), dur * 0.8);
+  const attack = clamp(nonnegative(o.fade?.in ?? o.fadeIn ?? o.attack ?? o.a ?? defaultAttack, "attack"), Math.min(0.001, dur / 4), dur * 0.8);
   const release = clamp(nonnegative(o.fade?.out ?? o.fadeOut ?? Math.min(0.04, dur * 0.3), "release"), Math.min(0.001, dur / 4), dur - attack);
   const endRamp = dur - Math.min(0.003, dur * 0.06);
   const hold = clamp(nonnegative(o.fade?.hold ?? dur - release, "hold"), attack, endRamp);
@@ -57,12 +95,26 @@ function envelope(param: AudioParam, t: number, dur: number, o: { a?: number; at
   param.linearRampToValueAtTime(0, t + dur);
 }
 
-/** One playback instance. Every primitive owns and releases its entire graph. */
-/** A source Voice.own scheduled: its voice and the nodes that go with it, until it ends. */
-type Owned = AudioScheduledSourceNode & { _voice?: Voice; _owned?: AudioNode[] };
-function ended(this: AudioScheduledSourceNode) {
-  (this as Owned)._voice?._ended(this as Owned);
+/** @internal A source Voice.own scheduled and the nodes that go with it, until it ends.
+ * Pooled across voices; its onended handler is made once, with the record. */
+export class OwnedSource {
+  voice: Voice | null = null;
+  source: AudioScheduledSourceNode | null = null;
+  readonly nodes: AudioNode[] = [];
+  slot = 0;
+  readonly ended = (): void => { if (this.voice) this.voice._ended(this); };
 }
+const OWNED_FREE: OwnedSource[] = [];
+const OWNED_FREE_MAX = 4096;
+const hasOwn = (o: object, key: string): boolean => Object.prototype.hasOwnProperty.call(o, key);
+const disconnect = (n: AudioNode | undefined): void => {
+  try { n?.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ }
+};
+const stopSource = (source: AudioScheduledSourceNode, when?: number): void => {
+  try { if (when === undefined) source.stop(); else source.stop(when); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ }
+};
+
+/** One playback instance. Every primitive owns and releases its entire graph. */
 
 export class Voice {
   engine: GameAudio;
@@ -90,8 +142,9 @@ export class Voice {
   private _paramFns = new Map<string, Array<(value: number, time: number) => void>>();
   private _bus: AudioNode;
   private _cleanups: Cleanup[] = [];
-  private _nodes = new Set<AudioNode>();
-  private _sources = new Set<AudioScheduledSourceNode>();
+  /** Live owned sources (swap-removed as they end) and nodes owned by the voice itself (space, inserts, cadence). */
+  private _owned: OwnedSource[] = [];
+  private _nodes: AudioNode[] = [];
   private _random: () => number;
   private _disposed = false;
   private _level: number;
@@ -237,19 +290,19 @@ export class Voice {
   /** Set the acoustic scene before scheduling any sources. One space per voice. */
   space(options: SpaceOptions = {}): this {
     if (this._stopped) return this;
-    if (this._spaceInput || this._insertInput || this._sources.size) throw new Error("bleep-bloop: call space once, before scheduling sources");
+    if (this._spaceInput || this._insertInput || this._owned.length) throw new Error("bleep-bloop: call space once, before scheduling sources");
     const scene = makeSpace(this, options, this._gain);
     this._spaceInput = scene.input; this._spaceTail = scene.tail;
-    scene.nodes.forEach(node => this._nodes.add(node));
+    for (let i = 0; i < scene.nodes.length; i++) this._nodes.push(scene.nodes[i]);
     return this;
   }
   /** @internal Insert a preset-owned, zero-tail processor before the acoustic scene.
    * Call after space(), before sources. Nodes are disposed with this voice, not a dummy source. */
   _insert(...nodes: AudioNode[]): this {
     if (this._stopped || !nodes.length) return this;
-    if (this._sources.size) throw new Error("bleep-bloop: insert processors before scheduling sources");
+    if (this._owned.length) throw new Error("bleep-bloop: insert processors before scheduling sources");
     const output = this.dest;
-    nodes.forEach((node, i) => { node.connect(nodes[i + 1] ?? output); this._nodes.add(node); });
+    nodes.forEach((node, i) => { node.connect(nodes[i + 1] ?? output); this._nodes.push(node); });
     this._insertInput = nodes[0];
     return this;
   }
@@ -277,40 +330,55 @@ export class Voice {
     try { tail.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ }
     tail.connect(dest); this._bus = dest;
   }
-  /** Track a custom graph too; onended releases nodes while loops keep playing. */
-  own(source: AudioScheduledSourceNode, ...nodes: AudioNode[]): void {
-    this._sources.add(source); this._nodes.add(source);
-    for (let i = 0; i < nodes.length; i++) this._nodes.add(nodes[i]);
-    // One handler for every source (a sound starts many): the source carries its voice and nodes.
-    const owned = source as Owned; owned._voice = this; owned._owned = nodes; source.onended = ended;
+  /** Track a custom graph too; onended releases nodes while loops keep playing. Null/undefined nodes are skipped. */
+  own(source: AudioScheduledSourceNode, a?: AudioNode | null, b?: AudioNode | null, c?: AudioNode | null, d?: AudioNode | null, e?: AudioNode | null, f?: AudioNode | null): void {
+    const rec = this._record(source), nodes = rec.nodes;
+    if (a) nodes.push(a); if (b) nodes.push(b); if (c) nodes.push(c);
+    if (d) nodes.push(d); if (e) nodes.push(e); if (f) nodes.push(f);
   }
-  /** `source` has ended: it and the nodes it was owned with are disconnected and let go. */
-  _ended(source: Owned): void {
-    this._sources.delete(source);
-    const nodes = source._owned!;
-    source._voice = source._owned = undefined;
-    this._drop(source);
-    for (let i = 0; i < nodes.length; i++) this._drop(nodes[i]);
+  /** own() for a node list of any length, after up to two single nodes. */
+  ownList(source: AudioScheduledSourceNode, list: readonly AudioNode[], a?: AudioNode | null, b?: AudioNode | null): void {
+    const nodes = this._record(source).nodes;
+    if (a) nodes.push(a); if (b) nodes.push(b);
+    for (let i = 0; i < list.length; i++) nodes.push(list[i]);
   }
-  private _drop(n: AudioNode): void {
-    try { n.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ }
-    this._nodes.delete(n);
+  private _record(source: AudioScheduledSourceNode): OwnedSource {
+    const rec = OWNED_FREE.pop() ?? new OwnedSource();
+    rec.voice = this; rec.source = source; rec.slot = this._owned.length;
+    this._owned.push(rec); source.onended = rec.ended;
+    return rec;
+  }
+  /** `rec`'s source has ended: it and the nodes it was owned with are disconnected and let go. */
+  _ended(rec: OwnedSource): void {
+    if (rec.voice !== this) return;
+    const owned = this._owned, last = owned.pop()!;
+    if (last !== rec) { owned[rec.slot] = last; last.slot = rec.slot; }
+    this._release(rec);
+  }
+  private _release(rec: OwnedSource): void {
+    const source = rec.source!, nodes = rec.nodes;
+    source.onended = null;
+    disconnect(source);
+    while (nodes.length) disconnect(nodes.pop());
+    rec.voice = null; rec.source = null;
+    if (OWNED_FREE.length < OWNED_FREE_MAX) OWNED_FREE.push(rec);
   }
   /** Control-rate callback on the engine scheduler; cancelled when the voice stops. */
   later(fn: () => void, ms: number): Timer {
     return this.engine.timers.set(fn, ms, this);
   }
-  private route(node: AudioNode, pan?: number): AudioNode[] {
-    if (pan === undefined || !this.ctx.createStereoPanner) { node.connect(this.dest); return []; }
+  private route(node: AudioNode, pan?: number): AudioNode | null {
+    if (pan === undefined || !this.ctx.createStereoPanner) { node.connect(this.dest); return null; }
     const p = this.ctx.createStereoPanner(); p.pan.value = clamp(finite(pan, "pan"), -1, 1);
-    node.connect(p); p.connect(this.dest); return [p];
+    node.connect(p); p.connect(this.dest); return p;
   }
-  private filter(node: AudioNode, o: FilterOptions | null | undefined, t: number, dur: number, glide: GlideKind): AudioNode[] {
-    if (!o || o.type === "none") return [];
-    const f = this.ctx.createBiquadFilter(); f.type = filterType(o.type);
+  /** `type` overrides o.type (noise filters its own options, defaulting to a high-pass). */
+  private filter(node: AudioNode, o: FilterOptions | null | undefined, t: number, dur: number, glide: GlideKind, type: FilterKind | "none" | undefined = o?.type): BiquadFilterNode | null {
+    if (!o || type === "none") return null;
+    const f = this.ctx.createBiquadFilter(); f.type = filterType(type);
     frequency(f.frequency, points(o.freq ?? 1000, numbered(o, "freq"), o.freqs, dur, o.glide ?? glide), t, this.pitch, (this.ctx.sampleRate || 44100) * 0.49);
     f.Q.value = clamp(nonnegative(o.Q ?? 0.707, "Q"), 0, 30);
-    node.connect(f); return [f];
+    node.connect(f); return f;
   }
   private time(t: number, dur: number): number {
     positive(dur, "duration"); return Math.max(this.now(), nonnegative(t, "start time"));
@@ -328,9 +396,9 @@ export class Voice {
     if (curve) osc.frequency.setValueCurveAtTime(curve, t, dur);
     else frequency(osc.frequency, path, t, this.pitch, nyquist);
     const g = ctx.createGain(); envelope(g.gain, t, dur, o, 0.5);
-    const filters = this.filter(osc, o.filter, t, dur, glide);
-    (filters[0] ?? osc).connect(g); const pan = this.route(g, o.pan);
-    this.own(osc, ...filters, g, ...pan);
+    const filter = this.filter(osc, o.filter, t, dur, glide);
+    (filter ?? osc).connect(g); const pan = this.route(g, o.pan);
+    this.own(osc, filter, g, pan);
     if (o.vibratoF) {
       const lfo = ctx.createOscillator(), depth = ctx.createGain();
       lfo.frequency.value = positive(o.vibratoF, "vibrato rate");
@@ -347,10 +415,12 @@ export class Voice {
     const dur = o.dur ?? 0.2, t = this.time(t0, dur), ctx = this.ctx;
     const src = ctx.createBufferSource();
     src.buffer = this.engine.noiseBuffer(o.color ?? "white"); src.loop = true;
-    const filters = this.filter(src, o.filter ?? { ...o, type: o.type ?? "hp", freq: o.freq ?? 1000 }, t, dur, o.glide ?? "exp");
-    const g = ctx.createGain(); envelope(g.gain, t, dur, { a: 0.002, ...o }, 0.5);
-    (filters[0] ?? src).connect(g); const pan = this.route(g, o.pan);
-    this.own(src, ...filters, g, ...pan);
+    // Without o.filter, noise filters by its own options (a high-pass at 1 kHz unless they say otherwise).
+    const filter = o.filter ? this.filter(src, o.filter, t, dur, o.glide ?? "exp") : this.filter(src, o as FilterOptions, t, dur, o.glide ?? "exp", o.type ?? "hp");
+    // Noise attacks in 2 ms unless o.a says otherwise (an own `a: undefined` meant the 4 ms default).
+    const g = ctx.createGain(); envelope(g.gain, t, dur, o, 0.5, o.a === undefined && hasOwn(o, "a") ? 0.004 : 0.002);
+    (filter ?? src).connect(g); const pan = this.route(g, o.pan);
+    this.own(src, filter, g, pan);
     src.start(t, this.random(0, src.buffer.duration)); src.stop(t + dur + 0.005);
     this._track(t + dur + 0.01); return t + dur;
   }
@@ -384,9 +454,9 @@ export class Voice {
     depth.gain.exponentialRampToValueAtTime(Math.max(EPSILON, end * f), t + dur);
     mod.connect(depth); depth.connect(carrier.frequency);
     envelope(g.gain, t, dur, o, 0.4);
-    const filters = this.filter(carrier, o.filter, t, dur, "exp");
-    (filters[0] ?? carrier).connect(g); const pan = this.route(g, o.pan);
-    this.own(carrier, ...filters, g, ...pan); this.own(mod, depth);
+    const filter = this.filter(carrier, o.filter, t, dur, "exp");
+    (filter ?? carrier).connect(g); const pan = this.route(g, o.pan);
+    this.own(carrier, filter, g, pan); this.own(mod, depth);
     carrier.start(t); mod.start(t); carrier.stop(t + dur + 0.005); mod.stop(t + dur + 0.005);
     this._track(t + dur + 0.01); return t + dur;
   }
@@ -439,7 +509,7 @@ export class Voice {
     // Power-normalize oscillator banks; four partials must not be four times louder.
     const level = peak / Math.sqrt(freqs.length);
     freqs.forEach(f => { const osc = ctx.createOscillator(); osc.type = wave; osc.frequency.value = hz(f) * this.pitch; osc.connect(mod); this.own(osc); osc.start(); });
-    this._nodes.add(mod); this._nodes.add(gate);
+    this._nodes.push(mod, gate);
     if (tremolo) {
       const depth = clamp(tremolo.depth, 0, 1), lfo = ctx.createOscillator(), lg = ctx.createGain();
       mod.gain.value = 1 - depth / 2; lfo.frequency.value = tremolo.freq; lg.gain.value = depth / 2;
@@ -475,7 +545,7 @@ export class Voice {
     const center = clamp(freq * this.pitch, 20, (ctx.sampleRate || 44100) * 0.45);
     f.frequency.value = center; f.Q.value = clamp(nonnegative(Q, "noise Q"), 0, 12);
     g.gain.value = 0; g.gain.setTargetAtTime(gain, this.now(), 0.12);
-    src.connect(f); f.connect(g); const p = this.route(g, pan); this.own(src, f, g, ...p);
+    src.connect(f); f.connect(g); const p = this.route(g, pan); this.own(src, f, g, p);
     if (lfoF) {
       const lfo = ctx.createOscillator(), lg = ctx.createGain(); lfo.frequency.value = lfoF;
       lg.gain.value = Math.min(lfoD * this.pitch, center * 0.9, (ctx.sampleRate || 44100) * 0.49 - center);
@@ -505,7 +575,7 @@ export class Voice {
     // Without an event here, a first linear ramp can interpolate from time zero.
     gain.setValueAtTime(value, t);
     gain.linearRampToValueAtTime(0, end);
-    for (const source of this._sources) { try { source.stop(end + 0.005); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } }
+    for (let i = 0; i < this._owned.length; i++) stopSource(this._owned[i].source!, end + 0.005);
     for (const child of this._children) child._stop(fade);
     for (const fn of this._cleanups.splice(0)) { try { fn(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } }
     this.later(() => this._dispose(), (Math.max(0.003, fade) + 0.025) * 1000);
@@ -513,13 +583,13 @@ export class Voice {
   _dispose(): void {
     if (this._disposed) return; this._disposed = true; this._stopped = true;
     this.engine.timers.clearOwner(this);
-    for (const source of this._sources) { try { source.stop(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } }
-    this._sources.clear();
+    const owned = this._owned;
+    for (let i = 0; i < owned.length; i++) stopSource(owned[i].source!);
     for (const child of this._children) child._dispose();
     this._children.clear(); this._parent?._children.delete(this);
-    for (const node of this._nodes) { try { node.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } }
-    this._nodes.clear();
-    for (const node of [this._gain, this._panner, this._spatial, this._occlusion, this._occlusionGain]) { try { node?.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } }
+    while (owned.length) this._release(owned.pop()!);
+    while (this._nodes.length) disconnect(this._nodes.pop());
+    disconnect(this._gain); disconnect(this._panner); disconnect(this._spatial); disconnect(this._occlusion); disconnect(this._occlusionGain);
     this._paramFns.clear();
     this.engine._voices.delete(this);
   }

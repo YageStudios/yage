@@ -98,12 +98,26 @@ const network = (rng: () => number) => {
     channels.push(channel);
     return channel;
   };
+  /**
+   * Every other pair's ends also lend (onMessageAt, as a batching port does): each message inside a
+   * bigger buffer, scribbled over once the handler returns, so a receiver that keeps a view it did
+   * not copy goes wrong.
+   */
+  let pairs = 0;
+  const lend = (handler: (buffer: Uint8Array, offset: number, length: number) => void) => (bytes: Uint8Array) => {
+    const buffer = new Uint8Array(bytes.byteLength + 8);
+    buffer.set(bytes, 3);
+    handler(buffer, 3, bytes.byteLength);
+    buffer.fill(0xee);
+  };
   const pair = (): [ChunkTransport, ChunkTransport] => {
     const ab = end();
     const ba = end();
+    const lending = pairs++ % 2 === 1;
+    const at = (channel: typeof ab) => (lending ? { onMessageAt: (handler: (buffer: Uint8Array, offset: number, length: number) => void) => (channel.deliver = lend(handler)) } : null);
     return [
-      { send: (bytes) => ab.queue.push(bytes.slice()), onMessage: (handler) => (ba.deliver = handler) },
-      { send: (bytes) => ba.queue.push(bytes.slice()), onMessage: (handler) => (ab.deliver = handler) },
+      { send: (bytes) => ab.queue.push(bytes.slice()), onMessage: (handler) => (ba.deliver = handler), ...at(ba) },
+      { send: (bytes) => ba.queue.push(bytes.slice()), onMessage: (handler) => (ab.deliver = handler), ...at(ab) },
     ];
   };
   /** Delivers one message from a random non-empty channel; false when all are empty. */

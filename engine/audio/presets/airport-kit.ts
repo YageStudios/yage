@@ -148,7 +148,7 @@ export function layer(v: Voice, t: number, o: Layer): number {
     automate(modulation.frequency, t, o.pulse.frequency.map(([at, hz]) => [at, Math.min(nyq, hz * v.pitch)] as const)); modulation.connect(amount); amount.connect(gate.gain);
     head.connect(gate); head = gate; v.own(modulation, amount, gate); modulation.start(t); modulation.stop(t + end + 0.012);
   }
-  head.connect(texture); g.connect(p); p.connect(v.dest); v.own(src, ...nodes);
+  head.connect(texture); g.connect(p); p.connect(v.dest); v.ownList(src, nodes);
   if (noise) (src as AudioBufferSourceNode).start(t, v.random(0, ((src as AudioBufferSourceNode).buffer?.duration ?? 0))); else src.start(t);
   src.stop(t + end + 0.012); v._track(t + end + 0.025);
   return t + end;
@@ -164,7 +164,8 @@ export function bed(v: Voice, t: number, color: 'white' | 'pink' | 'brown', type
     s.buffer = v.engine.noiseBuffer(color); s.loop = true; s.playbackRate.value = 1 + side * 0.0031 * v.motion;
     p.pan.value = side * (color === 'brown' ? 0.22 : 0.65); level.gain.value = Math.SQRT1_2;
     s.connect(level); level.connect(p); p.connect(fl);
-    v.own(s, level, p, ...(side === -1 ? [fl, texture, g] : [])); s.start(t, v.random(0, s.buffer.duration));
+    if (side === -1) v.own(s, level, p, fl, texture, g); else v.own(s, level, p);
+    s.start(t, v.random(0, s.buffer.duration));
   }
   return { g, fl };
 }

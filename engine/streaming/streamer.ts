@@ -18,6 +18,7 @@
  * per watched space; switching the viewed space never touches chunks of the others.
  */
 import { chunkX, chunkY, keySpace, spaceChunkKey } from "./coord";
+import { ChunkSet } from "./chunk-map";
 import { Tier } from "./protocol";
 import type { ChunkPool } from "./pool";
 import { empty } from "../utils/empty";
@@ -75,7 +76,8 @@ const sameKey = (a: Float64Array, b: Float64Array) => {
 const SETTLED_REFRESH = 30;
 
 export class ChunkStreamer {
-  readonly hot = new Set<number>();
+  /** Hot chunks by key; `hot.hasAt(cx, cy)` looks one up without a (boxed) key, for a space-0 streamer. */
+  readonly hot = new ChunkSet();
   /** Serialized worlds of chunks that went cold (the `cold` option's store, if given). */
   readonly cold: Map<number, Uint8Array>;
   /** Chunks being unloaded right now. */

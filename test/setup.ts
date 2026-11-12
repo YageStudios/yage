@@ -62,6 +62,8 @@ vi.mock("pixi.js", () => {
     Assets: { load: vi.fn(() => Promise.resolve({})) },
     settings: {},
     Rectangle: class {},
+    Color: class { static shared = {}; },
+    BatchRenderer: class {},
   };
 });
 

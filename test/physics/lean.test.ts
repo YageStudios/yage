@@ -89,6 +89,21 @@ beforeAll(async () => {
 });
 
 describe("lean physics", () => {
+  test("Rapier's step reads no real clock: performance stays the real one, read only by the step budget", () => {
+    const world = Kind.create();
+    const now = vi.spyOn(performance, "now");
+    try {
+      spawn(world, 0, 0, 5, 0);
+      spawn(world, 1, 0, -5, 0);
+      for (let i = 0; i < 32; i++) step(world);
+      // Only the step budget's own two reads on one step in sixteen (stepLeanPhysics); Rapier's ~26 a step answer 0 off a clock of its own.
+      expect(now).toHaveBeenCalledTimes(4);
+      expect(typeof performance.timeOrigin).toBe("number");
+    } finally {
+      now.mockRestore();
+      Kind.dispose(world);
+    }
+  });
   test("steps a dense chunk with more than sixteen thousand colliders", () => {
     const world = Kind.create(6000);
     try {
@@ -385,7 +400,7 @@ describe("lean physics guards", () => {
       // query tree over 2000 equal boxes for minutes.
       for (let i = 0; i < 2000; i++) spawn(world, 5, 5, 5, 5, { kind: LeanBodyKind.Off });
       for (let i = 0; i < 3; i++) step(world, true, wall);
-      expect(leanPhysicsOf(world).world!.colliders.len()).toBe(1);
+      expect((leanPhysicsOf(world).world!.colliders as any).raw.len()).toBe(1);
       // Turned on again, a body meets walls.
       const eid = 1;
       world(LeanBody).store.kind[eid] = LeanBodyKind.Dynamic;

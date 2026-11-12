@@ -30,7 +30,7 @@ import { withinFrame } from "../game/FrameBudget";
 import type { FarBake } from "./far";
 import type { ShadowPass } from "./shadow-pass";
 import { rotatedBounds, type Point, type Rect, type VectorMesh } from "./vector";
-import { footprintContains, footprintCovers, footprintIsRectangle, footprintSlabs, type StaticFootprint } from "./polygon-depth";
+import { footprintContainsAt, footprintCoversAt, footprintIsRectangle, footprintSlabs, type StaticFootprint } from "./polygon-depth";
 
 /** A Pixi geometry with `aVertexPosition` plus one attribute per mesh attribute (`uv` → `aUv`). */
 export const meshGeometry = (mesh: VectorMesh) => {
@@ -649,32 +649,37 @@ const empty = (list: unknown[]) => {
 };
 
 /**
- * at/covering's local points (vector.toLocal, written in place): read before the next call. Their
- * own class, not `{ x, y }` literals: a literal shares its shape with every point anywhere, whose
- * fields may hold anything, and then each write would box a fresh number.
+ * The point at/covering/roofed look at and their local points, written in place: [0, 1] the world point,
+ * [2, 3] its local point in the instance at hand (A), [4, 5] the screen-down end's local point (E).
+ * A typed array, not point objects or arguments: a double written into an object field, or a computed
+ * one passed to a call that isn't inlined, is boxed in a new HeapNumber (yage AGENTS.md, zero GC).
  */
-class LocalPoint {
-  x = NaN;
-  y = NaN;
-}
-const LOCAL_A = new LocalPoint();
-const LOCAL_E = new LocalPoint();
-/** Whether `item`'s local rectangle (its footprint, when measured) holds the world point (`at`). */
-const contains = (item: StaticInstance, x: number, y: number) => {
+const PROBE = new Float64Array(6);
+const PX = 0,
+  A = 2,
+  E = 4;
+/** Whether `item`'s local rectangle (its footprint, when measured) holds the probe's world point (`at`). */
+const contains = (item: StaticInstance) => {
+  const p = PROBE;
+  const x = p[PX],
+    y = p[PX + 1];
   const b = item.bounds;
   if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) return false;
   const s = item.spec;
-  const p = localInto(LOCAL_A, s.x, s.y, s.angle, x, y);
-  return p.x >= 0 && p.y >= 0 && p.x <= s.w && p.y <= s.h && (!s.footprint || footprintContains(s.footprint, p));
+  localInto(A, s, 0);
+  const ax = p[A],
+    ay = p[A + 1];
+  return ax >= 0 && ay >= 0 && ax <= s.w && ay <= s.h && (!s.footprint || footprintContainsAt(s.footprint, p, A));
 };
-const localInto = (out: LocalPoint, x: number, y: number, angle: number, px: number, py: number) => {
-  const c = Math.cos(angle);
-  const s = Math.sin(angle);
-  const dx = px - x;
-  const dy = py - y;
-  out.x = dx * c + dy * s;
-  out.y = -dx * s + dy * c;
-  return out;
+/** The probe's world point, `rise` down the screen, in `s`'s frame, into PROBE[at], PROBE[at + 1]. */
+const localInto = (at: number, s: StaticSpec, rise: number) => {
+  const p = PROBE;
+  const c = Math.cos(s.angle);
+  const sn = Math.sin(s.angle);
+  const dx = p[PX] - s.x;
+  const dy = p[PX + 1] + rise - s.y;
+  p[at] = dx * c + dy * sn;
+  p[at + 1] = -dx * sn + dy * c;
 };
 
 /** The instances of a scene; see ChunkScene.setStatics. */
@@ -1016,11 +1021,24 @@ export class StaticSet {
    * returned (a caller asking every frame passes its own scratch and nothing is made).
    */
   at(x: number, y: number, out?: StaticInstance[]) {
-    const hits = out ?? [];
+    (PROBE[PX] = x), (PROBE[PX + 1] = y);
+    return this.atProbe(out ?? []);
+  }
+
+  /**
+   * `at(xs[i], ys[j], out)` for a point held in number arrays (the same array twice for x, y pairs):
+   * read here, so a per-frame caller passes no boxed double.
+   */
+  atIn(xs: ArrayLike<number>, i: number, ys: ArrayLike<number>, j: number, out: StaticInstance[]) {
+    (PROBE[PX] = xs[i]), (PROBE[PX + 1] = ys[j]);
+    return this.atProbe(out);
+  }
+
+  private atProbe(hits: StaticInstance[]) {
     empty(hits);
-    const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
+    const cell = this.cell(Math.floor(PROBE[PX] / CELL), Math.floor(PROBE[PX + 1] / CELL));
     if (!cell) return hits;
-    for (let i = 0; i < cell.length; i++) if (contains(cell[i], x, y)) hits.push(cell[i]);
+    for (let i = 0; i < cell.length; i++) if (contains(cell[i])) hits.push(cell[i]);
     return hits;
   }
 
@@ -1029,8 +1047,21 @@ export class StaticSet {
    * roof standing `rise` up the screen from it (someone there is behind them). `out` as for `at`.
    */
   covering(x: number, y: number, out?: StaticInstance[]) {
-    const hits = out ?? [];
+    (PROBE[PX] = x), (PROBE[PX + 1] = y);
+    return this.coveringProbe(out ?? []);
+  }
+
+  /** `covering(xs[i], ys[j], out)` for a point held in number arrays; see atIn. */
+  coveringIn(xs: ArrayLike<number>, i: number, ys: ArrayLike<number>, j: number, out: StaticInstance[]) {
+    (PROBE[PX] = xs[i]), (PROBE[PX + 1] = ys[j]);
+    return this.coveringProbe(out);
+  }
+
+  private coveringProbe(hits: StaticInstance[]) {
     empty(hits);
+    const p = PROBE;
+    const x = p[PX],
+      y = p[PX + 1];
     const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
     if (!cell) return hits;
     for (let i = 0; i < cell.length; i++) {
@@ -1039,30 +1070,32 @@ export class StaticSet {
       if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
       // The screen-down segment from the point, `rise` long, against the rectangle (in its frame).
       const s = item.spec;
-      const a = localInto(LOCAL_A, s.x, s.y, s.angle, x, y);
-      const e = localInto(LOCAL_E, s.x, s.y, s.angle, x, y + (s.rise ?? 0));
+      localInto(A, s, 0);
+      localInto(E, s, s.rise ?? 0);
       if (s.footprint) {
-        if (footprintCovers(s.footprint, a, e)) hits.push(item);
+        if (footprintCoversAt(s.footprint, p, A, E)) hits.push(item);
         continue;
       }
+      const ax = p[A],
+        ay = p[A + 1];
       // Clipped against x in [0, w], then y in [0, h] (the two slabs written out: no per-call pairs).
       let t0 = 0;
       let t1 = 1;
-      const dx = e.x - a.x;
+      const dx = p[E] - ax;
       if (Math.abs(dx) < 1e-9) {
-        if (a.x < 0 || a.x > s.w) t1 = -1;
+        if (ax < 0 || ax > s.w) t1 = -1;
       } else {
-        const u = (0 - a.x) / dx;
-        const v = (s.w - a.x) / dx;
+        const u = (0 - ax) / dx;
+        const v = (s.w - ax) / dx;
         t0 = Math.max(t0, Math.min(u, v));
         t1 = Math.min(t1, Math.max(u, v));
       }
-      const dy = e.y - a.y;
+      const dy = p[E + 1] - ay;
       if (Math.abs(dy) < 1e-9) {
-        if (a.y < 0 || a.y > s.h) t1 = -1;
+        if (ay < 0 || ay > s.h) t1 = -1;
       } else {
-        const u = (0 - a.y) / dy;
-        const v = (s.h - a.y) / dy;
+        const u = (0 - ay) / dy;
+        const v = (s.h - ay) / dy;
         t0 = Math.max(t0, Math.min(u, v));
         t1 = Math.min(t1, Math.max(u, v));
       }
@@ -1075,9 +1108,10 @@ export class StaticSet {
   roofed(x: number, y: number) {
     const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
     if (!cell) return false;
+    (PROBE[PX] = x), (PROBE[PX + 1] = y);
     for (let i = 0; i < cell.length; i++) {
       const it = cell[i];
-      if (it.over.visible && it.over.alpha > 0.6 && it.over.children.length > 0 && contains(it, x, y)) return true;
+      if (it.over.visible && it.over.alpha > 0.6 && it.over.children.length > 0 && contains(it)) return true;
     }
     return false;
   }
