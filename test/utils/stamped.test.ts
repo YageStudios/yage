@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { StampedMap, StampedSet } from "../../engine/utils/stamped";
+import { StampedMap, StampedNumberMap, StampedSet } from "../../engine/utils/stamped";
 
 describe("StampedSet", () => {
   it("adds, lists in first-added order and clears", () => {
@@ -33,6 +33,25 @@ describe("StampedMap", () => {
       }
       expect([...m.keys]).toEqual([...ref.keys()]);
       for (let k = 0; k < 120; k++) expect(m.get(k)).toBe(ref.get(k));
+    }
+  });
+});
+
+describe("StampedNumberMap", () => {
+  it("maps any numbers, grows, and clears by epoch", () => {
+    const m = new StampedNumberMap(2);
+    const keys = [0, -1, 1.5, 2 ** 40 + 3, -(2 ** 33), 7];
+    for (let r = 0; r < 3; r++) {
+      for (let i = 0; i < 200; i++) m.set(i * 65536 * 256 - 99 * 256, i);
+      keys.forEach((k, i) => m.set(k, i === 2 ? NaN : i * 10));
+      expect(m.size).toBe(206);
+      for (let i = 0; i < 200; i++) expect(m.get(i * 65536 * 256 - 99 * 256)).toBe(i);
+      expect(m.get(1.5)).toBeNaN();
+      expect(m.get(2 ** 40 + 3)).toBe(30);
+      expect(m.has(3)).toBe(false);
+      m.clear();
+      expect(m.size).toBe(0);
+      expect(m.get(7)).toBeUndefined();
     }
   });
 });

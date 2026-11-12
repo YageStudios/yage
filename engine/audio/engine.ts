@@ -19,6 +19,17 @@ export type { SpaceOptions, BloomOptions, CloudOptions, ResonatorOptions, Materi
 // GameAudio — the public object.
 // ---------------------------------------------------------------------------
 
+const differs = (a: Vec3, b: Vec3) => a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2];
+const copy3 = (into: [number, number, number], from: Vec3) => {
+  into[0] = from[0];
+  into[1] = from[1];
+  into[2] = from[2];
+};
+const sendIf = (p: AudioParam | undefined, was: number, v: number, t: number, glide: number) => {
+  if (p && was !== v) p.setTargetAtTime(v, t, glide);
+};
+const updateFilter = (v: Voice) => v._updateFilter();
+
 export class GameAudio {
   ctx: AudioContext | OfflineAudioContext;
   analyser?: AnalyserNode;
@@ -48,7 +59,8 @@ export class GameAudio {
   private _snapshots = new Map<string, Record<string, BusState>>();
   private _activeSnapshot: string | null = null;
   private _ducks: Array<{ target: string; triggers: string[]; gain: number; attack: number; release: number; until: number; live: number }> = [];
-  private _listener: { position: Vec3; forward: Vec3; up: Vec3 } = { position: [0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0] };
+  /** The listener as last set: its own arrays (setListener copies into them). */
+  private readonly _listener: { position: [number, number, number]; forward: [number, number, number]; up: [number, number, number] } = { position: [0, 0, 0], forward: [0, 0, -1], up: [0, 1, 0] };
   private _rng: () => number;
   private _soundBuffers?: SoundBufferCache;
   private _bufferSampleRate: number;
@@ -272,19 +284,35 @@ export class GameAudio {
 
   /** Place the listener (camera / player head). `forward` and `up` are direction vectors. */
   setListener(o: { position?: Vec3; forward?: Vec3; up?: Vec3 }, glide = 0.03): this {
-    const l = this.ctx.listener, t = this.ctx.currentTime;
-    const next = { ...this._listener, ...o };
-    this._listener = next;
-    if (l) {
-      const set = (p: AudioParam | undefined, v: number) => p?.setTargetAtTime(v, t, glide);
-      if (l.positionX) { set(l.positionX, next.position[0]); set(l.positionY, next.position[1]); set(l.positionZ, next.position[2]); }
-      else l.setPosition?.(...(next.position as [number, number, number]));
-      if (l.forwardX) {
-        set(l.forwardX, next.forward[0]); set(l.forwardY, next.forward[1]); set(l.forwardZ, next.forward[2]);
-        set(l.upX, next.up[0]); set(l.upY, next.up[1]); set(l.upZ, next.up[2]);
-      } else l.setOrientation?.(...(next.forward as [number, number, number]), ...(next.up as [number, number, number]));
+    // Into the listener's own arrays, each value sent only when it changes (a call a frame made a spread
+    // listener, a closure and a voice iterator each time, and sent nine unchanged targets).
+    const l = this.ctx.listener, t = this.ctx.currentTime, now = this._listener;
+    const moved = o.position ? differs(now.position, o.position) : false;
+    const turned = (o.forward ? differs(now.forward, o.forward) : false) || (o.up ? differs(now.up, o.up) : false);
+    if (l && moved) {
+      if (l.positionX) {
+        sendIf(l.positionX, now.position[0], o.position![0], t, glide);
+        sendIf(l.positionY, now.position[1], o.position![1], t, glide);
+        sendIf(l.positionZ, now.position[2], o.position![2], t, glide);
+      } else l.setPosition?.(o.position![0], o.position![1], o.position![2]);
     }
-    if (o.position) for (const v of this._voices) v._updateFilter();
+    if (moved) copy3(now.position, o.position!);
+    if (l && turned) {
+      const forward = o.forward ?? now.forward, up = o.up ?? now.up;
+      if (l.forwardX) {
+        sendIf(l.forwardX, now.forward[0], forward[0], t, glide);
+        sendIf(l.forwardY, now.forward[1], forward[1], t, glide);
+        sendIf(l.forwardZ, now.forward[2], forward[2], t, glide);
+        sendIf(l.upX, now.up[0], up[0], t, glide);
+        sendIf(l.upY, now.up[1], up[1], t, glide);
+        sendIf(l.upZ, now.up[2], up[2], t, glide);
+      } else l.setOrientation?.(forward[0], forward[1], forward[2], up[0], up[1], up[2]);
+    }
+    if (turned) {
+      if (o.forward) copy3(now.forward, o.forward);
+      if (o.up) copy3(now.up, o.up);
+    }
+    if (moved) this._voices.forEach(updateFilter);
     return this;
   }
   get listenerPosition(): Vec3 { return this._listener.position; }

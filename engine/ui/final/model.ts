@@ -1,7 +1,17 @@
 import { batch, signal, type Readable, type Signal } from "./reactive";
+import { LruCache } from "../../utils/lru";
 
 const forbidden = new Set(["__proto__", "prototype", "constructor"]);
+/** Paths already split and checked (a get every frame split and tested its path every frame): shared, frozen, LRU-bounded. */
+const SEGMENTS = new LruCache<string, readonly string[]>(1024);
 export function pathSegments(path: string): readonly string[] {
+  const held = SEGMENTS.get(path);
+  if (held) return held;
+  const parts = Object.freeze(splitPath(path));
+  SEGMENTS.set(path, parts);
+  return parts;
+}
+function splitPath(path: string): string[] {
   if (!path || path.length > 512) throw new Error(`UIF_PATH: invalid path ${JSON.stringify(path)}`);
   const parts = path.split(".");
   if (parts.some(part => !/^(?:[A-Za-z_$][\w$-]*|0|[1-9]\d*)$/.test(part) || forbidden.has(part))) {
@@ -45,7 +55,8 @@ export class Model<T extends object> {
     this.check();
     const parts = pathSegments(path);
     let node = this.trie;
-    for (const part of parts) {
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
       let child = node.children.get(part);
       if (!child) node.children.set(part, child = { children: new Map() });
       node = child;
@@ -78,10 +89,12 @@ export class Model<T extends object> {
   patch(patch: Partial<T>): void {
     // Pre-validate every key before committing any part of the patch.
     const keys = Object.keys(patch);
-    keys.forEach(key => {
-      if (pathSegments(key).length !== 1) throw new Error("UIF_PATH: patch keys must be top-level properties");
-    });
-    batch(() => keys.forEach(key => this.set(key, (patch as Record<string, unknown>)[key])));
+    for (let i = 0; i < keys.length; i++) if (pathSegments(keys[i]).length !== 1) throw new Error("UIF_PATH: patch keys must be top-level properties");
+    // Nothing changes: nothing to batch (the common case for per-frame patches).
+    let changes = false;
+    for (let i = 0; i < keys.length; i++) if (!Object.is(getPath(this.state, pathSegments(keys[i])), (patch as Record<string, unknown>)[keys[i]])) { changes = true; break; }
+    if (!changes) return;
+    batch(() => { for (let i = 0; i < keys.length; i++) this.set(keys[i], (patch as Record<string, unknown>)[keys[i]]); });
   }
   replace(state: T): void {
     this.check();

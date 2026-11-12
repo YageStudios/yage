@@ -20,6 +20,7 @@
 import { chunkX, chunkY, keySpace, spaceChunkKey } from "./coord";
 import { Tier } from "./protocol";
 import type { ChunkPool } from "./pool";
+import { empty } from "../utils/empty";
 
 /** A pool without `revision` is rescanned every update. */
 export type StreamerPool = Pick<ChunkPool, "chunks" | "generate" | "load" | "unload" | "setTier"> & { readonly revision?: number };
@@ -55,15 +56,20 @@ export type ChunkStreamerOptions = {
   cold?: Map<number, Uint8Array>;
 };
 
-const rectAround = (bounds: Bounds, size: number, ring: number) => ({
-  x0: Math.floor(bounds.minX / size - ring),
-  y0: Math.floor(bounds.minY / size - ring),
-  x1: Math.floor(bounds.maxX / size + ring),
-  y1: Math.floor(bounds.maxY / size + ring),
-});
-
-type Rect = ReturnType<typeof rectAround>;
+type Rect = { x0: number; y0: number; x1: number; y1: number };
+const rectAround = (bounds: Bounds, size: number, ring: number, into: Rect = { x0: 0, y0: 0, x1: 0, y1: 0 }) => {
+  into.x0 = Math.floor(bounds.minX / size - ring);
+  into.y0 = Math.floor(bounds.minY / size - ring);
+  into.x1 = Math.floor(bounds.maxX / size + ring);
+  into.y1 = Math.floor(bounds.maxY / size + ring);
+  return into;
+};
 const inside = (rect: Rect, cx: number, cy: number) => cx >= rect.x0 && cx <= rect.x1 && cy >= rect.y0 && cy <= rect.y1;
+
+const sameKey = (a: Float64Array, b: Float64Array) => {
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i] && !(a[i] !== a[i] && b[i] !== b[i])) return false;
+  return true;
+};
 
 /** Skipped updates before a settled streamer reruns anyway (keepWarm/owned/exists can change unseen). */
 const SETTLED_REFRESH = 30;
@@ -74,8 +80,10 @@ export class ChunkStreamer {
   readonly cold: Map<number, Uint8Array>;
   /** Chunks being unloaded right now. */
   private readonly unloading = new Set<number>();
-  /** The rectangles/pool revision of the last update that left nothing to do, and updates skipped since. */
-  private settled: string | undefined;
+  /** The rectangles/pool revision of the last update that left nothing to do (`isSettled` says whether one did), and updates skipped since. */
+  private readonly settled = new Float64Array(14);
+  private readonly settling = new Float64Array(14);
+  private isSettled = false;
   private quiet = 0;
   private readonly options: Required<Omit<ChunkStreamerOptions, "onHot" | "onCool" | "cold">> &
     Pick<ChunkStreamerOptions, "onHot" | "onCool">;
@@ -129,41 +137,63 @@ export class ChunkStreamer {
     return true;
   }
 
+  /** update's rectangles, budget and wanted chunks (with their distances), kept: an update makes nothing on its steady path. */
+  private readonly enter: Rect = { x0: 0, y0: 0, x1: 0, y1: 0 };
+  private readonly stay: Rect = { x0: 0, y0: 0, x1: 0, y1: 0 };
+  private readonly warm: Rect = { x0: 0, y0: 0, x1: 0, y1: 0 };
+  private readonly budget = { left: 0 };
+  private readonly wanted: number[] = [];
+  private wantedFar = new Float64Array(64);
+  /** Whether this update has found work left (the unload pass's callback sets it). */
+  private unsettled = false;
+
   update(bounds: Bounds) {
-    const { chunkSize, ring, warmRing, hysteresis, exists, keepWarm, owned, space } = this.options;
-    const enter = rectAround(bounds, chunkSize, ring);
-    const stay = rectAround(bounds, chunkSize, ring + hysteresis);
-    const warm = rectAround(bounds, chunkSize, warmRing + hysteresis);
+    const { chunkSize, ring, warmRing, hysteresis, exists, owned, space } = this.options;
+    const enter = rectAround(bounds, chunkSize, ring, this.enter);
+    const stay = rectAround(bounds, chunkSize, ring + hysteresis, this.stay);
+    const warm = rectAround(bounds, chunkSize, warmRing + hysteresis, this.warm);
     // A settled update (everything wanted heated, nothing to unload) need not rerun while its chunk
     // rectangles and the pool stay the same; a periodic full pass still catches keepWarm/owned changes.
-    const settledKey = `${enter.x0},${enter.y0},${enter.x1},${enter.y1}/${stay.x0},${stay.y0},${stay.x1},${stay.y1}/${warm.x0},${warm.y0},${warm.x1},${warm.y1}/${this.pool.revision}/${this.cold.size}`;
-    if (this.pool.revision !== undefined && settledKey === this.settled && ++this.quiet < SETTLED_REFRESH) return;
+    const key = this.settling;
+    (key[0] = enter.x0), (key[1] = enter.y0), (key[2] = enter.x1), (key[3] = enter.y1);
+    (key[4] = stay.x0), (key[5] = stay.y0), (key[6] = stay.x1), (key[7] = stay.y1);
+    (key[8] = warm.x0), (key[9] = warm.y0), (key[10] = warm.x1), (key[11] = warm.y1);
+    (key[12] = this.pool.revision ?? NaN), (key[13] = this.cold.size);
+    if (this.pool.revision !== undefined && this.isSettled && sameKey(key, this.settled) && ++this.quiet < SETTLED_REFRESH) return;
     this.quiet = 0;
-    this.settled = undefined;
-    let settled = true;
+    this.isSettled = false;
+    this.unsettled = false;
     const centreX = (bounds.minX + bounds.maxX) / 2 / chunkSize - 0.5;
     const centreY = (bounds.minY + bounds.maxY) / 2 / chunkSize - 0.5;
-    const budget = { left: this.options.budget };
+    const budget = this.budget;
+    budget.left = this.options.budget;
 
     // Cool hot chunks the view has clearly left, and owned ones the run unloaded (heated again once back).
-    for (const key of this.hot) {
-      if (inside(stay, chunkX(key), chunkY(key)) && this.pool.chunks.has(key)) continue;
-      this.hot.delete(key);
-      if (this.pool.chunks.has(key)) this.pool.setTier(chunkX(key), chunkY(key), Tier.Warm, 0, space);
-      this.options.onCool?.(chunkX(key), chunkY(key));
-    }
+    this.hot.forEach(this.coolLeft);
 
-    // Heat chunks in view, nearest first, loading what's missing within the budget.
-    const wanted: number[] = [];
+    // Heat chunks in view, nearest first (an insertion sort: Array.prototype.sort allocates), loading what's missing within the budget.
+    const wanted = this.wanted;
+    empty(wanted);
     for (let cy = enter.y0; cy <= enter.y1; cy++) {
       for (let cx = enter.x0; cx <= enter.x1; cx++) {
         const key = spaceChunkKey(space, cx, cy);
-        if (!this.hot.has(key) && exists(cx, cy)) wanted.push(key);
+        if (this.hot.has(key) || !exists(cx, cy)) continue;
+        if (wanted.length >= this.wantedFar.length) {
+          const far = new Float64Array(this.wantedFar.length * 2);
+          far.set(this.wantedFar);
+          this.wantedFar = far;
+        }
+        const far = this.wantedFar, d = (cx - centreX) ** 2 + (cy - centreY) ** 2;
+        let j = wanted.length;
+        wanted.push(key);
+        while (j > 0 && far[j - 1] > d) (far[j] = far[j - 1]), (wanted[j] = wanted[j - 1]), j--;
+        far[j] = d;
+        wanted[j] = key;
       }
     }
-    const distance = (key: number) => (chunkX(key) - centreX) ** 2 + (chunkY(key) - centreY) ** 2;
-    wanted.sort((a, b) => distance(a) - distance(b));
-    for (const key of wanted) {
+    let settled = true;
+    for (let i = 0; i < wanted.length; i++) {
+      const key = wanted[i];
       if (!this.ensure(key, budget)) {
         // Owned chunks wait for the run to load them, which changes the pool revision.
         if (!owned(chunkX(key), chunkY(key))) settled = false;
@@ -174,24 +204,41 @@ export class ChunkStreamer {
       this.options.onHot?.(chunkX(key), chunkY(key));
     }
 
+    empty(wanted);
+
     // Unload chunks that are neither kept warm nor near the view.
-    for (const [key, state] of this.pool.chunks) {
-      if (keySpace(key) !== space || this.hot.has(key) || this.unloading.has(key)) continue;
-      if (!state.ready) {
-        settled = false;
-        continue;
-      }
-      if (keepWarm(state.cx, state.cy) || owned(state.cx, state.cy) || inside(warm, state.cx, state.cy)) continue;
-      settled = false;
-      this.unloading.add(key);
-      this.pool.unload(state.cx, state.cy, space).then(
-        (bytes) => {
-          this.unloading.delete(key);
-          this.cold.set(key, bytes);
-        },
-        () => this.unloading.delete(key)
-      );
+    (this.pool.chunks as Map<number, { cx: number; cy: number; ready: boolean }>).forEach(this.unloadFar);
+    if (settled && !this.unsettled && !this.unloading.size) {
+      this.settled.set(key);
+      this.isSettled = true;
     }
-    if (settled && !this.unloading.size) this.settled = settledKey;
   }
+
+  /** update's passes over the hot set and the pool (bound once: a for-of made an iterator an update). */
+  private readonly coolLeft = (key: number) => {
+    const cx = chunkX(key), cy = chunkY(key);
+    if (inside(this.stay, cx, cy) && this.pool.chunks.has(key)) return;
+    this.hot.delete(key);
+    if (this.pool.chunks.has(key)) this.pool.setTier(cx, cy, Tier.Warm, 0, this.options.space);
+    this.options.onCool?.(cx, cy);
+  };
+
+  private readonly unloadFar = (state: { cx: number; cy: number; ready: boolean }, key: number) => {
+    const { space, keepWarm, owned } = this.options;
+    if (keySpace(key) !== space || this.hot.has(key) || this.unloading.has(key)) return;
+    if (!state.ready) {
+      this.unsettled = true;
+      return;
+    }
+    if (keepWarm(state.cx, state.cy) || owned(state.cx, state.cy) || inside(this.warm, state.cx, state.cy)) return;
+    this.unsettled = true;
+    this.unloading.add(key);
+    this.pool.unload(state.cx, state.cy, space).then(
+      (bytes) => {
+        this.unloading.delete(key);
+        this.cold.set(key, bytes);
+      },
+      () => this.unloading.delete(key)
+    );
+  };
 }

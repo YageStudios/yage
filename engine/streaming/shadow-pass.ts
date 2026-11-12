@@ -479,6 +479,18 @@ const heldStill = (at: Holders["at"], uniforms: Record<string, unknown>) => {
   for (let i = 0; i < at.length; i++) if (at[i].key !== null && uniforms[at[i].key!] !== at[i].group) return false;
   return true;
 };
+/**
+ * A number uniform's field made tagged (see tagged-alpha): printShader reads every shader's uniforms by
+ * name, a megamorphic read that boxes a double field each time. Once a field's layout is generalized it
+ * stays so for every object of that shape.
+ */
+const tagged = (uniforms: Record<string, unknown>, name: string) => {
+  const value = uniforms[name];
+  if (typeof value !== "number") return;
+  uniforms[name] = null;
+  uniforms[name] = value;
+};
+
 const holdersOf = (shader: PIXI.Shader): Holders | null => {
   const uniforms = shader.uniforms as Record<string, unknown>;
   const known = holders.get(shader);
@@ -502,6 +514,7 @@ const holdersOf = (shader: PIXI.Shader): Holders | null => {
     }
     at.push(found);
   }
+  for (let i = 0; i < at.length; i++) tagged(at[i].group ? at[i].group!.uniforms : uniforms, at[i].name);
   const made = { uniforms, at };
   holders.set(shader, made);
   return made;

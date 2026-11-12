@@ -353,7 +353,8 @@ class LightBatch {
     const geometry = light.geometry;
     if (light.blendMode !== PIXI.BLEND_MODES.ADD || light.drawMode !== PIXI.DRAW_MODES.TRIANGLES || light.start || light.size || geometry.instanceCount > 1) return false;
     if (!geometry.indexBuffer) return false;
-    for (const [name, size] of this.attributes) if (!packed(geometry, name, size)) return false;
+    const attributes = this.attributes;
+    for (let i = 0; i < attributes.length; i++) if (!packed(geometry, attributes[i][0], attributes[i][1])) return false;
     return true;
   }
 
@@ -369,7 +370,9 @@ class LightBatch {
     print.ref(light);
     const geometry = light.geometry;
     print.ref(geometry);
-    for (const buffer of geometry.buffers) {
+    const buffers = geometry.buffers;
+    for (let i = 0; i < buffers.length; i++) {
+      const buffer = buffers[i];
       print.ref(buffer);
       print.num((buffer as unknown as { _updateID: number })._updateID);
     }
@@ -495,18 +498,11 @@ export class LightPass extends PIXI.Container {
     empty(alone);
     windows.begin();
     lamps.begin();
-    let any = false;
-    for (const light of lights) {
-      if (!light.lit()) continue;
-      any = true;
-      const batch = light instanceof WindowLightMesh ? windows : light instanceof LampLightMesh ? lamps : null;
-      const mesh = light as Light;
-      if (!batch || !root || !under(mesh, root) || !batch.takes(mesh)) {
-        alone.push(light);
-        continue;
-      }
-      batch.add(mesh, mesh instanceof LampLightMesh ? mesh.worldAlpha * mesh.level.value : mesh.worldAlpha, root);
-    }
+    this.any = false;
+    this.root = root;
+    lights.forEach(this.visit);
+    this.root = null;
+    const any = this.any;
     const drawWindows = windows.end(root);
     const drawLamps = lamps.end(root);
     // Daylight, or no light in view: one clear, then nothing until a light shows.
@@ -518,13 +514,41 @@ export class LightPass extends PIXI.Container {
       return;
     }
     this.drawn.drawn++;
-    renderInto(renderer, buffer, [0, 0, 0, 0], () => {
-      if (drawWindows) windows.draw(renderer, root);
-      if (drawLamps) lamps.draw(renderer, root);
-      for (const light of alone) light.drawLit(renderer);
-    });
+    this.drawing.renderer = renderer;
+    this.drawing.root = root;
+    this.drawing.windows = drawWindows;
+    this.drawing.lamps = drawLamps;
+    renderInto(renderer, buffer, CLEAR, this.drawLights);
+    this.drawing.renderer = null;
+    this.drawing.root = null;
     bufferClear = !any;
   }
+
+  /** What render is at, for visit and drawLights (members: a closure made each frame was garbage). */
+  private any = false;
+  private root: PIXI.Container | null = null;
+  private readonly drawing: { renderer: PIXI.Renderer | null; root: PIXI.Container | null; windows: boolean; lamps: boolean } = { renderer: null, root: null, windows: false, lamps: false };
+
+  private readonly visit = (light: { lit(): boolean; drawLit(renderer: PIXI.Renderer): void }) => {
+    if (!light.lit()) return;
+    this.any = true;
+    const root = this.root;
+    const batch = light instanceof WindowLightMesh ? this.windows : light instanceof LampLightMesh ? this.lamps : null;
+    const mesh = light as Light;
+    if (!batch || !root || !under(mesh, root) || !batch.takes(mesh)) {
+      this.alone.push(light);
+      return;
+    }
+    batch.add(mesh, mesh instanceof LampLightMesh ? mesh.worldAlpha * mesh.level.value : mesh.worldAlpha, root);
+  };
+
+  private readonly drawLights = () => {
+    const { renderer, root } = this.drawing;
+    if (this.drawing.windows) this.windows!.draw(renderer!, root!);
+    if (this.drawing.lamps) this.lamps!.draw(renderer!, root!);
+    const alone = this.alone;
+    for (let i = 0; i < alone.length; i++) alone[i].drawLit(renderer!);
+  };
 
   /** Whether the camera, the target and the root's place on screen are as last frame. */
   private still(renderer: PIXI.Renderer, root: PIXI.Container) {
@@ -532,30 +556,41 @@ export class LightPass extends PIXI.Container {
     print.begin();
     const target = renderer.renderTexture;
     print.ref(target.current);
-    for (const rect of [target.sourceFrame, target.destinationFrame, renderer.screen]) {
-      print.num(rect.x);
-      print.num(rect.y);
-      print.num(rect.width);
-      print.num(rect.height);
-    }
+    printRect(print, target.sourceFrame);
+    printRect(print, target.destinationFrame);
+    printRect(print, renderer.screen);
     print.num(renderer.view.width);
     print.num(renderer.view.height);
     print.num(renderer.resolution);
-    for (const m of [renderer.projection.projectionMatrix, renderer.projection.transform, root.worldTransform]) {
-      if (!m) {
-        print.ref(null);
-        continue;
-      }
-      print.num(m.a);
-      print.num(m.b);
-      print.num(m.c);
-      print.num(m.d);
-      print.num(m.tx);
-      print.num(m.ty);
-    }
+    printMatrix(print, renderer.projection.projectionMatrix);
+    printMatrix(print, renderer.projection.transform);
+    printMatrix(print, root.worldTransform);
     return print.end();
   }
 }
+
+const CLEAR: [number, number, number, number] = [0, 0, 0, 0];
+
+const printRect = (print: FramePrint, rect: PIXI.Rectangle) => {
+  print.num(rect.x);
+  print.num(rect.y);
+  print.num(rect.width);
+  print.num(rect.height);
+};
+
+const printMatrix = (print: FramePrint, m: PIXI.Matrix | null | undefined) => {
+  if (!m) return print.ref(null);
+  print.num(m.a);
+  print.num(m.b);
+  print.num(m.c);
+  print.num(m.d);
+  print.num(m.tx);
+  print.num(m.ty);
+};
+
+/** renderInto's copies of what it puts back, one set a depth (a draw may render into a buffer of its own). */
+const intoScratch: { source: PIXI.Rectangle; destination: PIXI.Rectangle; camera: PIXI.Matrix; view: PIXI.Matrix; frame: PIXI.Rectangle }[] = [];
+let intoDepth = 0;
 
 const under = (light: PIXI.DisplayObject, root: PIXI.Container) => {
   for (let o = light.parent; o; o = o.parent) if (o === root) return true;
@@ -574,12 +609,14 @@ export const renderInto = (renderer: PIXI.Renderer, buffer: PIXI.RenderTexture, 
   const target = renderer.renderTexture;
   const projection = renderer.projection;
   const was = target.current ?? undefined;
-  const source = target.sourceFrame.clone();
-  const destination = target.destinationFrame.clone();
-  const camera = projection.projectionMatrix.clone();
+  const scratch = (intoScratch[intoDepth] ??= { source: new PIXI.Rectangle(), destination: new PIXI.Rectangle(), camera: new PIXI.Matrix(), view: new PIXI.Matrix(), frame: new PIXI.Rectangle() });
+  intoDepth++;
+  const source = scratch.source.copyFrom(target.sourceFrame);
+  const destination = scratch.destination.copyFrom(target.destinationFrame);
+  const camera = scratch.camera.copyFrom(projection.projectionMatrix);
   target.bind(was, source, destination);
-  const view = projection.projectionMatrix.clone().invert().append(camera);
-  target.bind(buffer, frame ? new PIXI.Rectangle(source.x + frame.x, source.y + frame.y, frame.width, frame.height) : source);
+  const view = scratch.view.copyFrom(projection.projectionMatrix).invert().append(camera);
+  target.bind(buffer, frame ? place(scratch.frame, source.x + frame.x, source.y + frame.y, frame.width, frame.height) : source);
   projection.projectionMatrix.append(view);
   if (flip) projection.projectionMatrix.prepend(FLIP);
   sync(renderer);
@@ -589,6 +626,15 @@ export const renderInto = (renderer: PIXI.Renderer, buffer: PIXI.RenderTexture, 
   target.bind(was, source, destination);
   projection.projectionMatrix.copyFrom(camera);
   sync(renderer);
+  intoDepth--;
+};
+
+const place = (rect: PIXI.Rectangle, x: number, y: number, width: number, height: number) => {
+  rect.x = x;
+  rect.y = y;
+  rect.width = width;
+  rect.height = height;
+  return rect;
 };
 
 const FLIP = new PIXI.Matrix(1, 0, 0, -1, 0, 0);

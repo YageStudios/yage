@@ -92,7 +92,6 @@ export class Voice {
   private _cleanups: Cleanup[] = [];
   private _nodes = new Set<AudioNode>();
   private _sources = new Set<AudioScheduledSourceNode>();
-  private _timers = new Set<Timer>();
   private _random: () => number;
   private _disposed = false;
   private _level: number;
@@ -189,8 +188,9 @@ export class Voice {
     return this.setPosition(o.position);
   }
   setPosition(position: Vec3, glide = 0.03): this {
-    const [x, y, z] = position.map((n, i) => finite(n, `position[${i}]`));
-    this._position = [x, y, z];
+    const x = finite(position[0], "position[0]"), y = finite(position[1], "position[1]"), z = finite(position[2], "position[2]");
+    const at = this._position as [number, number, number];
+    at[0] = x; at[1] = y; at[2] = z;
     if (this._stopped || !this._spatial) return this;
     const p = this._spatial, t = this.now();
     if (p.positionX) { p.positionX.setTargetAtTime(x, t, glide); p.positionY.setTargetAtTime(y, t, glide); p.positionZ.setTargetAtTime(z, t, glide); }
@@ -298,8 +298,7 @@ export class Voice {
   }
   /** Control-rate callback on the engine scheduler; cancelled when the voice stops. */
   later(fn: () => void, ms: number): Timer {
-    const timer = this.engine.timers.set(() => { this._timers.delete(timer); fn(); }, ms);
-    this._timers.add(timer); return timer;
+    return this.engine.timers.set(fn, ms, this);
   }
   private route(node: AudioNode, pan?: number): AudioNode[] {
     if (pan === undefined || !this.ctx.createStereoPanner) { node.connect(this.dest); return []; }
@@ -496,7 +495,7 @@ export class Voice {
   _stop(fade = 0.04): void {
     nonnegative(fade, "stop fade"); if (this._stopped) return;
     this._stopped = true; this._live = false;
-    for (const timer of this._timers) this.engine.timers.clear(timer); this._timers.clear();
+    this.engine.timers.clearOwner(this);
     const t = this.now(), end = t + Math.max(0.003, fade);
     const gain = this._gain.gain;
     const value = gain.value;
@@ -513,7 +512,7 @@ export class Voice {
   }
   _dispose(): void {
     if (this._disposed) return; this._disposed = true; this._stopped = true;
-    for (const timer of this._timers) this.engine.timers.clear(timer); this._timers.clear();
+    this.engine.timers.clearOwner(this);
     for (const source of this._sources) { try { source.stop(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } }
     this._sources.clear();
     for (const child of this._children) child._dispose();

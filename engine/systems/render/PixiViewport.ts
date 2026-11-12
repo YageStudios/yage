@@ -8,6 +8,8 @@ import { DEPTHS } from "yage/constants/enums";
 import { setGlobalSingleton } from "yage/global";
 import { installPackedBatchColors } from "./packed-batch-colors";
 import { installRunnerAdd } from "./runner-add";
+import { installTaggedAlpha } from "./tagged-alpha";
+import { installColorNoGarbage, installPackNoGarbage } from "./color-no-garbage";
 
 export interface PixiViewportOptions {
   /** Hold scene drawing behind a loading screen while the model continues preparing. Default: render every frame. */
@@ -156,6 +158,9 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     if (!PixiViewportSystem.pixiApp && typeof window !== "undefined") {
       this.initializeSharedPixi();
       installRunnerAdd();
+      installTaggedAlpha(this.pixiApp.stage);
+      installColorNoGarbage();
+      installPackNoGarbage();
       PixiViewportSystem.releasePackedBatchColors = installPackedBatchColors(this.pixiApp.renderer);
     }
 

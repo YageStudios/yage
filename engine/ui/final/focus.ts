@@ -1,6 +1,7 @@
 import { composedParent, composedContains, composedClosest, composedOrder } from "./dom";
 import type { Direction, NavigationAction } from "./nodes";
 import type { Dispose } from "./reactive";
+import { empty } from "../../utils/empty";
 
 export interface Rect { left: number; top: number; right: number; bottom: number; }
 export interface FocusEntry {
@@ -164,15 +165,29 @@ export class FocusManager {
   }
   repair(): void {
     // No explicit geometry reads: run only after structural/property commits.
-    for (const player of [...this.pendingRepair]) { this.pendingRepair.delete(player); this.first(player); }
-    for (const [player, id] of [...this.focused]) {
-      const entry = this.entries.get(id);
+    // Stable copies in kept arrays (what's iterated may change under first/setCurrent): no spread per frame.
+    const players = this.repairPlayers, ids = this.repairIds;
+    if (this.pendingRepair.size) {
+      this.pendingRepair.forEach(this.takePlayer);
+      for (let i = 0; i < players.length; i++) { this.pendingRepair.delete(players[i]); this.first(players[i]); }
+      empty(players);
+    }
+    if (!this.focused.size) return;
+    this.focused.forEach(this.takeFocused);
+    for (let i = 0; i < players.length; i++) {
+      const player = players[i], entry = this.entries.get(ids[i]);
       if (!entry || !this.allows(entry.element, player)) {
         this.setCurrent(player, undefined);
         if (!entry || this.refocuses(player, entry.element)) this.first(player);
       }
     }
+    empty(players);
+    empty(ids);
   }
+  private readonly repairPlayers: number[] = [];
+  private readonly repairIds: string[] = [];
+  private readonly takePlayer = (player: number) => { this.repairPlayers.push(player); };
+  private readonly takeFocused = (id: string, player: number) => { this.repairPlayers.push(player); this.repairIds.push(id); };
   navigate(action: NavigationAction, player = 0): boolean {
     this.beforeRead();
     this.repair();

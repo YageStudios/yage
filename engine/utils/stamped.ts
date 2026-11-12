@@ -77,3 +77,76 @@ export class StampedMap {
     return this;
   }
 }
+
+/**
+ * Any finite numbers (packed chunk keys and the like, too large for an array slot each) to numbers,
+ * emptied by one increment: an open-addressed table of typed arrays whose slots carry the epoch they
+ * were written in. It grows (doubling) to keep at most half full, and never shrinks, so a steady load
+ * sets nothing new. NaN is a value like any other (callers use it for "none").
+ */
+export class StampedNumberMap {
+  private epoch = 1;
+  private count = 0;
+  private stamps: Int32Array;
+  private keys_: Float64Array;
+  private values: Float64Array;
+  constructor(capacity = 64) {
+    let c = 16;
+    while (c < capacity * 2) c *= 2;
+    this.stamps = new Int32Array(c);
+    this.keys_ = new Float64Array(c);
+    this.values = new Float64Array(c);
+  }
+  get size() {
+    return this.count;
+  }
+  clear() {
+    this.epoch++;
+    this.count = 0;
+  }
+  private slot(key: number) {
+    const mask = this.stamps.length - 1;
+    // Mixes the key's integer and fraction parts; probing is linear.
+    let h = (Math.imul(key | 0, 0x9e3779b1) ^ Math.imul((key / 4294967296) | 0, 0x85ebca6b) ^ Math.imul(((key % 1) * 4294967296) | 0, 0xc2b2ae35)) >>> 0;
+    for (;;) {
+      const i = h & mask;
+      if (this.stamps[i] !== this.epoch || this.keys_[i] === key) return i;
+      h = i + 1;
+    }
+  }
+  has(key: number) {
+    return this.stamps[this.slot(key)] === this.epoch;
+  }
+  get(key: number) {
+    const i = this.slot(key);
+    return this.stamps[i] === this.epoch ? this.values[i] : undefined;
+  }
+  set(key: number, value: number) {
+    let i = this.slot(key);
+    if (this.stamps[i] !== this.epoch) {
+      if ((this.count + 1) * 2 > this.stamps.length) {
+        this.grow();
+        i = this.slot(key);
+      }
+      this.stamps[i] = this.epoch;
+      this.keys_[i] = key;
+      this.count++;
+    }
+    this.values[i] = value;
+    return this;
+  }
+  private grow() {
+    const stamps = this.stamps, keys = this.keys_, values = this.values, epoch = this.epoch;
+    const c = stamps.length * 2;
+    this.stamps = new Int32Array(c);
+    this.keys_ = new Float64Array(c);
+    this.values = new Float64Array(c);
+    for (let i = 0; i < stamps.length; i++) {
+      if (stamps[i] !== epoch) continue;
+      const j = this.slot(keys[i]);
+      this.stamps[j] = epoch;
+      this.keys_[j] = keys[i];
+      this.values[j] = values[i];
+    }
+  }
+}

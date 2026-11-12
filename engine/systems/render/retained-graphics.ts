@@ -32,8 +32,13 @@ const JOINS: Record<string, number> = { miter: 0, round: 1, bevel: 2 };
 /** Forms kept at most: past this, the quarter least recently drawn are dropped (built again if drawn). */
 const KEEP = 8192;
 
-/** points at width `width`; each vertex moves by `perWidth` per unit of line width (null: no stroke). */
-type Form = { used: number; key: Float64Array; points: Float32Array; perWidth: Float32Array | null; width: number; colors: Uint32Array; indices: Uint32Array };
+/**
+ * points at width `width`; each vertex moves by `perWidth` per unit of line width (null: no stroke). A form
+ * built directly (plain rgb colours) has no colours: its first `fillVerts` vertices take the fill's colour
+ * and the rest the line's, as drawn, so a shape whose colour or alpha changes (a lamp brightening as a car
+ * brakes) is the same form, not a new one tessellated every frame.
+ */
+type Form = { used: number; key: Float64Array; points: Float32Array; perWidth: Float32Array | null; width: number; colors: Uint32Array | null; fillVerts: number; indices: Uint32Array };
 
 /** Never batched, so the colours are always laid out per vertex (Pixi only does that for direct draws). */
 class FormGeometry extends LeanGeometry {
@@ -181,17 +186,24 @@ const tessellate = (shape: PIXI.IShape, fill: Style, line: Style, width: number)
 };
 const sameList = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
+/** Whether a form for these styles is built directly, its colours set as it is placed (build). */
+const direct = (fill: Style, line: Style) => isRgb(fill.color) && isRgb(line.color) && !(line.visible && line.native);
+
 const pushStyles = (fill: Style, line: Style) => {
   const k = key;
-  if (fill.visible) (k[keyN++] = 1), (k[keyN++] = fill.color), (k[keyN++] = fill.n[0]);
-  else k[keyN++] = 0;
+  // A direct form's colours are set as it is placed: colour and alpha are not part of its key.
+  const colored = !direct(fill, line);
+  k[keyN++] = colored ? 1 : 0;
+  if (fill.visible) {
+    k[keyN++] = 1;
+    if (colored) (k[keyN++] = fill.color), (k[keyN++] = fill.n[0]);
+  } else k[keyN++] = 0;
   if (line.visible) {
     const n = line.n;
     k[keyN++] = 1;
     // octave(width), written out: a call not inlined would box the width passed and the octave returned.
     k[keyN++] = Math.round(Math.log2(n[1]));
-    k[keyN++] = line.color;
-    k[keyN++] = n[0];
+    if (colored) (k[keyN++] = line.color), (k[keyN++] = n[0]);
     k[keyN++] = n[2];
     k[keyN++] = CAPS[line.cap] ?? 0;
     k[keyN++] = JOINS[line.join] ?? 0;
@@ -210,9 +222,6 @@ const buildDirect = (make: () => PIXI.IShape, fill: Style, line: Style, width: n
   if (fill.visible) command.triangulate(data, at);
   const fillVerts = at.points.length / 2, fillIdx = at.indices.length;
   if (l.visible) buildLine(data, at);
-  const n = at.points.length / 2, colors = new Uint32Array(n);
-  if (fill.visible) colors.fill(premultiplied(fill.color, fill.alpha), 0, fillVerts);
-  if (l.visible) colors.fill(premultiplied(l.color, l.alpha), fillVerts, n);
   const points = new Float32Array(at.points);
   let perWidth: Float32Array | null = null;
   if (l.visible) {
@@ -232,13 +241,13 @@ const buildDirect = (make: () => PIXI.IShape, fill: Style, line: Style, width: n
     }
     perWidth ??= new Float32Array(points.length);
   }
-  return { used: 0, key: key.slice(0, keyN), points, perWidth, width, colors, indices: new Uint32Array(at.indices) };
+  return { used: 0, key: key.slice(0, keyN), points, perWidth, width, colors: null, fillVerts, indices: new Uint32Array(at.indices) };
 };
 
 const build = (make: () => PIXI.IShape, fill: Style, line: Style): Form => {
   retainedStats.built++;
   const width = line.visible ? 2 ** octave(line.width) : 0;
-  if (isRgb(fill.color) && isRgb(line.color) && !(line.visible && line.native)) return buildDirect(make, fill, line, width);
+  if (direct(fill, line)) return buildDirect(make, fill, line, width);
   const at = tessellate(make(), fill, line, width);
   let perWidth: Float32Array | null = null;
   if (line.visible) {
@@ -251,7 +260,7 @@ const build = (make: () => PIXI.IShape, fill: Style, line: Style): Form => {
     }
     perWidth ??= new Float32Array(at.points.length);
   }
-  return { used: 0, key: key.slice(0, keyN), points: Float32Array.from(at.points), perWidth, width, colors: Uint32Array.from(at.colors), indices: Uint32Array.from(at.indices) };
+  return { used: 0, key: key.slice(0, keyN), points: Float32Array.from(at.points), perWidth, width, colors: Uint32Array.from(at.colors), fillVerts: 0, indices: Uint32Array.from(at.indices) };
 };
 
 /** Where a polygon's canonical points start in the key, and whether it closes. */
@@ -784,7 +793,13 @@ export class RetainedGraphics extends LeanGraphics {
       if (an) (an[o] = ax), (an[o + 1] = ay);
     }
     (box[2] = minX), (box[3] = minY), (box[4] = maxX), (box[5] = maxY);
-    this.colorStore.set(form.colors, base);
+    if (form.colors) this.colorStore.set(form.colors, base);
+    else {
+      // buildDirect's colours: the fill's on its vertices, the line's on the rest.
+      const fill = this.fillNow, line = this.lineNow, colors = this.colorStore, fillEnd = base + form.fillVerts;
+      if (form.fillVerts) colors.fill(premultiplied(fill.color, fill.n[0]), base, fillEnd);
+      if (fillEnd < need) colors.fill(line.visible ? premultiplied(line.color, line.n[0]) : 0, fillEnd, need);
+    }
     const idx = this.indexStore, fi = form.indices;
     for (let i = 0, o = this.indexCount; i < fi.length; i++, o++) idx[o] = fi[i] + base;
     this.vertexCount = need;

@@ -1030,13 +1030,23 @@ class LayerKind {
   }
 
   setLight(light: [number, number, number], shadow: number) {
-    this.shared.uniforms.uLight = new Float32Array(light);
-    this.shared.update();
+    // Into the one array (a new one each call was garbage every frame), uploaded only when it changes.
+    const now = (this.shared.uniforms.uLight ??= new Float32Array(3)) as Float32Array;
+    const changed = now[0] !== Math.fround(light[0]) || now[1] !== Math.fround(light[1]) || now[2] !== Math.fround(light[2]);
+    if (changed) {
+      now[0] = light[0];
+      now[1] = light[1];
+      now[2] = light[2];
+      this.shared.update();
+    }
     if (this.shadowShared) {
       const configuration = this.style.shadow;
       if (!configuration) throw new Error("Chunk shadow uniforms require a shadow style");
-      this.shadowShared.uniforms.uShadowAlpha = (configuration.alpha ?? 0.3) * shadow;
-      this.shadowShared.update();
+      const alpha = (configuration.alpha ?? 0.3) * shadow;
+      if (this.shadowShared.uniforms.uShadowAlpha !== alpha) {
+        this.shadowShared.uniforms.uShadowAlpha = alpha;
+        this.shadowShared.update();
+      }
     }
   }
 }
@@ -1359,11 +1369,13 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     const facings = this.facings;
     const snapshot = this.pair.current;
     if (!facings || !snapshot) return;
-    const { x: ox, y: oy } = this.position;
+    const ox = this.position.x, oy = this.position.y, xy = facings.xy;
     for (let i = 0; i < snapshot.count; i++) {
       const gid = snapshot.gid[i];
       if (snapshot.tint[i] === EMPTY_SLOT || gid === this.placedGid) continue;
-      facings.move(gid, ox + snapshot.x[i] / POSITION_SCALE, oy + snapshot.y[i] / POSITION_SCALE);
+      xy[0] = ox + snapshot.x[i] / POSITION_SCALE;
+      xy[1] = oy + snapshot.y[i] / POSITION_SCALE;
+      facings.moveTo(gid);
     }
     facings.wrote();
   }
@@ -1830,6 +1842,14 @@ export class ChunkScene {
   private viewAt(cx: number, cy: number) {
     return this.viewRows.get(cy)?.get(cx);
   }
+  /** The chunk's view (`views.get(chunkKey(cx, cy))`, without boxing the key), if it has one. */
+  viewOf(cx: number, cy: number) {
+    return this.viewAt(cx, cy);
+  }
+  /** Whether the chunk has a view (`views.has(chunkKey(cx, cy))`, without boxing the key). */
+  hasView(cx: number, cy: number) {
+    return this.viewRows.get(cy)?.has(cx) ?? false;
+  }
   /**
    * The chunk corner nearest the view's middle (world units), kept by `update`: what `anchor` draws about.
    * A world far from 0,0 (a frame window hundreds of millions of units out) is drawn exactly only relative
@@ -1890,12 +1910,19 @@ export class ChunkScene {
    * there is no sun to cast them, though a sprite still darkens the ground under it).
    */
   setLight(light: [number, number, number], shadow = 1, sun = shadow) {
-    this.propLight = [...light];
+    // Copied: the caller may refill `light` next frame.
+    const kept = this.propLight;
+    kept[0] = light[0];
+    kept[1] = light[1];
+    kept[2] = light[2];
     this.propShadow = shadow;
     this.entities.setLight(light, shadow);
-    this.castRoot.darkness = (this.options.castShadow ?? 0.2) * sun;
-    for (const kind of this.propKinds) kind?.setLight(light, shadow);
-    const rgb = light.reduce((v, c) => (v << 8) | Math.round(Math.max(0, Math.min(1, c)) * 255), 0);
+    const darkness = (this.options.castShadow ?? 0.2) * sun;
+    if (this.castRoot.darkness !== darkness) this.castRoot.darkness = darkness;
+    const kinds = this.propKinds;
+    for (let i = 0; i < kinds.length; i++) kinds[i]?.setLight(light, shadow);
+    let rgb = 0;
+    for (let i = 0; i < 3; i++) rgb = (rgb << 8) | Math.round(Math.max(0, Math.min(1, light[i])) * 255);
     if (rgb !== this.lightTint) {
       this.lightTint = rgb;
       for (const view of this.views.values()) for (const tree of [view.decals, view.farUnder, view.farOver]) if (tree) tintTree(tree, rgb);

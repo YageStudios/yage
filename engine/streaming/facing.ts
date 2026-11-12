@@ -12,6 +12,17 @@ export class Facings {
 
   /** Entity `gid` is at world (x, y): its look, turned if it has gone a step since it last turned. */
   move(gid: number, x: number, y: number) {
+    this.xy[0] = x;
+    this.xy[1] = y;
+    return this.moveTo(gid);
+  }
+
+  /** The point `move` takes, for `moveTo` (numbers passed in it: an optimised caller boxes none). */
+  readonly xy = new Float64Array(2);
+
+  /** `move` to the point in `xy`. */
+  moveTo(gid: number) {
+    const x = this.xy[0], y = this.xy[1];
     const f = this.at.get(gid);
     if (!f) {
       this.at.set(gid, { look: 0, x, y, seen: this.writes, held: false });
@@ -48,8 +59,11 @@ export class Facings {
   /** A snapshot written: now and then forget the entities long unseen. */
   wrote() {
     if (++this.writes % FORGET_EVERY) return;
-    for (const [gid, f] of this.at) if (this.writes - f.seen > FORGET_AFTER) this.at.delete(gid);
+    this.at.forEach(this.forget);
   }
+  private readonly forget = (f: { seen: number }, gid: number) => {
+    if (this.writes - f.seen > FORGET_AFTER) this.at.delete(gid);
+  };
 }
 
 /** Past this many steps in one go it jumped rather than walked. */
