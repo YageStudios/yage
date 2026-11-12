@@ -394,28 +394,30 @@ const freeSpot = (physics: RAPIER.World, core: RAPIER.Shape, size: number, x: nu
 };
 
 /** A body just made dynamic: out of any wall it is in (see guards above). */
-const clearOfWalls = (physics: RAPIER.World, entry: BodyEntry, shape: any, eid: number, at: { x: number; y: number }): { x: number; y: number } => {
+const clearOfWalls = (physics: RAPIER.World, entry: BodyEntry, shape: any, eid: number, x: number, y: number): void => {
+  AT[0] = x;
+  AT[1] = y;
   const core = coreOf(shape, eid);
-  if (!entry.collider || !inWall(physics, core, at.x, at.y)) return at;
+  if (!entry.collider || !inWall(physics, core, x, y)) return;
   const size = shape.radius[eid] > 0 ? shape.radius[eid] : Math.max(shape.hw[eid], shape.hh[eid]);
-  const spot = freeSpot(physics, core, size, at.x, at.y);
+  const spot = freeSpot(physics, core, size, x, y);
   if (spot) {
     entry.body.setTranslation(spot, false);
     guards.nudged++;
     if (!warnedNudge) {
       warnedNudge = true;
-      console.warn(`yage lean physics: entity ${eid} became dynamic inside a fixed collider at (${at.x.toFixed(2)}, ${at.y.toFixed(2)}); moved to the nearest free spot (${spot.x.toFixed(2)}, ${spot.y.toFixed(2)}). Logged once.`);
+      console.warn(`yage lean physics: entity ${eid} became dynamic inside a fixed collider at (${x.toFixed(2)}, ${y.toFixed(2)}); moved to the nearest free spot (${spot.x.toFixed(2)}, ${spot.y.toFixed(2)}). Logged once.`);
     }
-    return entry.body.translation();
+    readAt(entry.body);
+    return;
   }
   entry.stuck = true;
   entry.collider!.setCollisionGroups(GHOST_BODY);
   guards.stuck++;
   if (!warnedStuck) {
     warnedStuck = true;
-    console.warn(`yage lean physics: entity ${eid} became dynamic inside fixed colliders at (${at.x.toFixed(2)}, ${at.y.toFixed(2)}) with no free spot within ${RINGS} rings; it passes through walls until it is clear of them. Logged once.`);
+    console.warn(`yage lean physics: entity ${eid} became dynamic inside fixed colliders at (${x.toFixed(2)}, ${y.toFixed(2)}) with no free spot within ${RINGS} rings; it passes through walls until it is clear of them. Logged once.`);
   }
-  return at;
 };
 
 /** Puts fixed colliders added since the last step into the query structures: a step of no time, which moves nothing. */
@@ -472,6 +474,38 @@ const sortedMembers = (world: World, entities: readonly number[]): StepScratch =
  * wasm vector per call, which at a few hundred calls a step costs more than the call itself.
  */
 let linvel: ReturnType<typeof RAPIER.VectorOps.intoRaw> | null = null;
+/**
+ * A body's translation, read into AT (x, y). `translation()` wraps Rapier's raw vector (an object
+ * and a finalizer registration) and copies it into a Vector, per body per step; this has Rapier's
+ * raw read hand back one borrowed wrapper instead (RawVector.__wrap answers with it while
+ * borrowing), reads it and frees the raw vector at once. Same values, nothing built.
+ */
+const AT = new Float64Array(2);
+let borrowed: any = null;
+let borrowing = false;
+const readAt = (body: RAPIER.RigidBody) => {
+  if (!borrowed) {
+    const RawVector = (linvel ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 })).constructor as any;
+    const wrap = RawVector.__wrap;
+    borrowed = Object.create(RawVector.prototype);
+    RawVector.__wrap = function (this: unknown, ptr: number) {
+      if (!borrowing) return wrap.call(this, ptr);
+      borrowed.__wbg_ptr = ptr >>> 0;
+      return borrowed;
+    };
+  }
+  borrowing = true;
+  let raw: any;
+  try {
+    raw = (body as any).rawSet.rbTranslation(body.handle);
+  } finally {
+    borrowing = false;
+  }
+  AT[0] = raw.x;
+  AT[1] = raw.y;
+  raw.free();
+};
+
 const setLinvel = (body: RAPIER.RigidBody, x: number, y: number, wake: boolean) => {
   linvel ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
   linvel.x = x;
@@ -519,11 +553,21 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
     } else becameDynamic &&= entry.kind !== LeanBodyKind.Dynamic;
     if (entry.kind === LeanBodyKind.Off && kind !== LeanBodyKind.Off) entry.body.setTranslation({ x: entry.offX, y: entry.offY }, false);
     setKind(physics, shape, eid, entry, kind);
-    // Where a dynamic body is now (read once: each read crosses into wasm and makes a vector).
-    let at: { x: number; y: number } | null = null;
-    if (entry.stuck && (kind !== LeanBodyKind.Dynamic || !inWall(physics, coreOf(shape, eid), (at = entry.body.translation()).x, at.y))) {
-      entry.stuck = false;
-      entry.collider?.setCollisionGroups(entry.ghost ? GHOST_BODY : SOLID_BODY);
+    // Where a dynamic body is now (read once: each read crosses into wasm).
+    let has = false;
+    let ax = 0;
+    let ay = 0;
+    if (entry.stuck) {
+      let clear = kind !== LeanBodyKind.Dynamic;
+      if (!clear) {
+        readAt(entry.body);
+        (ax = AT[0]), (ay = AT[1]), (has = true);
+        clear = !inWall(physics, coreOf(shape, eid), ax, ay);
+      }
+      if (clear) {
+        entry.stuck = false;
+        entry.collider?.setCollisionGroups(entry.ghost ? GHOST_BODY : SOLID_BODY);
+      }
     }
     const dominance = shape.dominance[eid];
     if (entry.dominance !== dominance) {
@@ -535,12 +579,16 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
       const was = entry.ghost;
       const slack = shape.slack[eid];
       if (slack > 0) {
-        const pre = (at ??= entry.body.translation());
-        const far = Math.sqrt((x - pre.x) * (x - pre.x) + (y - pre.y) * (y - pre.y));
+        if (!has) readAt(entry.body), (ax = AT[0]), (ay = AT[1]), (has = true);
+        const far = Math.sqrt((x - ax) * (x - ax) + (y - ay) * (y - ay));
         entry.ghost = entry.ghost ? far > slack * 0.25 : far > slack;
       } else entry.ghost = false;
       if (entry.ghost !== was) entry.collider!.setCollisionGroups(entry.ghost ? GHOST_BODY : SOLID_BODY);
-      if (!entry.ghost && (becameDynamic || was)) at = clearOfWalls(physics, entry, shape, eid, at ?? entry.body.translation());
+      if (!entry.ghost && (becameDynamic || was)) {
+        if (!has) readAt(entry.body), (ax = AT[0]), (ay = AT[1]);
+        clearOfWalls(physics, entry, shape, eid, ax, ay);
+        (ax = AT[0]), (ay = AT[1]), (has = true);
+      }
     }
     // Off and kinematic bodies go straight to the entity's position (their start is never read).
     if (kind === LeanBodyKind.Off) {
@@ -551,24 +599,24 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
     if (kind === LeanBodyKind.Kinematic) {
       // One that stays put is left alone: Rapier then treats it as still and wakes nothing round it.
       if (x !== entry.kinX || y !== entry.kinY) {
-        entry.body.setNextKinematicTranslation({ x, y });
+        (entry.body as any).rawSet.rbSetNextKinematicTranslation(entry.body.handle, x, y);
         entry.kinX = x;
         entry.kinY = y;
       }
       continue;
     }
-    at ??= entry.body.translation();
-    from[i * 4] = at.x;
-    from[i * 4 + 1] = at.y;
-    const dx = x - at.x;
-    const dy = y - at.y;
+    if (!has) readAt(entry.body), (ax = AT[0]), (ay = AT[1]);
+    from[i * 4] = ax;
+    from[i * 4 + 1] = ay;
+    const dx = x - ax;
+    const dy = y - ay;
     from[i * 4 + 2] = dx;
     from[i * 4 + 3] = dy;
     const distance = Math.sqrt(dx * dx + dy * dy);
     let speed = distance / dt;
     const cap = shape.maxSpeed[eid];
     if (cap > 0 && speed > cap) speed = cap;
-    if (speedAt) speed *= Math.max(0, speedAt(at.x, at.y));
+    if (speedAt) speed *= Math.max(0, speedAt(ax, ay));
     const scale = distance > 0 ? speed / distance : 0;
     // Rapier wakes a body only when its velocity changes: one with nowhere to go (zero, as left after
     // the last step) is not woken, and sleeps once still a while, until a new way to go or a touch wakes it.
@@ -599,14 +647,16 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
       shape.reach[eid] = 1;
       continue;
     }
-    const at = entry.body.translation();
+    readAt(entry.body);
+    const atX = AT[0];
+    const atY = AT[1];
     setLinvel(entry.body, 0, 0, false);
     const dx = from[i * 4 + 2];
     const dy = from[i * 4 + 3];
     const want = dx * dx + dy * dy;
-    shape.reach[eid] = want > 1e-12 ? ((at.x - from[i * 4]) * dx + (at.y - from[i * 4 + 1]) * dy) / want : 1;
-    xs[eid] = at.x;
-    ys[eid] = at.y;
+    shape.reach[eid] = want > 1e-12 ? ((atX - from[i * 4]) * dx + (atY - from[i * 4 + 1]) * dy) / want : 1;
+    xs[eid] = atX;
+    ys[eid] = atY;
   }
 };
 

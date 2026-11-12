@@ -66,17 +66,34 @@ let intervalCount = 0;
 let frameNo = 0;
 let floored = false;
 /** Builders waiting on a floor: owner → the frame it began waiting and the last frame it asked. */
-const waiting = new Map<string, { since: number; asked: number }>();
+const waiting = new Map<string, Waiting>();
 /** What each named builder spent: this frame, and over the frames since the readout last reset. */
-const stages = new Map<string, { frame: number; total: number; frames: number; max: number }>();
+const stages = new Map<string, Stage>();
 let overruns = 0;
 let floorsGiven = 0;
 
+/** The intervals in order, for the median: the ones not yet measured sort last as Infinity (a typed sort allocates nothing). */
+const sorted = new Float64Array(INTERVALS);
 const median = () => {
   const n = Math.min(intervalCount, INTERVALS);
-  const sorted = Array.from(intervals.subarray(0, n)).sort((a, b) => a - b);
+  for (let i = 0; i < INTERVALS; i++) sorted[i] = i < n ? intervals[i] : Infinity;
+  sorted.sort();
   return sorted[n >> 1];
 };
+type Stage = { frame: number; total: number; frames: number; max: number };
+type Waiting = { since: number; asked: number };
+const stageEnd = (stage: Stage) => {
+  if (stage.frame > 0) { stage.total += stage.frame; stage.frames++; if (stage.frame > stage.max) stage.max = stage.frame; }
+  stage.frame = 0;
+};
+function dropStale(this: Map<string, Waiting>, w: Waiting, owner: string) {
+  if (w.asked < frameNo - 1) this.delete(owner);
+}
+/** Whether a builder other than `asker` has waited longer than `since`: frameFloor's scan, a Map.forEach with no closure. */
+const ahead = { asker: "", since: 0, found: false };
+function waitedLonger(this: typeof ahead, w: Waiting, owner: string) {
+  if (owner !== this.asker && w.since < this.since) this.found = true;
+}
 
 /** Marks a frame's start (and judges the last one, begin to begin, as quiet or not). */
 export const beginFrame = (now = performance.now()) => {
@@ -89,13 +106,10 @@ export const beginFrame = (now = performance.now()) => {
     // The display's rate, from the middle interval: a missed frame or two doesn't move it.
     if (intervalCount >= RATE_AFTER && intervalCount % 30 === 0) displayTarget = Math.min(FRAME_TARGET_MS, median() * FRAME_TARGET_SHARE);
   }
-  for (const stage of stages.values()) {
-    if (stage.frame > 0) { stage.total += stage.frame; stage.frames++; if (stage.frame > stage.max) stage.max = stage.frame; }
-    stage.frame = 0;
-  }
+  stages.forEach(stageEnd);
   frameNo++;
   floored = false;
-  for (const [owner, w] of waiting) if (w.asked < frameNo - 1) waiting.delete(owner);
+  waiting.forEach(dropStale, waiting);
   lastBegin = now;
   started = now;
   wall = performance.now();
@@ -148,7 +162,9 @@ export const frameFloor = (owner: string, allowed: number, floor: number): numbe
   if (!mine) waiting.set(owner, (mine = { since: frameNo, asked: frameNo }));
   mine.asked = frameNo;
   if (floored) return allowed;
-  for (const [other, w] of waiting) if (other !== owner && w.since < mine.since) return allowed;
+  (ahead.asker = owner), (ahead.since = mine.since), (ahead.found = false);
+  waiting.forEach(waitedLonger, ahead);
+  if (ahead.found) return allowed;
   floored = true;
   floorsGiven++;
   waiting.delete(owner);

@@ -48,28 +48,36 @@ export const worldContext = <T extends Schema>(world: World, schema: Constructor
   const context = (world as ContextOwner)[CONTEXT];
   if (!context?.world) throw new Error("yage world context: no live context");
   if (!context.world.componentMap.has(schema as unknown as typeof Schema)) throw new Error(`yage world context: unregistered schema ${schema.name}`);
-  let accessor = context.accessors.get(schema) as T | undefined;
-  if (!accessor) {
-    const component = context.world(schema);
-    const metadata = component.schema.schema.properties;
-    accessor = new Proxy(context.world(schema, context.entity), {
-      get(target, field) {
-        if (!context.world) throw new Error("yage world context: accessor belongs to a disposed context");
-        return Reflect.get(target, field);
-      },
-      set(target, field, value) {
-        if (!context.world) throw new Error("yage world context: accessor belongs to a disposed context");
-        // minECS copies typed-array assignments for ordinary entity accessors. Context object
-        // fields own replaceable buffers (and nullable terrain), so they replace the slot instead.
-        if (typeof field === "string" && metadata[field]?.type === "object") {
-          (component.store as Record<string, unknown[]>)[field][context.entity] = value;
-          return true;
-        }
-        return Reflect.set(target, field, value);
-      },
-    });
-    context.accessors.set(schema, accessor);
-  }
+  const accessor = context.accessors.get(schema) as T | undefined;
+  return accessor ?? accessorOf(context, schema);
+};
+
+/**
+ * A schema's accessor on the companion entity, made once. Apart from worldContext so its traps'
+ * closure is made only here: a function holding captured variables allocates their context on
+ * every call, whether or not it makes a closure that call.
+ */
+const accessorOf = <T extends Schema>(context: Context, schema: Constructor<T>): T => {
+  const live = context.world!;
+  const component = live(schema as unknown as typeof Schema);
+  const metadata = component.schema.schema.properties;
+  const accessor = new Proxy(live(schema as unknown as typeof Schema, context.entity), {
+    get(target, field) {
+      if (!context.world) throw new Error("yage world context: accessor belongs to a disposed context");
+      return Reflect.get(target, field);
+    },
+    set(target, field, value) {
+      if (!context.world) throw new Error("yage world context: accessor belongs to a disposed context");
+      // minECS copies typed-array assignments for ordinary entity accessors. Context object
+      // fields own replaceable buffers (and nullable terrain), so they replace the slot instead.
+      if (typeof field === "string" && metadata[field]?.type === "object") {
+        (component.store as Record<string, unknown[]>)[field][context.entity] = value;
+        return true;
+      }
+      return Reflect.set(target, field, value);
+    },
+  }) as unknown as T;
+  context.accessors.set(schema, accessor);
   return accessor;
 };
 

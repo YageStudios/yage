@@ -40,7 +40,9 @@ import { deserializeWorld, SerialMode, stepWorld, type Schema, type SystemImpl, 
 import { deleteWorld, leanWorldType, type LeanWorldSpec, type LeanWorldType } from "../world/lean";
 import { saveWorld } from "../world/save";
 import { chunkHash, chunkX, chunkY, spaceChunkKey } from "./coord";
+import { empty } from "yage/utils/empty";
 import {
+  clearSnapshot,
   createSnapshot,
   packSnapshot,
   decodeMessage,
@@ -268,6 +270,16 @@ type Chunk = {
   lastStep: number;
   /** The host's mutation epoch when its world was last handed to anything that can change who is in it (`touch`). */
   touched: number;
+  /** The context its steps get, refilled each step (the module may keep it until the next). */
+  ctx: StepContext | null;
+  /** Its last built snapshot, refilled when the next has as many slots (render and overlay keep neither). */
+  snapshot: Snapshot | null;
+  /** sendSnapshots: the tick `wire` and `overlay` were built for, and how many sends of each are left. */
+  wireTick: number;
+  wire: Uint8Array | null;
+  overlay: Uint8Array | null;
+  wiresLeft: number;
+  overlaysLeft: number;
 };
 
 type Subscription = { tier: Tier; snapshotEvery: number };
@@ -902,7 +914,7 @@ export class ChunkHost {
 
   private addChunk(space: number, cx: number, cy: number, world: World) {
     const key = spaceChunkKey(space, cx, cy);
-    const chunk: Chunk = { key, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch };
+    const chunk: Chunk = { key, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, wireTick: -1, wire: null, overlay: null, wiresLeft: 0, overlaysLeft: 0 };
     this.chunks.set(key, chunk);
     this.chunkOf.set(world, chunk);
     this.ordered = null;
@@ -947,24 +959,32 @@ export class ChunkHost {
     return this.maxLead <= 0 || this.tickCount < this.committed + this.maxLead;
   }
 
+  /** tick: when its last lap ended, its stepped chunks and their stats (entries reused, `statsCount` of them this tick). */
+  private lapAt = 0;
+  private readonly stepped: Chunk[] = [];
+  private readonly statsEntries: StatsEntry[] = [];
+
+  /** Ms since the last lap, charged to `phase`. */
+  private lap(phase: string) {
+    const now = performance.now();
+    const ms = now - this.lapAt;
+    this.profiler.phase(phase, ms);
+    this.lapAt = now;
+    return ms;
+  }
+
   /** Runs one tick; returns false (doing nothing) while the campaign clock holds this host. */
   tick(): boolean {
     if (!this.canTick()) return false;
     const profiler = this.profiler;
     const start = performance.now();
-    let at = start;
-    /** Ms since the last lap, charged to `phase`. */
-    const lap = (phase: string) => {
-      const now = performance.now();
-      const ms = now - at;
-      profiler.phase(phase, ms);
-      at = now;
-      return ms;
-    };
+    this.lapAt = start;
     const tick = this.tickCount++;
     const { warmEvery, tickRate } = this.module;
-    const stats: StatsEntry[] = [];
-    const stepped: Chunk[] = [];
+    const stats = this.statsEntries;
+    const stepped = this.stepped;
+    empty(stepped);
+    let statsCount = 0;
     const lockstep = this.lead > 0;
     if (lockstep) {
       this.running = tick;
@@ -973,7 +993,7 @@ export class ChunkHost {
       this.stamped.delete(tick);
       for (const { connection, bytes } of stamped ?? []) this.applyStamped(connection, bytes);
       this.applyPosts(tick);
-      lap("posts in");
+      this.lap("posts in");
     }
 
     for (const chunk of lockstep ? this.inOrder() : this.chunks.values()) {
@@ -982,46 +1002,56 @@ export class ChunkHost {
       // Normally 1 (hot) or warmEvery (warm); more when the clock skipped ticks or a slot was missed.
       const ticks = Math.max(hot ? 1 : warmEvery, chunk.lastStep < 0 ? 0 : tick - chunk.lastStep);
       chunk.lastStep = tick;
-      const ctx: StepContext = { tick, ticks, dt: ticks / tickRate, hot, space: chunk.space, cx: chunk.cx, cy: chunk.cy, lead: this.lead };
+      const ctx = (chunk.ctx ??= { tick, ticks, dt: 0, hot, space: chunk.space, cx: chunk.cx, cy: chunk.cy, lead: this.lead, shadow: undefined });
+      ctx.tick = tick;
+      ctx.ticks = ticks;
+      ctx.dt = ticks / tickRate;
+      ctx.hot = hot;
+      ctx.lead = this.lead;
       if (this.shadow) ctx.shadow = true;
       profiler.watch(chunk.world);
-      lap("between");
+      this.lap("between");
       this.applyInputs(chunk, ctx);
-      let ms = lap("inputs");
+      let ms = this.lap("inputs");
       this.module.step(chunk.world, ctx);
       this.touch(chunk.world);
-      ms += lap(hot ? "step hot" : "step warm");
+      ms += this.lap(hot ? "step hot" : "step warm");
       this.depart(chunk, ctx);
-      ms += lap("depart");
+      ms += this.lap("depart");
       if (lockstep) {
         // Drained either way: what a sealed chunk queued must not ride out on the next one's post.
         const bytes = this.module.post?.(chunk.world, ctx);
         this.touch(chunk.world);
         if (bytes && !this.sealed(chunk)) this.post(PostKind.Module, chunk.key, null, bytes);
-        ms += lap("post");
+        ms += this.lap("post");
       }
       profiler.chunk(chunk.key, chunk.space, chunk.cx, chunk.cy, ms, hot);
       stepped.push(chunk);
     }
-    lap("between");
+    this.lap("between");
     // Hand-offs run after every chunk has stepped, so an entity moves at most once per tick.
-    for (const chunk of stepped) {
-      this.handOff(chunk);
-    }
-    lap("handOff");
-    for (const chunk of stepped) {
+    for (let i = 0; i < stepped.length; i++) this.handOff(stepped[i]);
+    this.lap("handOff");
+    for (let i = 0; i < stepped.length; i++) {
+      const chunk = stepped[i];
       const bytes = this.module.stats?.(chunk.world);
-      if (bytes) stats.push({ space: chunk.space, cx: chunk.cx, cy: chunk.cy, bytes });
+      if (!bytes) continue;
+      const entry = statsCount < stats.length ? stats[statsCount] : (stats[statsCount] = { space: 0, cx: 0, cy: 0, bytes });
+      entry.space = chunk.space;
+      entry.cx = chunk.cx;
+      entry.cy = chunk.cy;
+      entry.bytes = bytes;
+      statsCount++;
     }
-    lap("stats");
+    this.lap("stats");
 
     this.sendSnapshots(tick);
-    lap("snapshots");
+    this.lap("snapshots");
     this.sendLocations(tick);
-    lap("locations");
+    this.lap("locations");
     this.lastBusyMs = performance.now() - start;
     profiler.tick(this.lastBusyMs);
-    this.broadcast(encodeStats(tick, this.lastBusyMs, stats));
+    this.broadcast(encodeStats(tick, this.lastBusyMs, stats, statsCount));
     if (lockstep) {
       for (const peer of this.peers.values()) peer.send(encodeDone(tick));
       this.running = -1;
@@ -1137,51 +1167,67 @@ export class ChunkHost {
     if (entries.length) this.broadcast(encodeLocate(tick, entries));
   }
 
+  /** sendSnapshots: this round's sends (connection and chunk, in order), and what its subscription walk reads. */
+  private readonly sendTo: Connection[] = [];
+  private readonly sendOf: Chunk[] = [];
+  private sendCount = 0;
+  private sendTick = 0;
+  private sendConnection: Connection | null = null;
+
   private sendSnapshots(tick: number) {
-    const built = new Map<number, Uint8Array>();
-    const overlays = new Map<number, Uint8Array | null>();
-    const sends: [Connection, Uint8Array][] = [];
-    const overlaySends: [Connection, Uint8Array][] = [];
-    for (const connection of this.connections) {
-      for (const [key, subscription] of connection.subscriptions) {
-        if (subscription.tier !== Tier.Hot || subscription.snapshotEvery === 0) continue;
-        if (tick % subscription.snapshotEvery !== 0) continue;
-        const chunk = this.chunks.get(key);
-        if (!chunk) continue;
-        let wire = built.get(key);
-        if (!wire) {
-          const snapshot = createSnapshot(chunk.cx, chunk.cy, tick, snapshotSlots(chunk.world), chunk.space);
-          snapshot.tint.fill(EMPTY_SLOT);
-          this.module.render(chunk.world, snapshot);
-          const extra = this.module.overlay?.(chunk.world, snapshot);
-          overlays.set(key, extra ? encodeOverlay(chunk.cx, chunk.cy, tick, extra, chunk.space) : null);
-          // Holes (removed, hidden or upstairs entities) aren't sent; the client's decode puts them back.
-          wire = packSnapshot(snapshot);
-          built.set(key, wire);
-        }
-        sends.push([connection, wire]);
-        const overlay = overlays.get(key);
-        if (overlay) overlaySends.push([connection, overlay]);
-      }
+    this.sendCount = 0;
+    this.sendTick = tick;
+    for (let i = 0; i < this.connections.length; i++) {
+      this.sendConnection = this.connections[i];
+      this.sendConnection.subscriptions.forEach(this.queueSnapshot, this);
     }
-    // The last send of each snapshot moves its buffer instead of copying it.
-    const remaining = new Map<Uint8Array, number>();
-    for (const [, wire] of sends) remaining.set(wire, (remaining.get(wire) ?? 0) + 1);
-    for (const [connection, wire] of sends) {
-      const pending = remaining.get(wire);
-      if (pending === undefined) throw new Error("ChunkHost: snapshot send count is missing");
-      const left = pending - 1;
-      remaining.set(wire, left);
-      connection.transport.send(wire, left === 0);
+    this.sendConnection = null;
+    // The last send of each snapshot (and overlay) moves its buffer instead of copying it.
+    const count = this.sendCount;
+    for (let i = 0; i < count; i++) {
+      const chunk = this.sendOf[i];
+      this.sendTo[i].transport.send(chunk.wire!, --chunk.wiresLeft === 0);
     }
-    // Overlays are encoded per send round too, so their last send moves the buffer as well.
-    const overlaysLeft = new Map<Uint8Array, number>();
-    for (const [, bytes] of overlaySends) overlaysLeft.set(bytes, (overlaysLeft.get(bytes) ?? 0) + 1);
-    for (const [connection, bytes] of overlaySends) {
-      const left = overlaysLeft.get(bytes)! - 1;
-      overlaysLeft.set(bytes, left);
-      connection.transport.send(bytes, left === 0);
+    for (let i = 0; i < count; i++) {
+      const chunk = this.sendOf[i];
+      if (chunk.overlay) this.sendTo[i].transport.send(chunk.overlay, --chunk.overlaysLeft === 0);
     }
+    for (let i = 0; i < count; i++) {
+      const chunk = this.sendOf[i];
+      chunk.wire = chunk.overlay = null;
+      this.sendTo[i] = null!;
+      this.sendOf[i] = null!;
+    }
+  }
+
+  /** One subscription's snapshot this round (sendSnapshots), built once per chunk and tick. */
+  private queueSnapshot(subscription: Subscription, key: number) {
+    const tick = this.sendTick;
+    if (subscription.tier !== Tier.Hot || subscription.snapshotEvery === 0) return;
+    if (tick % subscription.snapshotEvery !== 0) return;
+    const chunk = this.chunks.get(key);
+    if (!chunk) return;
+    if (chunk.wireTick !== tick || !chunk.wire) {
+      const slots = snapshotSlots(chunk.world);
+      let snapshot = chunk.snapshot;
+      if (snapshot && snapshot.count === slots && snapshot.space === chunk.space && snapshot.cx === chunk.cx && snapshot.cy === chunk.cy) clearSnapshot(snapshot, tick);
+      else snapshot = chunk.snapshot = createSnapshot(chunk.cx, chunk.cy, tick, slots, chunk.space);
+      snapshot.tint.fill(EMPTY_SLOT);
+      this.module.render(chunk.world, snapshot);
+      const extra = this.module.overlay?.(chunk.world, snapshot);
+      chunk.overlay = extra ? encodeOverlay(chunk.cx, chunk.cy, tick, extra, chunk.space) : null;
+      // Holes (removed, hidden or upstairs entities) aren't sent; the client's decode puts them back.
+      chunk.wire = packSnapshot(snapshot);
+      // Sent as it is, its buffer moves on the last send: the next snapshot gets its own.
+      if (chunk.wire === snapshot.bytes) chunk.snapshot = null;
+      chunk.wireTick = tick;
+      chunk.wiresLeft = chunk.overlaysLeft = 0;
+    }
+    chunk.wiresLeft++;
+    if (chunk.overlay) chunk.overlaysLeft++;
+    const at = this.sendCount++;
+    this.sendTo[at] = this.sendConnection!;
+    this.sendOf[at] = chunk;
   }
 
   // -------------------------------------------------------------------------------------------

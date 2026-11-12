@@ -13,13 +13,19 @@
  * previous snapshot (a removed id was reused), its previous position is replaced by the new one,
  * so the new entity appears in place instead of sliding across the chunk.
  */
-import { EMPTY_SLOT, type Snapshot } from "./protocol";
+import { copySnapshot, EMPTY_SLOT, type Snapshot } from "./protocol";
 
 /** Ticks behind the newest arrival kept besides the gap and the measured jitter. */
 const MARGIN = 0.5;
 
 /** Snapshots kept waiting for the drawn tick before the oldest are applied regardless. */
 const QUEUE_LIMIT = 32;
+
+/** The queue's ring: one past the bound, which a push reaches before applying the oldest. */
+const RING = QUEUE_LIMIT + 1;
+
+/** Spent snapshots a pair keeps to copy the next arrivals into. */
+const SPARE_LIMIT = 8;
 
 export class SnapshotPair {
   current: Snapshot | null = null;
@@ -31,8 +37,23 @@ export class SnapshotPair {
   /** When the newest snapshot arrived, and the smoothed interval between arrivals (ms). */
   receivedAt = 0;
   interval: number;
-  /** Arrived and not yet reached by the drawn tick, oldest first. */
-  readonly queue: Snapshot[] = [];
+  /** Arrived and not yet reached by the drawn tick, oldest first (a new array: inspection only). */
+  get queue(): readonly Snapshot[] {
+    const out: Snapshot[] = [];
+    for (let i = 0; i < this.queued; i++) out.push(this.ring[(this.head + i) % RING]!);
+    return out;
+  }
+  /** How many have arrived and not been reached; the newest of them (null when none). */
+  get queuedCount() {
+    return this.queued;
+  }
+  get newestQueued(): Snapshot | null {
+    return this.queued ? this.ring[(this.head + this.queued - 1) % RING] : null;
+  }
+  /** The queue, a ring (never grows or trims an array): `queued` from `head`. */
+  private readonly ring: (Snapshot | null)[] = new Array<Snapshot | null>(RING).fill(null);
+  private head = 0;
+  private queued = 0;
   /** Bumped whenever `current` changes. */
   version = 0;
   /** Milliseconds per sim tick. */
@@ -49,6 +70,10 @@ export class SnapshotPair {
     this.tickMs = Math.max(1e-3, tickInterval);
   }
 
+  /**
+   * Takes a copy of `next` (the pair's own: a stream reuses its snapshot for the chunk's next one).
+   * `current` and the queue hold copies, recycled once they are spent.
+   */
   push(next: Snapshot, now: number) {
     if (this.current) {
       const elapsed = now - this.receivedAt;
@@ -58,8 +83,8 @@ export class SnapshotPair {
     const sample = next.tick - now / this.tickMs;
     if (!this.current || next.tick <= this.newest) {
       // First, repeated or stale: show it now and start the clock again from it.
-      this.queue.length = 0;
-      this.apply(next);
+      while (this.queued) this.recycle(this.dequeue());
+      this.apply(this.own(next));
       this.newest = this.drawn = next.tick;
       this.origin = sample;
       this.jitter = 0;
@@ -67,9 +92,10 @@ export class SnapshotPair {
     }
     this.gap = next.tick - this.newest;
     this.newest = next.tick;
-    this.queue.push(next);
+    this.ring[(this.head + this.queued) % RING] = this.own(next);
+    this.queued++;
     // A render stall must not grow a long stale tail: past the bound, the oldest are reached at once.
-    while (this.queue.length > QUEUE_LIMIT) this.apply(this.queue.shift()!);
+    while (this.queued > QUEUE_LIMIT) this.apply(this.dequeue());
     const late = this.origin - sample;
     // Earlier than ever (or long late: a pause, a stall): the clock follows at once.
     if (late < 0 || late > this.gap + 250 / this.tickMs) {
@@ -83,16 +109,22 @@ export class SnapshotPair {
 
   /** The tick drawn at `now`: steady, never past the newest arrival, never back. */
   tickAt(now: number) {
-    if (!Number.isFinite(now)) return this.newest;
-    const target = now / this.tickMs + this.origin - this.gap - 2 * this.jitter - MARGIN;
-    return Math.min(this.newest, Math.max(this.drawn, target));
+    this.reach(now);
+    return this.reached;
   }
+  /** Sets `reached` to the drawn tick at `now` (a field: a fractional tick returned from a call is a new heap number). */
+  private reach(now: number) {
+    if (!Number.isFinite(now)) this.reached = this.newest;
+    else this.reached = Math.min(this.newest, Math.max(this.drawn, now / this.tickMs + this.origin - this.gap - 2 * this.jitter - MARGIN));
+  }
+  private reached = NaN;
 
   /** Moves the drawn tick to `now`, releasing the snapshots it reached; true if `current` changed. */
   advance(now: number) {
     const before = this.version;
-    this.drawn = this.tickAt(now);
-    while (this.queue.length && this.current!.tick < this.drawn) this.apply(this.queue.shift()!);
+    this.reach(now);
+    this.drawn = this.reached;
+    while (this.queued && this.current!.tick < this.drawn) this.apply(this.dequeue());
     return this.version !== before;
   }
 
@@ -101,7 +133,8 @@ export class SnapshotPair {
     if (!this.current) return 1;
     const span = this.current.tick - this.prevTick;
     if (span <= 0) return 1;
-    return Math.min(1, Math.max(0, (this.tickAt(now) - this.prevTick) / span));
+    this.reach(now);
+    return Math.min(1, Math.max(0, (this.reached - this.prevTick) / span));
   }
 
   private apply(next: Snapshot) {
@@ -131,5 +164,37 @@ export class SnapshotPair {
     this.prevTick = prev ? prev.tick : next.tick;
     this.current = next;
     this.version++;
+    if (prev) this.recycle(prev);
+  }
+
+  private dequeue() {
+    const first = this.ring[this.head]!;
+    this.ring[this.head] = null;
+    this.head = (this.head + 1) % RING;
+    this.queued--;
+    return first;
+  }
+
+  /** Spent copies, to copy arrivals into: the first `spares` (a fixed array, never grown or trimmed). */
+  private readonly spare: (Snapshot | null)[] = new Array<Snapshot | null>(SPARE_LIMIT).fill(null);
+  private spares = 0;
+
+  /** A copy of `from`, into a spare of its slot count when there is one. */
+  private own(from: Snapshot) {
+    const spare = this.spare;
+    for (let i = this.spares - 1; i >= 0; i--) {
+      const into = spare[i]!;
+      if (into.count !== from.count) continue;
+      spare[i] = spare[--this.spares];
+      spare[this.spares] = null;
+      return copySnapshot(from, into);
+    }
+    // None of its count: one spare of another goes (a chunk's count changed), so spares never go stale.
+    if (this.spares) spare[--this.spares] = null;
+    return copySnapshot(from, null);
+  }
+
+  private recycle(spent: Snapshot) {
+    if (this.spares < SPARE_LIMIT) this.spare[this.spares++] = spent;
   }
 }

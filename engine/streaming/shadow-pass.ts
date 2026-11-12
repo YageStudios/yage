@@ -384,31 +384,62 @@ export const paintSurface = (art: ImageData, heights: ImageData, cell: [number, 
   return out;
 };
 
+// Doubles go through the print's `at` (FramePrint.nums): handed to `num` one by one, each was a new heap number.
 const printMatrix = (print: FramePrint, m: PIXI.Matrix) => {
-  print.num(m.a);
-  print.num(m.b);
-  print.num(m.c);
-  print.num(m.d);
-  print.num(m.tx);
-  print.num(m.ty);
+  const at = print.at;
+  at[0] = m.a;
+  at[1] = m.b;
+  at[2] = m.c;
+  at[3] = m.d;
+  at[4] = m.tx;
+  at[5] = m.ty;
+  print.nums(6);
 };
+
+const printRect = (print: FramePrint, rect: PIXI.Rectangle) => {
+  const at = print.at;
+  at[0] = rect.x;
+  at[1] = rect.y;
+  at[2] = rect.width;
+  at[3] = rect.height;
+  print.nums(4);
+};
+
+/** Any shown (a loop: a `some` closure made each frame was garbage). */
+const anyShown = (children: readonly PIXI.DisplayObject[]) => {
+  for (let i = 0; i < children.length; i++) if (children[i].visible) return true;
+  return false;
+};
+
+/** The buffers a frame print is of (ShadowPass.printed). */
+const HEIGHTS = 0, TOPS = 1, CASTS = 2, SHADE = 3;
+/** Clear to nothing (one array, not one a draw). */
+const CLEAR: [number, number, number, number] = [0, 0, 0, 0];
 
 const printBase = (print: FramePrint, base: PIXI.BaseTexture) => {
   print.ref(base);
   // Drawn into, a render texture changes with no count of it.
   if (base instanceof PIXI.BaseRenderTexture) print.poison();
-  print.num(base.dirtyId);
-  print.num(base.dirtyStyleId);
-  print.num(base.width);
-  print.num(base.height);
+  const at = print.at;
+  at[0] = base.dirtyId;
+  at[1] = base.dirtyStyleId;
+  at[2] = base.width;
+  at[3] = base.height;
+  print.nums(4);
+};
+
+/** Every element a number (a loop: printed every frame, an `every` closure was garbage). */
+const numbers = (values: unknown[]) => {
+  for (let i = 0; i < values.length; i++) if (typeof values[i] !== "number") return false;
+  return true;
 };
 
 const printValue = (print: FramePrint, value: unknown) => {
   if (typeof value === "number") print.num(value);
   else if (typeof value === "boolean") print.num(value ? 1 : 0);
   else if (value === null || value === undefined) print.ref(value);
-  else if (print.seen.has(value)) print.ref(value);
-  else if ((print.seen.add(value), value instanceof PIXI.Texture)) {
+  else if (!print.firstSight(value)) print.ref(value);
+  else if (value instanceof PIXI.Texture) {
     print.ref(value);
     print.num(value._updateID);
     printBase(print, value.baseTexture);
@@ -417,15 +448,22 @@ const printValue = (print: FramePrint, value: unknown) => {
     const array = value as unknown as ArrayLike<number>;
     print.ref(value);
     print.num(array.length);
-    for (let i = 0; i < array.length; i++) print.num(array[i]);
-  } else if (Array.isArray(value) && value.every((v) => typeof v === "number")) {
+    const at = print.at;
+    for (let i = 0; i < array.length; ) {
+      const count = Math.min(at.length, array.length - i);
+      for (let k = 0; k < count; k++) at[k] = array[i + k];
+      print.nums(count);
+      i += count;
+    }
+  } else if (Array.isArray(value) && numbers(value)) {
     print.ref(value);
     print.num(value.length);
-    for (const v of value) print.num(v);
+    for (let i = 0; i < value.length; i++) print.num(value[i]);
   } else if (value instanceof PIXI.Matrix) printMatrix(print, value);
   else if (value instanceof PIXI.Point || value instanceof PIXI.ObservablePoint) {
-    print.num(value.x);
-    print.num(value.y);
+    print.at[0] = value.x;
+    print.at[1] = value.y;
+    print.nums(2);
   } else print.poison();
 };
 
@@ -436,10 +474,15 @@ const printValue = (print: FramePrint, value: unknown) => {
  */
 type Holders = { uniforms: Record<string, unknown>; at: { key: string | null; group: PIXI.UniformGroup | null; name: string }[] };
 const holders = new WeakMap<PIXI.Shader, Holders>();
+/** Each group still where it was found. */
+const heldStill = (at: Holders["at"], uniforms: Record<string, unknown>) => {
+  for (let i = 0; i < at.length; i++) if (at[i].key !== null && uniforms[at[i].key!] !== at[i].group) return false;
+  return true;
+};
 const holdersOf = (shader: PIXI.Shader): Holders | null => {
   const uniforms = shader.uniforms as Record<string, unknown>;
   const known = holders.get(shader);
-  if (known && known.uniforms === uniforms && known.at.every((h) => h.key === null || uniforms[h.key] === h.group)) return known;
+  if (known && known.uniforms === uniforms && heldStill(known.at, uniforms)) return known;
   const data = shader.program.uniformData as Record<string, unknown> | undefined;
   if (!data) return null;
   const at: Holders["at"] = [];
@@ -469,16 +512,21 @@ const printShader = (print: FramePrint, shader: PIXI.Shader) => {
   print.ref(shader.program);
   const held = holdersOf(shader);
   if (!held) return print.poison();
-  for (const { group, name } of held.at) printValue(print, group ? group.uniforms[name] : held.uniforms[name]);
+  for (let i = 0; i < held.at.length; i++) {
+    const { group, name } = held.at[i];
+    printValue(print, group ? group.uniforms[name] : held.uniforms[name]);
+  }
 };
 
 const printGeometry = (print: FramePrint, geometry: PIXI.Geometry) => {
   print.ref(geometry);
   print.num(geometry.instanceCount);
-  for (const buffer of geometry.buffers) {
+  for (let i = 0; i < geometry.buffers.length; i++) {
+    const buffer = geometry.buffers[i];
     print.ref(buffer);
-    print.num(buffer._updateID);
-    print.num(buffer.data?.length ?? 0);
+    print.at[0] = buffer._updateID;
+    print.at[1] = buffer.data?.length ?? 0;
+    print.nums(2);
   }
 };
 
@@ -494,47 +542,48 @@ export const sendsAhead = (mesh: PIXI.Mesh<PIXI.Shader>, sent: () => number) => 
 export const printObject = (print: FramePrint, object: PIXI.DisplayObject) => {
   print.ref(object);
   const o = object as PIXI.Container;
-  print.num(o.visible && o.renderable ? o.worldAlpha : -1);
+  const at = print.at;
+  at[0] = o.visible && o.renderable ? o.worldAlpha : -1;
+  print.nums(1);
   if (!o.visible || !o.renderable || o.worldAlpha <= 0) return;
   if (o.mask || o.filters?.length) return print.poison();
   printMatrix(print, o.worldTransform);
   print.num(o.cullable ? 1 : 0);
-  if (o.cullArea) {
-    print.num(o.cullArea.x);
-    print.num(o.cullArea.y);
-    print.num(o.cullArea.width);
-    print.num(o.cullArea.height);
-  }
+  if (o.cullArea) printRect(print, o.cullArea);
   if (o instanceof PIXI.Mesh) {
     const sent = sentAhead.get(o);
     if (o.render !== PIXI.Mesh.prototype.render || (!sent && (o as any)._render !== (PIXI.Mesh.prototype as any)._render)) return print.poison();
     if (sent) print.num(sent());
     printGeometry(print, o.geometry);
-    print.num(o.size);
-    print.num(o.start);
-    print.num(o.drawMode);
-    print.num(o.tintValue);
+    at[0] = o.size;
+    at[1] = o.start;
+    at[2] = o.drawMode;
+    at[3] = o.tintValue;
+    print.nums(4);
     print.ref(o.state);
-    print.num(o.state.data);
-    print.num(o.state.polygonOffset);
+    at[0] = o.state.data;
+    at[1] = o.state.polygonOffset;
+    print.nums(2);
     printShader(print, o.shader);
   } else if (o instanceof PIXI.Graphics) {
     if (o.render !== PIXI.Graphics.prototype.render || (o as any)._render !== (PIXI.Graphics.prototype as any)._render) return print.poison();
     const geometry = o.geometry as unknown as { dirty: number; clearDirty: number };
     print.ref(geometry);
-    print.num(geometry.dirty);
-    print.num(geometry.clearDirty);
-    print.num((o as any)._tintRGB);
-    print.num(o.blendMode);
+    at[0] = geometry.dirty;
+    at[1] = geometry.clearDirty;
+    at[2] = (o as any)._tintRGB;
+    at[3] = o.blendMode;
+    print.nums(4);
     print.ref(o.shader);
     print.ref(o.pluginName);
   } else if (o instanceof PIXI.Sprite) {
     if (o.render !== PIXI.Sprite.prototype.render || (o as any)._render !== (PIXI.Sprite.prototype as any)._render) return print.poison();
     printValue(print, o.texture);
-    print.num(o.anchor.x);
-    print.num(o.anchor.y);
-    print.num(o.tintValue);
-    print.num(o.blendMode);
+    at[0] = o.anchor.x;
+    at[1] = o.anchor.y;
+    at[2] = o.tintValue;
+    at[3] = o.blendMode;
+    print.nums(4);
     print.ref(o.pluginName);
     print.num(o.roundPixels ? 1 : 0);
   } else if (o.render !== PIXI.Container.prototype.render || (o as any)._render !== (PIXI.Container.prototype as any)._render) return print.poison();
@@ -586,6 +635,10 @@ export class ShadowPass extends PIXI.Container {
   private readonly heightSize = new Float32Array([1, 1]);
   private readonly view = new Float32Array([1, 1]);
   private readonly frame = new Float32Array([0, 0, 1, 1]);
+  /** The heights' frame (screen px), set each render. */
+  private readonly frameRect = new PIXI.Rectangle();
+  /** The scale the shade was printed at (a field read, not a double handed to a call). */
+  private readonly shadeScale = new Float64Array(1);
   private readonly quad: PIXI.Mesh<PIXI.Shader>;
   private readonly blur: PIXI.Mesh<PIXI.Shader>;
   private readonly coarse: PIXI.Mesh<PIXI.Shader>;
@@ -616,21 +669,25 @@ export class ShadowPass extends PIXI.Container {
   }
 
   render(renderer: PIXI.Renderer) {
-    const shown = (c: PIXI.DisplayObject) => c.visible;
-    if (!this.visible || this.darkness <= 0.002 || !(this.heights.children.some(shown) || this.casts.children.some(shown))) return;
+    if (!this.visible || this.darkness <= 0.002 || !(anyShown(this.heights.children) || anyShown(this.casts.children))) return;
     const { width, height } = renderer.screen;
     // Screen px per world px, where the camera and this pass's parents put the instances.
     const m = renderer.projection.projectionMatrix;
     const t = this.worldTransform;
     const scale = (Math.hypot(m.a, m.b) * Math.hypot(t.a, t.b) * width) / 2;
-    const [low, high] = this.fade;
+    const low = this.fade[0], high = this.fade[1];
     const faded = scale >= high ? 1 : scale <= low ? 0 : (scale - low) / (high - low);
     if (faded <= 0) return;
+    this.renderer = renderer;
     // The heights reach past the screen toward the sun, and down it by the tallest rise (a roof at
     // the screen's foot stands on ground below it).
     const toward = Math.ceil(this.reach * scale);
     const below = Math.ceil(MAX_RISE * scale);
-    const frame = new PIXI.Rectangle(-toward, -toward, Math.ceil(width) + toward, Math.ceil(height) + toward + below);
+    const frame = this.frameRect;
+    frame.x = -toward;
+    frame.y = -toward;
+    frame.width = Math.ceil(width) + toward;
+    frame.height = Math.ceil(height) + toward + below;
     size(this.heightBuffer, frame.width, frame.height);
     size(this.topBuffer, width, height);
     size(this.castBuffer, width, height);
@@ -638,26 +695,11 @@ export class ShadowPass extends PIXI.Container {
     // A buffer drawn from what it was last frame, through the same camera, is kept as it is.
     const prints = this.prints;
     const cameras = this.cameras;
-    const heightsSame = this.printed(cameras.heights, prints.heights, renderer, frame, () => printObject(prints.heights, this.heights));
-    const topsSame = this.printed(cameras.tops, prints.tops, renderer, frame, () => {
-      const print = prints.tops;
-      print.num(this.roofsUnder ? 1 : 0);
-      printObject(print, this.tops);
-      for (const occluder of this.roofsUnder ? this.occluders : []) {
-        if (occluder.destroyed) {
-          this.occluders.delete(occluder);
-          continue;
-        }
-        print.num(occluder.worldVisible ? 1 : 0);
-        if (occluder.worldVisible) printObject(print, occluder);
-      }
-      printObject(print, this.surfaces);
-    });
-    const castsSame = this.printed(cameras.casts, prints.casts, renderer, frame, () => printObject(prints.casts, this.casts));
-    const shadeSame = this.printed(cameras.shade, prints.shade, renderer, frame, () => {
-      prints.shade.num(scale);
-      prints.shade.num(Math.min(255, this.reach));
-    }) && heightsSame && topsSame && castsSame;
+    this.shadeScale[0] = scale;
+    const heightsSame = this.printed(cameras.heights, prints.heights, renderer, frame, HEIGHTS);
+    const topsSame = this.printed(cameras.tops, prints.tops, renderer, frame, TOPS);
+    const castsSame = this.printed(cameras.casts, prints.casts, renderer, frame, CASTS);
+    const shadeSame = this.printed(cameras.shade, prints.shade, renderer, frame, SHADE) && heightsSame && topsSame && castsSame;
     if (heightsSame) this.drawn.kept.heights++;
     else this.drawHeights(renderer, frame);
     if (topsSame) this.drawn.kept.tops++;
@@ -665,7 +707,7 @@ export class ShadowPass extends PIXI.Container {
     if (castsSame) this.drawn.kept.casts++;
     else {
       this.drawn.casts++;
-      renderInto(renderer, this.castBuffer, [0, 0, 0, 0], () => this.casts.render(renderer));
+      renderInto(renderer, this.castBuffer, CLEAR, this.drawCasts);
     }
     this.view[0] = width;
     this.view[1] = height;
@@ -681,25 +723,78 @@ export class ShadowPass extends PIXI.Container {
       uniforms.uRes = 1;
       uniforms.uSunScale = scale;
       uniforms.uSunReach = Math.min(255, this.reach);
-      renderInto(renderer, this.shadeBuffer, [0, 0, 0, 0], () => this.quad.render(renderer));
+      renderInto(renderer, this.shadeBuffer, CLEAR, this.drawShade);
     }
-    Object.assign(this.blur.shader.uniforms, { uRes: renderer.view.width / width, uBlur: scale >= 2 ? 2 : 1, uDarkness: this.darkness * faded });
+    const blur = this.blur.shader.uniforms;
+    blur.uRes = renderer.view.width / width;
+    blur.uBlur = scale >= 2 ? 2 : 1;
+    blur.uDarkness = this.darkness * faded;
     this.blur.render(renderer);
     renderer.batch.flush();
+    this.renderer = null;
   }
+
+  /** The renderer a render draws with, for its draws bound once (`drawCasts` and the rest: closures made each frame were garbage). */
+  private renderer: PIXI.Renderer | null = null;
+  private readonly drawCasts = () => this.casts.render(this.renderer!);
+  private readonly drawShade = () => this.quad.render(this.renderer!);
+  private readonly drawHeightBuffer = () => this.heights.render(this.renderer!);
+  private readonly drawCoarse = () => this.coarse.render(this.renderer!);
+  private readonly drawCoarser = () => this.coarser.render(this.renderer!);
+  private readonly drawTopBuffer = () => {
+    const renderer = this.renderer!;
+    if (this.roofsUnder) {
+      this.tops.render(renderer);
+      this.occluders.forEach(this.drawOccluder);
+      this.surfaces.render(renderer);
+    } else {
+      this.surfaces.render(renderer);
+      this.tops.render(renderer);
+    }
+  };
+  private readonly drawOccluder = (occluder: PIXI.DisplayObject) => {
+    if (occluder.worldVisible) occluder.render(this.renderer!);
+  };
+  /** The print `printOccluder` writes to (`printed`). */
+  private printing: FramePrint | null = null;
+  private readonly printOccluder = (occluder: PIXI.DisplayObject) => {
+    if (occluder.destroyed) {
+      this.occluders.delete(occluder);
+      return;
+    }
+    const print = this.printing!;
+    print.num(occluder.worldVisible ? 1 : 0);
+    if (occluder.worldVisible) printObject(print, occluder);
+  };
 
   /**
    * Whether a buffer's camera and target (`camera`) and what's drawn in it (`what`, into `print`) are
    * as last frame. A camera on the move skips the walk: next frame, still, prints it afresh to compare
    * the one after with.
    */
-  private printed(camera: FramePrint, print: FramePrint, renderer: PIXI.Renderer, frame: PIXI.Rectangle, what: () => void) {
+  private printed(camera: FramePrint, print: FramePrint, renderer: PIXI.Renderer, frame: PIXI.Rectangle, what: number) {
     if (!this.printCamera(camera, renderer, frame)) {
       print.reset();
       return false;
     }
     print.begin();
-    what();
+    // Which buffer's contributors (by number, not a callback: closures made each frame were garbage).
+    if (what === HEIGHTS) printObject(print, this.heights);
+    else if (what === CASTS) printObject(print, this.casts);
+    else if (what === SHADE) {
+      print.at[0] = this.shadeScale[0];
+      print.at[1] = Math.min(255, this.reach);
+      print.nums(2);
+    } else {
+      print.num(this.roofsUnder ? 1 : 0);
+      printObject(print, this.tops);
+      if (this.roofsUnder) {
+        this.printing = print;
+        this.occluders.forEach(this.printOccluder);
+        this.printing = null;
+      }
+      printObject(print, this.surfaces);
+    }
     return print.end();
   }
 
@@ -707,12 +802,10 @@ export class ShadowPass extends PIXI.Container {
     print.begin();
     const target = renderer.renderTexture;
     print.ref(target.current);
-    for (const rect of [target.sourceFrame, target.destinationFrame, frame, renderer.screen]) {
-      print.num(rect.x);
-      print.num(rect.y);
-      print.num(rect.width);
-      print.num(rect.height);
-    }
+    printRect(print, target.sourceFrame);
+    printRect(print, target.destinationFrame);
+    printRect(print, frame);
+    printRect(print, renderer.screen);
     print.num(renderer.view.width);
     print.num(renderer.view.height);
     printMatrix(print, renderer.projection.projectionMatrix);
@@ -724,18 +817,18 @@ export class ShadowPass extends PIXI.Container {
 
   private drawHeights(renderer: PIXI.Renderer, frame: PIXI.Rectangle) {
     this.drawn.heights++;
-    renderInto(renderer, this.heightBuffer, [0, 0, 0, 0], () => this.heights.render(renderer), frame);
+    renderInto(renderer, this.heightBuffer, CLEAR, this.drawHeightBuffer, frame);
     // Their tallest tops a block at a time, for the march to skip open stretches by.
     this.heightSize[0] = this.heightBuffer.width;
     this.heightSize[1] = this.heightBuffer.height;
     size(this.coarseBuffer, Math.ceil(this.heightBuffer.width / COARSE), Math.ceil(this.heightBuffer.height / COARSE));
     this.coarseSize[0] = this.coarseBuffer.width;
     this.coarseSize[1] = this.coarseBuffer.height;
-    renderInto(renderer, this.coarseBuffer, [0, 0, 0, 0], () => this.coarse.render(renderer));
+    renderInto(renderer, this.coarseBuffer, CLEAR, this.drawCoarse);
     size(this.coarserBuffer, Math.ceil(this.coarseBuffer.width / COARSE), Math.ceil(this.coarseBuffer.height / COARSE));
     this.coarserSize[0] = this.coarserBuffer.width;
     this.coarserSize[1] = this.coarserBuffer.height;
-    renderInto(renderer, this.coarserBuffer, [0, 0, 0, 0], () => this.coarser.render(renderer));
+    renderInto(renderer, this.coarserBuffer, CLEAR, this.drawCoarser);
   }
 
   private drawTops(renderer: PIXI.Renderer, width: number, height: number) {
@@ -744,23 +837,7 @@ export class ShadowPass extends PIXI.Container {
     // Depth writes on, or its clear leaves the depth as it was.
     renderer.batch.flush();
     renderer.state.set((depthWrite ??= Object.assign(PIXI.State.for2d(), { depthTest: true, depthMask: true })));
-    renderInto(
-      renderer,
-      this.topBuffer,
-      [0, 0, 0, 0],
-      () => {
-        if (this.roofsUnder) {
-          this.tops.render(renderer);
-          for (const occluder of this.occluders) if (occluder.worldVisible) occluder.render(renderer);
-          this.surfaces.render(renderer);
-        } else {
-          this.surfaces.render(renderer);
-          this.tops.render(renderer);
-        }
-      },
-      undefined,
-      true,
-    );
+    renderInto(renderer, this.topBuffer, CLEAR, this.drawTopBuffer, undefined, true);
   }
 
   destroy(options?: PIXI.IDestroyOptions | boolean) {

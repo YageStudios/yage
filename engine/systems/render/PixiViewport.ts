@@ -7,6 +7,7 @@ import * as PIXI from "pixi.js";
 import { DEPTHS } from "yage/constants/enums";
 import { setGlobalSingleton } from "yage/global";
 import { installPackedBatchColors } from "./packed-batch-colors";
+import { installRunnerAdd } from "./runner-add";
 
 export interface PixiViewportOptions {
   /** Hold scene drawing behind a loading screen while the model continues preparing. Default: render every frame. */
@@ -97,6 +98,8 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     if (PixiViewportSystem.options.app) {
       PixiViewportSystem.pixiApp = PixiViewportSystem.options.app;
       if (PixiViewportSystem.options.accessibility === false) PixiViewportSystem.removeAccessibility();
+      // The Pixi devtools find the app here, as they find one made below.
+      (window as any).__PIXI_APP__ = PixiViewportSystem.pixiApp;
       return;
     }
     document.querySelectorAll(".pixi-canvas").forEach((el) => el.remove());
@@ -152,6 +155,7 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
   init = (gameModel: ReadOnlyGameModel, entity: number) => {
     if (!PixiViewportSystem.pixiApp && typeof window !== "undefined") {
       this.initializeSharedPixi();
+      installRunnerAdd();
       PixiViewportSystem.releasePackedBatchColors = installPackedBatchColors(this.pixiApp.renderer);
     }
 

@@ -21,16 +21,23 @@ const queryOf = (schemas: (typeof Schema)[]) => {
   return query;
 };
 
+/** Each key's query by identity, so a lookup every frame builds no id: hot callers asking for several schemas keep the array in a module constant. */
+const byKey = new WeakMap<object, ReturnType<typeof defineQuery>>();
+const queryFor = (key: SingleKey) => {
+  let query = byKey.get(key);
+  if (!query) byKey.set(key, (query = queryOf(schemasOf(key))));
+  return query;
+};
+
 const nameOf = (schemas: (typeof Schema)[]) => schemas.map((s) => (s as any).type ?? s.name).join(" + ");
 
 /** The entities holding every schema in `key`, in query order. */
-export const entitiesWith = (world: World, key: SingleKey): readonly number[] => queryOf(schemasOf(key))(world) as number[];
+export const entitiesWith = (world: World, key: SingleKey): readonly number[] => queryFor(key)(world) as number[];
 
 /** The one entity holding `key`, or -1 when there is none. Throws when there are several: a single is a single. */
 export const findSingleEntity = (world: World, key: SingleKey): number => {
-  const schemas = schemasOf(key);
-  const found = queryOf(schemas)(world) as number[];
-  if (found.length > 1) throw new Error(`yage single: ${found.length} entities hold ${nameOf(schemas)}, expected one`);
+  const found = queryFor(key)(world) as number[];
+  if (found.length > 1) throw new Error(`yage single: ${found.length} entities hold ${nameOf(schemasOf(key))}, expected one`);
   return found.length ? found[0] : -1;
 };
 

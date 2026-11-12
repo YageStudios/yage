@@ -1,5 +1,5 @@
 /** Original procedural instruments and spaces. No recordings, downloads or worklets. */
-import { clamp, finite, nonnegative, positive, randomSource } from "./dsp";
+import { clamp, curveFor, finite, nonnegative, positive, randomSource } from "./dsp";
 import { hz } from "./notes";
 import type { Voice } from "./voice";
 import type { BloomOptions, CloudOptions, MaterialVoice, ResonatorOptions, SpaceOptions, StringOptions } from "./types";
@@ -121,7 +121,7 @@ function route(v: Voice, node: AudioNode, pan: number): StereoPannerNode {
   const p = v.ctx.createStereoPanner(); p.pan.value = clamp(finite(pan, "layer pan"), -1, 1); node.connect(p); p.connect(v.dest); return p;
 }
 function shape(param: AudioParam, t: number, dur: number, peak: number, attack: number, release: number, sustain = .72): void {
-  const curve = new Float32Array(512), a = clamp(attack / dur, .002, .8), r = clamp(release / dur, .01, 1 - a);
+  const curve = curveFor(dur), a = clamp(attack / dur, .002, .8), r = clamp(release / dur, .01, 1 - a);
   for (let i = 0; i < curve.length; i++) {
     const x = i / (curve.length - 1);
     let y = x < a ? Math.pow(Math.sin(x / a * Math.PI / 2), 1.35) : sustain + (1 - sustain) * Math.exp(-6 * (x - a) / Math.max(.01, 1 - a));
@@ -207,6 +207,9 @@ const MODES: Record<MaterialVoice, readonly number[]> = {
   wire: [1, 2.003, 3.012, 4.035, 5.083, 6.16, 7.28, 8.44],
 };
 
+/** A resonator mode's strength: the fundamental 1, each overtone weaker by the strike. */
+const modeWeight = (i: number, strike: number) => (i === 0 ? 1 : Math.pow(.48 + strike * .2, i) * (i === 1 ? 1.1 : 1));
+
 export function resonate(v: Voice, t0: number, o: ResonatorOptions): number {
   if (v._stopped) return t0;
   const ctx = v.ctx, t = safeStart(v, t0);
@@ -215,27 +218,28 @@ export function resonate(v: Voice, t0: number, o: ResonatorOptions): number {
   const material = o.material ?? "bowl", modes = o.modes ?? MODES[material];
   if (!modes?.length || modes.length > 24) throw new RangeError("bleep-bloop: resonator needs 1–24 modes");
   const strike = clamp(nonnegative(o.strike ?? .45, "strike"), 0, 1), bloomTime = nonnegative(o.bloom ?? .012, "resonator bloom");
-  const weights = modes.map((r, i) => { positive(r, "mode ratio"); return i === 0 ? 1 : Math.pow(.48 + strike * .2, i) * (i === 1 ? 1.1 : 1); });
-  const norm = Math.sqrt(weights.reduce((sum, x) => sum + x * x, 0));
-  modes.forEach((ratio, i) => {
-    const freq = f * ratio; if (freq >= ctx.sampleRate * .42) return;
+  let sum = 0;
+  for (let i = 0; i < modes.length; i++) { positive(modes[i], "mode ratio"); sum += modeWeight(i, strike) ** 2; }
+  const norm = Math.sqrt(sum);
+  for (let i = 0; i < modes.length; i++) {
+    const freq = f * modes[i]; if (freq >= ctx.sampleRate * .42) continue;
     const md = Math.max(.009, dur / (1 + i * (material === "wood" ? .9 : .35)));
     const osc = ctx.createOscillator(), amp = ctx.createGain(); osc.frequency.value = freq;
     osc.detune.value = v.random(-.75, .75) * v.motion;
-    const curve = new Float32Array(512), a = Math.min(md * .25, bloomTime * (1 + i * .22));
+    const curve = curveFor(md), a = Math.min(md * .25, bloomTime * (1 + i * .22)), level = peak * modeWeight(i, strike) / norm * .86;
     for (let k = 0; k < curve.length; k++) {
       const x = k / (curve.length - 1) * md;
       const onset = Math.min(1, x / Math.max(.0018, a));
       // Two rates: short energy transfer from the strike, then the ringing body.
       const decay = .64 * Math.exp(-7.4 * x / md) + .36 * Math.exp(-3.9 * x / md);
-      curve[k] = peak * weights[i] / norm * .86 * Math.sin(onset * Math.PI / 2) * decay * Math.min(1, (md - x) / Math.min(.055, md * .23));
+      curve[k] = level * Math.sin(onset * Math.PI / 2) * decay * Math.min(1, (md - x) / Math.min(.055, md * .23));
     }
-    curve[0] = 0; curve[511] = 0;
+    curve[0] = 0; curve[curve.length - 1] = 0;
     const at = safeStart(v, t); latestEnd = Math.max(latestEnd, at + md);
     amp.gain.setValueAtTime(0, at); amp.gain.setValueCurveAtTime(curve, at, md);
     osc.connect(amp); const pan = route(v, amp, (o.pan ?? 0) + (i % 2 ? -.08 : .08) * (o.width ?? .6));
     v.own(osc, amp, pan); osc.start(at); osc.stop(at + md + .008);
-  });
+  }
   if (strike > 0) v.noise(t, { color: "pink", type: "bp", freq: clamp(f * 5, 450, 3400) * v.brightness, Q: .65, dur: .018 + (1 - strike) * .025, peak: peak * strike * .16, attack: .001, pan: o.pan });
   v._track(Math.max(t + dur, latestEnd) + .015); return latestEnd;
 }

@@ -12,6 +12,7 @@
  * Import as `yage/game/FrameProfile`. A system added later is wrapped on the next begin().
  */
 import type { SystemImpl, World } from "minecs";
+import { empty } from "yage/utils/empty";
 
 export interface FrameProfileOptions {
   /** How many worst frames to keep, each with its breakdown. Default 24. */
@@ -27,7 +28,17 @@ export interface FrameProfileOptions {
   now?: () => number;
 }
 
+/** A frame's notes. A caller passing the same object every frame (it allocates none) marks an entry absent with NaN: what is kept is copied, NaN entries left out. */
 export type FrameMeta = Record<string, number | string>;
+
+const metaOf = (meta: FrameMeta): FrameMeta => {
+  const out: FrameMeta = {};
+  for (const key in meta) {
+    const value = meta[key];
+    if (value === value) out[key] = value;
+  }
+  return out;
+};
 
 export interface SystemReport {
   name: string;
@@ -130,12 +141,13 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
   const windowsKeep = options.windows ?? 1440;
   const stats = new Map<string, Stat>();
   const wrapped = new Set<SystemImpl<any>>();
-  /** The systems that ran this frame, in order (a system may run in it once per stack). */
-  let ran: Stat[] = [];
+  /** The systems that ran this frame, in order (a system may run in it once per stack); refilled every frame. */
+  const ran: Stat[] = [];
   let started = now();
-  let frameStart = 0;
-  let lastBegin = -1;
+  // Frame start and last begin: a double in a closure's variable is boxed on every write.
+  const clock = new Float64Array([0, -1]);
   let frames = 0;
+
   const frameRing = new Float32Array(FRAMES);
   const intervalRing = new Float32Array(FRAMES);
   let intervals = 0;
@@ -174,11 +186,20 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
     } as typeof system.runAll;
   };
 
+  /** Wraps the systems not seen in `list` (`seen` the list last wrapped: an unchanged one wraps nothing and allocates nothing). */
+  const wrapNew = (list: SystemImpl<any>[] | undefined, seen: SystemImpl<any>[], kind: "step" | "draw") => {
+    if (!list) return;
+    let same = list.length === seen.length;
+    for (let i = 0; same && i < list.length; i++) same = list[i] === seen[i];
+    if (same) return;
+    empty(seen);
+    for (let i = 0; i < list.length; i++) wrap(list[i], kind), seen.push(list[i]);
+  };
+  const steps: SystemImpl<any>[] = [];
+  const draws: SystemImpl<any>[] = [];
   const wrapAll = () => {
-    const step = (world as any).systems as SystemImpl<any>[] | undefined;
-    const draw = (world as any).drawSystems as SystemImpl<any>[] | undefined;
-    if (step) for (const s of step) wrap(s, "step");
-    if (draw) for (const s of draw) wrap(s, "draw");
+    wrapNew((world as any).systems, steps, "step");
+    wrapNew((world as any).drawSystems, draws, "draw");
   };
 
   let observer: PerformanceObserver | undefined;
@@ -215,7 +236,7 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
       max: win.max,
       longTasks: win.longTasks,
       longTaskMs: win.longTaskMs,
-      meta: win.meta,
+      meta: metaOf(win.meta),
       gauges,
       systems: topSystems((s) => s.windowTotal, (s) => [s.name, s.windowTotal, s.windowMax] as [string, number, number]),
     };
@@ -234,21 +255,21 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
     begin() {
       if (stopped) return;
       wrapAll();
-      const t = now();
-      if (lastBegin >= 0) intervalRing[intervals++ % FRAMES] = t - lastBegin;
-      lastBegin = t;
-      frameStart = t;
+      clock[0] = now();
+      if (clock[1] >= 0) intervalRing[intervals++ % FRAMES] = clock[0] - clock[1];
+      clock[1] = clock[0];
     },
     end(meta) {
       if (stopped) return;
       const t = now();
-      const ms = t - frameStart;
+      const ms = t - clock[0];
       frameRing[frames++ % FRAMES] = ms;
       win.frames++;
       win.total += ms;
       if (ms > win.max) win.max = ms;
       if (meta) win.meta = meta;
-      for (const s of ran) {
+      for (let i = 0; i < ran.length; i++) {
+        const s = ran[i];
         s.calls++;
         s.total += s.frameMs;
         if (s.frameMs > s.max) s.max = s.frameMs;
@@ -258,15 +279,15 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
       }
       if (worst.length < worstKeep || ms > worst[worst.length - 1].ms) {
         const systems = ran.slice().sort((a, b) => b.frameMs - a.frameMs).slice(0, top).map((s) => [s.name, s.frameMs] as [string, number]);
-        worst.push({ at: frameStart - started, ms, meta: meta ?? {}, systems });
+        worst.push({ at: clock[0] - started, ms, meta: meta ? metaOf(meta) : {}, systems });
         worst.sort((a, b) => b.ms - a.ms);
         if (worst.length > worstKeep) worst.length = worstKeep;
       }
-      for (const s of ran) {
-        s.frameMs = 0;
-        s.seen = false;
+      for (let i = 0; i < ran.length; i++) {
+        ran[i].frameMs = 0;
+        ran[i].seen = false;
       }
-      ran = [];
+      empty(ran);
       if (t - win.start >= windowMs) closeWindow(t);
     },
     report() {
@@ -293,7 +314,7 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
     reset() {
       started = now();
       frames = intervals = 0;
-      lastBegin = -1;
+      clock[1] = -1;
       worst = [];
       windows = [];
       win = { start: started, frames: 0, total: 0, max: 0, longTasks: 0, longTaskMs: 0, meta: {} };
@@ -312,6 +333,7 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
         delete (system as any)[ORIGINAL];
       }
       wrapped.clear();
+      empty(steps), empty(draws);
     },
   };
 };

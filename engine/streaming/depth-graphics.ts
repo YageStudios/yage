@@ -9,6 +9,7 @@
  * between them, so the depth is still there when it draws.
  */
 import * as PIXI from "pixi.js";
+import { RetainedGraphics } from "../systems/render/retained-graphics";
 
 const vertex = `
 precision highp float;
@@ -49,6 +50,23 @@ export class DepthGraphics extends PIXI.Graphics {
     shared ??= PIXI.Program.from(vertex, fragment, "depth-graphics");
     this.shader = new PIXI.Shader(shared, { tint: new Float32Array([1, 1, 1, 1]), translationMatrix: new PIXI.Matrix() });
     // Graphics' own state (private in its types), which its direct path sets.
+    const state = (this as unknown as { state: PIXI.State }).state;
+    state.depthTest = true;
+    state.depthMask = false;
+    state.blend = true;
+  }
+}
+
+/**
+ * DepthGraphics' depth for drawing redrawn every frame (cars on the street, their lamps): the shapes are
+ * kept by form and only placed each frame (RetainedGraphics), so a frame tessellates and allocates nothing.
+ * RetainedGraphics' calls only: solid fills and plain strokes, no holes, curves or textures.
+ */
+export class RetainedDepthGraphics extends RetainedGraphics {
+  constructor() {
+    super();
+    shared ??= PIXI.Program.from(vertex, fragment, "depth-graphics");
+    this.shader = new PIXI.Shader(shared, { tint: new Float32Array([1, 1, 1, 1]) });
     const state = (this as unknown as { state: PIXI.State }).state;
     state.depthTest = true;
     state.depthMask = false;

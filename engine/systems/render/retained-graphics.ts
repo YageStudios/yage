@@ -22,7 +22,7 @@ import { isRgb, LeanGeometry, LeanGraphics, premultiplied } from "./lean-graphic
  * way a tight inside corner is built: a form keeps the pieces of the middle of its octave of
  * widths (one octave of widths to a form), the same triangles Pixi draws at that width, so a cap
  * may have a piece more or less than Pixi would give it at the edge of the octave. Untextured colour shapes only: textures, holes and
- * setMatrix throw. Drawn with one draw call through `shader` (its own colour shader if none).
+ * a setMatrix other than a shift (ChunkScene.anchor's) throw. Drawn with one draw call through `shader` (its own colour shader if none).
  * With `anchor`, each vertex also carries the point last given to `at` (aAnchor), e.g. the foot
  * an animal's depth is taken from.
  */
@@ -82,7 +82,8 @@ const hashKey = () => {
     h = Math.imul(h ^ (v | 0), 16777619);
     h = Math.imul(h ^ ((v * 4096) | 0), 16777619);
   }
-  return h >>> 0;
+  // Within V8's small-integer range (31 bits): a larger key would be boxed for every Map lookup.
+  return h & 0x3fffffff;
 };
 const same = (a: Float64Array) => {
   if (a.length !== keyN) return false;
@@ -96,17 +97,83 @@ const octave = (width: number) => Math.round(Math.log2(width));
 /** How far apart the two widths a form's stroke is tessellated at are (relative to its octave's middle). */
 const STEP = 1 / 256;
 
+/**
+ * A fill or line style, its fractions in a Float64Array: V8 keeps object fields tagged, so a width or
+ * alpha set on a field (Pixi's own styles, or any object) allocates a number each time.
+ */
+class Style {
+  /** Alpha, width, alignment, miter limit: read straight from here in the draw path (a getter not inlined returns its double boxed). */
+  readonly n = new Float64Array([1, 0, 0.5, 10]);
+  visible = false;
+  color = 0;
+  native = false;
+  cap = PIXI.LINE_CAP.BUTT;
+  join = PIXI.LINE_JOIN.MITER;
+  get alpha() {
+    return this.n[0];
+  }
+  set alpha(v: number) {
+    this.n[0] = v;
+  }
+  get width() {
+    return this.n[1];
+  }
+  set width(v: number) {
+    this.n[1] = v;
+  }
+  get alignment() {
+    return this.n[2];
+  }
+  set alignment(v: number) {
+    this.n[2] = v;
+  }
+  get miterLimit() {
+    return this.n[3];
+  }
+  set miterLimit(v: number) {
+    this.n[3] = v;
+  }
+  /** Width, alpha, alignment and miter limit, as a pen holds them. */
+  set(pen: Float64Array) {
+    const n = this.n;
+    (n[1] = pen[0]), (n[0] = pen[1]), (n[2] = pen[2]), (n[3] = pen[3]);
+  }
+  reset() {
+    this.visible = false;
+    this.color = 0;
+    this.native = false;
+    this.cap = PIXI.LINE_CAP.BUTT;
+    this.join = PIXI.LINE_JOIN.MITER;
+    const n = this.n;
+    (n[0] = 1), (n[1] = 0), (n[2] = 0.5), (n[3] = 10);
+  }
+}
+/** Pixi's fill and line styles for a Style (made only to tessellate a new form, or when asked for). */
+const intoFill = (s: Style, f = new PIXI.FillStyle()) => {
+  f.reset();
+  if (s.visible) (f.visible = true), (f.color = s.color), (f.alpha = s.alpha);
+  return f;
+};
+const intoLine = (s: Style, l = new PIXI.LineStyle()) => {
+  l.reset();
+  if (!s.visible) return l;
+  l.visible = true;
+  l.width = s.width, l.color = s.color, l.alpha = s.alpha, l.alignment = s.alignment, l.native = s.native;
+  l.cap = s.cap, l.join = s.join, l.miterLimit = s.miterLimit;
+  return l;
+};
+
 const { FILL_COMMANDS, buildLine } = PIXI.graphicsUtils;
 /** What Pixi's builders write into (the points and indices of a GraphicsGeometry, nothing else). */
 type Sink = PIXI.GraphicsGeometry & { points: number[]; indices: number[] };
 const sink = () => ({ points: [], indices: [], closePointEps: 1e-4 }) as unknown as Sink;
 
 /** Through Pixi's own geometry (any shape Pixi's builders do not take straight: native lines, colours that are not plain rgb). */
-const tessellate = (shape: PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineStyle, width: number) => {
+const tessellate = (shape: PIXI.IShape, fill: Style, line: Style, width: number) => {
   scratch.clear();
-  const l = line.clone();
+  const l = intoLine(line);
   if (l.visible) l.width = width;
-  scratch.drawShape(shape, fill.clone(), l);
+  scratch.drawShape(shape, intoFill(fill), l);
   scratch.updateBatches();
   const out = { points: scratch.points.slice(), colors: scratch.colors.slice(), indices: scratch.indices.slice() };
   scratch.clear();
@@ -114,28 +181,30 @@ const tessellate = (shape: PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineSty
 };
 const sameList = (a: readonly number[], b: readonly number[]) => a.length === b.length && a.every((v, i) => v === b[i]);
 
-const pushStyles = (fill: PIXI.FillStyle, line: PIXI.LineStyle) => {
+const pushStyles = (fill: Style, line: Style) => {
   const k = key;
-  if (fill.visible) (k[keyN++] = 1), (k[keyN++] = fill.color), (k[keyN++] = fill.alpha);
+  if (fill.visible) (k[keyN++] = 1), (k[keyN++] = fill.color), (k[keyN++] = fill.n[0]);
   else k[keyN++] = 0;
   if (line.visible) {
+    const n = line.n;
     k[keyN++] = 1;
-    k[keyN++] = octave(line.width);
+    // octave(width), written out: a call not inlined would box the width passed and the octave returned.
+    k[keyN++] = Math.round(Math.log2(n[1]));
     k[keyN++] = line.color;
-    k[keyN++] = line.alpha;
-    k[keyN++] = line.alignment;
+    k[keyN++] = n[0];
+    k[keyN++] = n[2];
     k[keyN++] = CAPS[line.cap] ?? 0;
     k[keyN++] = JOINS[line.join] ?? 0;
-    k[keyN++] = line.miterLimit;
+    k[keyN++] = n[3];
   } else k[keyN++] = 0;
 };
 
 /** Pixi's GraphicsGeometry.updateBatches for one shape, without its batching, colour round trips and packed vertex buffer:
  * the shape's points, its fill (triangulated once), then its stroke at `width`, and the stroke again beside it. */
-const buildDirect = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineStyle, width: number): Form => {
-  const shape = make(), l = line.clone();
+const buildDirect = (make: () => PIXI.IShape, fill: Style, line: Style, width: number): Form => {
+  const shape = make(), l = intoLine(line);
   if (l.visible) l.width = width;
-  const data = new PIXI.GraphicsData(shape, fill, l), command = FILL_COMMANDS[shape.type];
+  const data = new PIXI.GraphicsData(shape, intoFill(fill), l), command = FILL_COMMANDS[shape.type];
   command.build(data);
   const at = sink();
   if (fill.visible) command.triangulate(data, at);
@@ -166,7 +235,7 @@ const buildDirect = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.L
   return { used: 0, key: key.slice(0, keyN), points, perWidth, width, colors, indices: new Uint32Array(at.indices) };
 };
 
-const build = (make: () => PIXI.IShape, fill: PIXI.FillStyle, line: PIXI.LineStyle): Form => {
+const build = (make: () => PIXI.IShape, fill: Style, line: Style): Form => {
   retainedStats.built++;
   const width = line.visible ? 2 ** octave(line.width) : 0;
   if (isRgb(fill.color) && isRgb(line.color) && !(line.visible && line.native)) return buildDirect(make, fill, line, width);
@@ -210,7 +279,7 @@ const canonical = (): PIXI.IShape => {
 };
 
 /** The kept form for `key` (as filled in), built from its canonical shape when there is none. */
-const formFor = (fill: PIXI.FillStyle, line: PIXI.LineStyle) => {
+const formFor = (fill: Style, line: Style) => {
   const h = hashKey();
   let bucket = forms.get(h);
   uses++;
@@ -247,7 +316,28 @@ void main() { gl_FragColor = vColor; }
 `;
 let program: PIXI.Program | null = null;
 
+/**
+ * Where the shape being drawn goes (its turn as cos and sin, its offset) and its line width, handed to
+ * placeKept and place through here: a call that is not inlined would box each double passed to it.
+ */
+const motion = new Float64Array(5);
+
 type Internals = { _fillStyle: PIXI.FillStyle; _lineStyle: PIXI.LineStyle; _matrix: PIXI.Matrix | null; _holeMode: boolean; _bounds: PIXI.Bounds; _tintColor: PIXI.Color };
+
+type Store = Float32Array | Uint32Array;
+/** Each store's views from its start, one per power-of-two length: kept so an upload needs no new view. */
+const spans = new WeakMap<Store, Store[]>();
+/**
+ * The first `n` (or up to twice as many) of a store, as a view kept from frame to frame: a fresh subarray
+ * every upload is garbage every frame. What lies past `n` is uploaded but never indexed.
+ */
+const span = (store: Store, n: number): Store => {
+  const k = n <= 1 ? 0 : 32 - Math.clz32(n - 1);
+  if (1 << k >= store.length) return store;
+  let views = spans.get(store);
+  if (!views) spans.set(store, (views = []));
+  return (views[k] ??= store.subarray(0, 1 << k));
+};
 
 export class RetainedGraphics extends LeanGraphics {
   private positions = new Float32Array(1024);
@@ -256,12 +346,8 @@ export class RetainedGraphics extends LeanGraphics {
   private indexStore = new Uint32Array(1024);
   private vertexCount = 0;
   private indexCount = 0;
-  private ax = 0;
-  private ay = 0;
-  private minX = Infinity;
-  private minY = Infinity;
-  private maxX = -Infinity;
-  private maxY = -Infinity;
+  /** The anchor (x, y), then the bounds drawn (min x, min y, max x, max y): V8 keeps object fields tagged, so doubles set there each draw would allocate. */
+  private readonly box = new Float64Array([0, 0, Infinity, Infinity, -Infinity, -Infinity]);
   private posBuffer = new PIXI.Buffer(new Float32Array(0), false, false);
   private colorBuffer = new PIXI.Buffer(new Uint32Array(0), false, false);
   private anchorBuffer: PIXI.Buffer | null;
@@ -281,8 +367,16 @@ export class RetainedGraphics extends LeanGraphics {
   /** The anchor of what is drawn next (finishing the open path at the old one). */
   at(x: number, y: number) {
     this.finishPoly();
-    this.ax = x;
-    this.ay = y;
+    this.box[0] = x;
+    this.box[1] = y;
+    return this;
+  }
+
+  /** at(shape[0], shape[1]), for a caller that computes the point (a double passed to a call that is not inlined is boxed). */
+  atShape() {
+    this.finishPoly();
+    this.box[0] = this.shape[0];
+    this.box[1] = this.shape[1];
     return this;
   }
 
@@ -293,17 +387,17 @@ export class RetainedGraphics extends LeanGraphics {
 
   override clear() {
     super.clear();
+    this.fillNow?.reset();
+    this.lineNow?.reset();
     this.pathOpen = false;
     this.pathN = 0;
     this.vertexCount = this.indexCount = 0;
-    this.minX = this.minY = Infinity;
-    this.maxX = this.maxY = -Infinity;
+    const box = this.box;
+    (box[2] = box[3] = Infinity), (box[4] = box[5] = -Infinity);
     return this;
   }
 
   /** Shapes handed to drawShape, set again for every draw (drawShape keeps none of them). */
-  private readonly circ = new PIXI.Circle();
-  private readonly elip = new PIXI.Ellipse();
   private readonly rect = new PIXI.Rectangle();
   private readonly rrec = new PIXI.RoundedRectangle();
   /** The open path (Pixi's currentPath, which moveTo and every style change would make anew), flat points. */
@@ -312,14 +406,26 @@ export class RetainedGraphics extends LeanGraphics {
   private pathOpen = false;
   private pathClosed = false;
 
+  /** The fill and line drawn with (Pixi's own, the fill and line getters, are set from them when read). */
+  private readonly fillNow = new Style();
+  private readonly lineNow = new Style();
+
+  override get fill() {
+    return intoFill(this.fillNow, (this as unknown as Internals)._fillStyle);
+  }
+
+  override get line() {
+    return intoLine(this.lineNow, (this as unknown as Internals)._lineStyle);
+  }
+
   /** Starts the key with the shape's type and styles; false when nothing would be drawn. */
   private styled(type: number) {
     const self = this as unknown as Internals;
-    const fill = self._fillStyle, line = self._lineStyle;
-    if (self._holeMode || self._matrix) throw new Error("RetainedGraphics: holes and setMatrix are not supported");
+    const fill = this.fillNow, line = this.lineNow;
+    const m = self._matrix;
+    if (self._holeMode || (m && (m.a !== 1 || m.b !== 0 || m.c !== 0 || m.d !== 1))) throw new Error("RetainedGraphics: holes and setMatrix (but a shift) are not supported");
     if (!fill.visible && !line.visible) return false;
-    if ((fill.visible && (fill.texture !== PIXI.Texture.WHITE || fill.matrix)) || (line.visible && (line.texture !== PIXI.Texture.WHITE || line.matrix || line.native)))
-      throw new Error("RetainedGraphics: untextured, non-native shapes only");
+    if (line.visible && line.native) throw new Error("RetainedGraphics: untextured, non-native shapes only");
     keyN = 0;
     room(16);
     key[keyN++] = type;
@@ -327,10 +433,11 @@ export class RetainedGraphics extends LeanGraphics {
     return true;
   }
 
-  private placeKept(cos: number, sin: number, tx: number, ty: number) {
-    const self = this as unknown as Internals;
-    const line = self._lineStyle;
-    this.place(formFor(self._fillStyle, line), line.visible ? line.width : 0, cos, sin, tx, ty);
+  /** Places the kept form for the key at `motion` (its first four values, as set by the caller). */
+  private placeKept() {
+    const line = this.lineNow;
+    motion[4] = line.visible ? line.n[1] : 0;
+    this.place(formFor(this.fillNow, line));
   }
 
   /** A polygon through flat points p[0, n) (closed unless `close` is false), read now and not kept: a scratch buffer will do. */
@@ -355,7 +462,8 @@ export class RetainedGraphics extends LeanGraphics {
       k[keyN++] = Math.round((cos * dx + sin * dy) * GRID);
       k[keyN++] = Math.round((-sin * dx + cos * dy) * GRID);
     }
-    this.placeKept(cos, sin, tx, ty);
+    (motion[0] = cos), (motion[1] = sin), (motion[2] = tx), (motion[3] = ty);
+    this.placeKept();
     return this;
   }
 
@@ -366,31 +474,29 @@ export class RetainedGraphics extends LeanGraphics {
         return this.polygon(poly.points, poly.points.length, poly.closeStroke);
       }
       case PIXI.SHAPES.CIRC: {
-        const c = shape as PIXI.Circle;
-        if (!this.styled(shape.type)) return this;
-        key[keyN++] = snap(c.radius);
-        this.placeKept(1, 0, c.x, c.y);
-        return this;
+        const c = shape as PIXI.Circle, at = this.shape;
+        (at[0] = c.x), (at[1] = c.y), (at[2] = c.radius);
+        return this.circleAt();
       }
       case PIXI.SHAPES.ELIP: {
-        const e = shape as PIXI.Ellipse;
-        if (!this.styled(shape.type)) return this;
-        (key[keyN++] = snap(e.width)), (key[keyN++] = snap(e.height));
-        this.placeKept(1, 0, e.x, e.y);
-        return this;
+        const e = shape as PIXI.Ellipse, at = this.shape;
+        (at[0] = e.x), (at[1] = e.y), (at[2] = e.width), (at[3] = e.height);
+        return this.ellipseAt();
       }
       case PIXI.SHAPES.RECT: {
         const r = shape as PIXI.Rectangle;
         if (!this.styled(shape.type)) return this;
         (key[keyN++] = snap(r.width)), (key[keyN++] = snap(r.height));
-        this.placeKept(1, 0, r.x, r.y);
+        (motion[0] = 1), (motion[1] = 0), (motion[2] = r.x), (motion[3] = r.y);
+        this.placeKept();
         return this;
       }
       case PIXI.SHAPES.RREC: {
         const r = shape as PIXI.RoundedRectangle;
         if (!this.styled(shape.type)) return this;
         (key[keyN++] = snap(r.width)), (key[keyN++] = snap(r.height)), (key[keyN++] = snap(r.radius));
-        this.placeKept(1, 0, r.x, r.y);
+        (motion[0] = 1), (motion[1] = 0), (motion[2] = r.x), (motion[3] = r.y);
+        this.placeKept();
         return this;
       }
       default:
@@ -399,15 +505,42 @@ export class RetainedGraphics extends LeanGraphics {
   }
 
   override drawCircle(x: number, y: number, radius: number) {
-    const c = this.circ;
-    c.x = x, c.y = y, c.radius = radius;
-    return this.drawShape(c);
+    const at = this.shape;
+    (at[0] = x), (at[1] = y), (at[2] = radius);
+    return this.circleAt();
   }
 
   override drawEllipse(x: number, y: number, width: number, height: number) {
-    const e = this.elip;
-    e.x = x, e.y = y, e.width = width, e.height = height;
-    return this.drawShape(e);
+    const at = this.shape;
+    (at[0] = x), (at[1] = y), (at[2] = width), (at[3] = height);
+    return this.ellipseAt();
+  }
+
+  /**
+   * Where circleAt and ellipseAt draw: x, y, then the radius (or the half width and half height). A
+   * caller computing them writes them here: a double passed to a call that is not inlined is boxed.
+   */
+  readonly shape = new Float64Array(4);
+
+  /** drawCircle at shape[0, 3): x, y, radius. */
+  circleAt() {
+    if (!this.styled(PIXI.SHAPES.CIRC)) return this;
+    const at = this.shape;
+    // snap, written out (a call not inlined returns its double boxed).
+    key[keyN++] = Math.round(at[2] * GRID) / GRID;
+    (motion[0] = 1), (motion[1] = 0), (motion[2] = at[0]), (motion[3] = at[1]);
+    this.placeKept();
+    return this;
+  }
+
+  /** drawEllipse at shape[0, 4): x, y, half width, half height. */
+  ellipseAt() {
+    if (!this.styled(PIXI.SHAPES.ELIP)) return this;
+    const at = this.shape;
+    (key[keyN++] = Math.round(at[2] * GRID) / GRID), (key[keyN++] = Math.round(at[3] * GRID) / GRID);
+    (motion[0] = 1), (motion[1] = 0), (motion[2] = at[0]), (motion[3] = at[1]);
+    this.placeKept();
+    return this;
   }
 
   override drawRect(x: number, y: number, width: number, height: number) {
@@ -503,35 +636,60 @@ export class RetainedGraphics extends LeanGraphics {
   override lineStyle(width: number, color?: PIXI.ColorSource, alpha?: number, alignment?: number, native?: boolean): this;
   override lineStyle(options?: PIXI.ILineStyleOptions): this;
   override lineStyle(options: number | PIXI.ILineStyleOptions | null = null, color: PIXI.ColorSource = 0, alpha?: number, alignment = 0.5, native = false): this {
+    const pen = this.pen;
     if (options !== null && typeof options === "object") {
       if (options.texture || options.matrix) throw new Error("RetainedGraphics: untextured, non-native shapes only");
-      return this.stroke(options.width ?? 0, options.color ?? 0, options.alpha, options.alignment ?? 0.5, options.native ?? false, options.cap ?? PIXI.LINE_CAP.BUTT, options.join ?? PIXI.LINE_JOIN.MITER, options.miterLimit ?? 10);
+      (pen[0] = options.width ?? 0), (pen[1] = options.alpha ?? NaN), (pen[2] = options.alignment ?? 0.5), (pen[3] = options.miterLimit ?? 10);
+      return this.lineOf(options.color ?? 0, options.native ?? false, options.cap ?? PIXI.LINE_CAP.BUTT, options.join ?? PIXI.LINE_JOIN.MITER);
     }
-    return this.stroke(options ?? 0, color, alpha, alignment, native, PIXI.LINE_CAP.BUTT, PIXI.LINE_JOIN.MITER, 10);
+    (pen[0] = options ?? 0), (pen[1] = alpha ?? NaN), (pen[2] = alignment), (pen[3] = 10);
+    return this.lineOf(color, native, PIXI.LINE_CAP.BUTT, PIXI.LINE_JOIN.MITER);
   }
 
   override lineTextureStyle(options?: PIXI.ILineStyleOptions) {
     return this.lineStyle(options);
   }
 
-  private stroke(width: number, color: PIXI.ColorSource, alpha: number | undefined, alignment: number, native: boolean, cap: PIXI.LINE_CAP, join: PIXI.LINE_JOIN, miterLimit: number) {
+  /**
+   * lineStyle({ width, color, alpha, cap, join }) without the options object (a draw a frame makes
+   * thousands). Small enough to be inlined, it hands its numbers on through `pen`: a computed width
+   * passed to a call that is not inlined would be boxed.
+   */
+  stroke(width: number, color: PIXI.ColorSource, alpha = 1, cap = PIXI.LINE_CAP.BUTT, join = PIXI.LINE_JOIN.MITER) {
+    this.pen[0] = width;
+    return this.strokePen(color, alpha, cap, join);
+  }
+
+  /** stroke at the width in pen[0], for a caller that computes widths in a hot loop (it would box each one passed). */
+  strokePen(color: PIXI.ColorSource, alpha = 1, cap = PIXI.LINE_CAP.BUTT, join = PIXI.LINE_JOIN.MITER) {
+    const pen = this.pen;
+    (pen[1] = alpha), (pen[2] = 0.5), (pen[3] = 10);
+    return this.lineOf(color, false, cap, join);
+  }
+
+  /** The line being set: width, alpha (NaN: the colour's own), alignment, miter limit. */
+  readonly pen = new Float64Array(4);
+
+  private lineOf(color: PIXI.ColorSource, native: boolean, cap: PIXI.LINE_CAP, join: PIXI.LINE_JOIN) {
+    const pen = this.pen;
     let c: number;
-    if (isRgb(color)) (c = color), (alpha ??= 1);
-    else {
+    if (isRgb(color)) {
+      c = color;
+      if (pen[1] !== pen[1]) pen[1] = 1;
+    } else {
       const temp = PIXI.Color.shared.setValue(color);
       c = temp.toNumber();
-      alpha ??= temp.alpha;
+      if (pen[1] !== pen[1]) pen[1] = temp.alpha;
     }
     if (this.pathOpen) this.startPoly();
-    const l = (this as unknown as Internals)._lineStyle;
-    if (!(width > 0 && alpha > 0)) {
+    const l = this.lineNow;
+    if (!(pen[0] > 0 && pen[1] > 0)) {
       l.reset();
       return this;
     }
     l.visible = true;
-    l.width = width, l.color = c, l.alpha = alpha, l.alignment = alignment, l.native = native;
-    l.cap = cap, l.join = join, l.miterLimit = miterLimit;
-    l.texture = PIXI.Texture.WHITE, (l.matrix = null as unknown as PIXI.Matrix);
+    l.set(pen);
+    l.color = c, l.native = native, l.cap = cap, l.join = join;
     return this;
   }
 
@@ -544,16 +702,32 @@ export class RetainedGraphics extends LeanGraphics {
       alpha ??= temp.alpha;
     }
     if (this.pathOpen) this.startPoly();
-    const f = (this as unknown as Internals)._fillStyle;
+    const f = this.fillNow;
     if (!(alpha > 0)) {
       f.reset();
       return this;
     }
     f.visible = true;
     f.color = c, f.alpha = alpha;
-    f.texture = PIXI.Texture.WHITE, (f.matrix = null as unknown as PIXI.Matrix);
     return this;
   }
+
+  /** beginFill in a plain rgb `color` at the alpha in fillPen[0], for a caller that computes the alpha (a double passed to a call that is not inlined is boxed). */
+  beginFillPen(color: number) {
+    const alpha = this.fillPen[0];
+    if (this.pathOpen) this.startPoly();
+    const f = this.fillNow;
+    if (!(alpha > 0)) {
+      f.reset();
+      return this;
+    }
+    f.visible = true;
+    (f.color = color), (f.n[0] = alpha);
+    return this;
+  }
+
+  /** The fill being set by beginFillPen: its alpha. */
+  readonly fillPen = new Float64Array(1);
 
   override beginTextureFill(options?: PIXI.IFillStyleOptions) {
     if (options?.texture && options.texture !== PIXI.Texture.WHITE) throw new Error("RetainedGraphics: untextured, non-native shapes only");
@@ -563,11 +737,15 @@ export class RetainedGraphics extends LeanGraphics {
 
   override endFill() {
     this.finishPoly();
-    (this as unknown as Internals)._fillStyle.reset();
+    this.fillNow.reset();
     return this;
   }
 
-  private place(form: Form, width: number, cos: number, sin: number, tx: number, ty: number) {
+  /** Puts a kept form's triangles at `motion` (turn, offset, line width). */
+  private place(form: Form) {
+    // A shift set with setMatrix (ChunkScene.anchor: world px about a near origin) moves what is placed, and its anchor.
+    const shift = (this as unknown as Internals)._matrix, sx = shift ? shift.tx : 0, sy = shift ? shift.ty : 0;
+    const cos = motion[0], sin = motion[1], tx = motion[2] + sx, ty = motion[3] + sy, width = motion[4];
     const n = form.points.length / 2;
     if (!n) return;
     const base = this.vertexCount, need = base + n, needIdx = this.indexCount + form.indices.length;
@@ -591,7 +769,8 @@ export class RetainedGraphics extends LeanGraphics {
       this.indexStore = idx;
     }
     const src = form.points, per = form.perWidth, dw = width - form.width, pos = this.positions, an = this.anchors;
-    let minX = this.minX, minY = this.minY, maxX = this.maxX, maxY = this.maxY;
+    const box = this.box, ax = box[0] + sx, ay = box[1] + sy;
+    let minX = box[2], minY = box[3], maxX = box[4], maxY = box[5];
     for (let i = 0, o = base * 2; i < src.length; i += 2, o += 2) {
       let x = src[i], y = src[i + 1];
       if (per) (x += per[i] * dw), (y += per[i + 1] * dw);
@@ -602,9 +781,9 @@ export class RetainedGraphics extends LeanGraphics {
       if (X > maxX) maxX = X;
       if (Y < minY) minY = Y;
       if (Y > maxY) maxY = Y;
-      if (an) (an[o] = this.ax), (an[o + 1] = this.ay);
+      if (an) (an[o] = ax), (an[o + 1] = ay);
     }
-    this.minX = minX, this.minY = minY, this.maxX = maxX, this.maxY = maxY;
+    (box[2] = minX), (box[3] = minY), (box[4] = maxX), (box[5] = maxY);
     this.colorStore.set(form.colors, base);
     const idx = this.indexStore, fi = form.indices;
     for (let i = 0, o = this.indexCount; i < fi.length; i++, o++) idx[o] = fi[i] + base;
@@ -615,10 +794,10 @@ export class RetainedGraphics extends LeanGraphics {
   override _render(renderer: PIXI.Renderer) {
     this.finishPoly();
     if (!this.indexCount) return;
-    this.posBuffer.update(this.positions.subarray(0, this.vertexCount * 2));
-    this.colorBuffer.update(this.colorStore.subarray(0, this.vertexCount));
-    if (this.anchorBuffer && this.anchors) this.anchorBuffer.update(this.anchors.subarray(0, this.vertexCount * 2));
-    this.indexBuffer.update(this.indexStore.subarray(0, this.indexCount));
+    this.posBuffer.update(span(this.positions, this.vertexCount * 2));
+    this.colorBuffer.update(span(this.colorStore, this.vertexCount));
+    if (this.anchorBuffer && this.anchors) this.anchorBuffer.update(span(this.anchors, this.vertexCount * 2));
+    this.indexBuffer.update(span(this.indexStore, this.indexCount));
     renderer.batch.flush();
     program ??= PIXI.Program.from(vertex, fragment, "yage-retained-graphics");
     this.shader ??= new PIXI.Shader(program, { tint: new Float32Array([1, 1, 1, 1]) });
@@ -633,7 +812,7 @@ export class RetainedGraphics extends LeanGraphics {
 
   override _calculateBounds() {
     this.finishPoly();
-    if (this.vertexCount) (this as unknown as Internals)._bounds.addFrame(this.transform, this.minX, this.minY, this.maxX, this.maxY);
+    if (this.vertexCount) (this as unknown as Internals)._bounds.addFrame(this.transform, this.box[2], this.box[3], this.box[4], this.box[5]);
   }
 
   /** The drawn triangles since the last clear: positions, packed colours, indices (views, valid until the next draw). */

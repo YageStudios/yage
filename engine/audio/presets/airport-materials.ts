@@ -27,8 +27,9 @@ export function punch(v: Voice, t: number, o: PunchOptions = {}): void {
   v.noise(t, { color: 'brown', type: 'bp', freq: 180, Q: 0.65, dur: dur * 0.6,
     peak: peak * 0.85, attack: 0.001, pan: o.pan });
 }
+const HARD: readonly MaterialVoice[] = ['bronze', 'glass', 'tine', 'wire'];
 export function hit(v: Voice, t: number, f: number, dur: number, peak = 0.35, material: MaterialVoice = 'wood', pan = 0, modes?: readonly number[]): void {
-  const hard = ['bronze', 'glass', 'tine', 'wire'].includes(material);
+  const hard = HARD.includes(material);
   const contact = dur <= 0.25 || material === 'wood' || material === 'stone' || material === 'ceramic';
   if (!contact) {
     v.resonate(t, { f, dur, peak: peak * 0.8, material, pan, modes,

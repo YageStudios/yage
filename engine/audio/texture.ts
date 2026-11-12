@@ -1,5 +1,5 @@
 /** Breath, reed, vocal and friction sources. All graphs are voice-owned and seeded. */
-import { clamp, finite, nonnegative, positive } from './dsp';
+import { clamp, curveFor, finite, nonnegative, positive } from './dsp';
 import { hz } from './notes';
 import type { Voice } from './voice';
 import type { FormantOptions, SurfaceOptions } from './types';
@@ -55,14 +55,14 @@ export function formant(v: Voice, t0: number, o: FormantOptions): number {
   const t=onset(v,t0);
   freqs.forEach((f,i)=>i?osc.frequency.exponentialRampToValueAtTime(f,t+dur*i/(freqs.length-1)):osc.frequency.setValueAtTime(f,t));
   bands.forEach((b,i)=>{filters[i].frequency.setValueAtTime(clamp(b.freq*v.brightness,60,ctx.sampleRate*.43),t);filters[i].frequency.exponentialRampToValueAtTime(clamp((b.end??b.freq)*v.brightness,60,ctx.sampleRate*.43),t+dur*.88);});
-  const curve=new Float32Array(512), phase=v.random(0,Math.PI*2);
+  const curve=curveFor(dur), phase=v.random(0,Math.PI*2);
   for(let i=0;i<curve.length;i++){
     const x=i/(curve.length-1)*dur;
     const edge=Math.sin(Math.min(1,x/a)*Math.PI/2)**1.2 * Math.sin(Math.min(1,(dur-x)/r)*Math.PI/2)**2;
     const pressure=(.88+.12*Math.sin(Math.PI*x/dur))*(1-rough*.5+rough*.5*Math.sin(2*Math.PI*flutter*x+phase));
     curve[i]=peak*edge*pressure;
   }
-  curve[0]=0;curve[511]=0;env.gain.setValueCurveAtTime(curve,t,dur);
+  curve[0]=0;curve[curve.length-1]=0;env.gain.setValueCurveAtTime(curve,t,dur);
   sum.connect(hp);hp.connect(lp);lp.connect(env);env.connect(pan);pan.connect(v.dest);
   v.own(osc,...nodes);
   if(vibrato){const lfo=ctx.createOscillator(), depth=ctx.createGain();lfo.frequency.value=rate;depth.gain.value=freqs[0]*vibrato;lfo.connect(depth);depth.connect(osc.frequency);v.own(lfo,depth);lfo.start(t);lfo.stop(t+dur+.006);}

@@ -126,7 +126,7 @@ describe("lean world", () => {
     });
     const inputs = Object.keys(result.metafile!.inputs).map((p) => p.replaceAll("\\", "/"));
     const engine = inputs.filter((p) => p.includes("engine/")).map((p) => p.slice(p.indexOf("engine/"))).sort();
-    expect(engine.every((p) => p.startsWith("engine/world/") || p.startsWith("engine/entity/definitions/") || p === "engine/constants/enums.ts")).toBe(true);
+    expect(engine.every((p) => p.startsWith("engine/world/") || p.startsWith("engine/entity/definitions/") || p === "engine/constants/enums.ts" || p === "engine/utils/empty.ts")).toBe(true);
     expect(engine).toContain("engine/world/lean.ts");
     const packages = new Set(inputs.filter((p) => p.includes("node_modules/")).map((p) => p.split("node_modules/").pop()!.split("/")[0]));
     for (const heavy of ["pixi.js", "@pixi", "@dimforge", "peerjs", "socket.io-client", "toastify-js"]) expect(packages.has(heavy)).toBe(false);

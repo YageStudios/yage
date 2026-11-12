@@ -11,6 +11,7 @@
  * past `maxQueuedBytes` (a link that can't keep up even without snapshots) closes the link.
  */
 import { replaceableKey } from "./protocol";
+import { empty } from "yage/utils/empty";
 
 export interface ChunkTransport {
   /**
@@ -102,7 +103,7 @@ export const backpressure = (link: { write(bytes: Uint8Array): void; open(): boo
       head++;
     }
     if (head === queue.length) {
-      queue.length = 0;
+      empty(queue);
       head = 0;
     } else if (head > 1024 && head * 2 > queue.length) {
       queue.splice(0, head);

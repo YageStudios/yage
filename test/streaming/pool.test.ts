@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { ChunkHost } from "yage/streaming/host";
 import { ChunkPool } from "yage/streaming/pool";
-import { Tier, type Snapshot } from "yage/streaming/protocol";
+import { copySnapshot, Tier, type Snapshot } from "yage/streaming/protocol";
 import { memoryTransportPair } from "yage/streaming/transport";
 import { SIZE, testModule, TestGid, TestPos, type Walker } from "./fixture";
 
@@ -40,7 +40,7 @@ describe("ChunkPool", () => {
     const { pool, hosts, tick } = setup({ "0,0": [{ x: 10, y: 10, gid: 1 }], "1,0": [{ x: 10, y: 10, gid: 2 }] });
     const ready: string[] = [];
     const snapshots: Snapshot[] = [];
-    pool.on({ ready: (c) => ready.push(`${c.cx},${c.cy}`), snapshot: (s) => snapshots.push(s) });
+    pool.on({ ready: (c) => ready.push(`${c.cx},${c.cy}`), snapshot: (s) => snapshots.push(copySnapshot(s, null)) });
     pool.generate(0, 0, 1);
     pool.generate(1, 0, 1);
     await flush();

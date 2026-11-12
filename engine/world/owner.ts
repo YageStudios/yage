@@ -13,6 +13,7 @@
  */
 import { Component, defaultValue, entityExists, hasComponent, removeEntity, Schema, type, type Constructor, type World } from "minecs";
 import { entitiesWith } from "./single";
+import { empty } from "yage/utils/empty";
 
 @Component("OwnedBy")
 export class OwnedBy extends Schema {
@@ -28,13 +29,15 @@ export const ownerOf = (world: World, eid: number): number =>
 
 /** The nearest owner up `eid`'s chain (its owner, its owner's owner…) that holds `schema`, or -1. */
 export const findOwnerWith = (world: World, eid: number, schema: Constructor<Schema> | typeof Schema): number => {
-  const seen = new Set<number>();
-  for (let at = ownerOf(world, eid); at >= 0 && !seen.has(at); at = ownerOf(world, at)) {
-    seen.add(at);
+  // The owners passed, to stop on a cycle: chains are a few long, so a reused list beats a Set per call.
+  const seen = empty(SEEN);
+  for (let at = ownerOf(world, eid); at >= 0 && seen.indexOf(at) < 0; at = ownerOf(world, at)) {
+    seen.push(at);
     if (hasComponent(world, schema as any, at)) return at;
   }
   return -1;
 };
+const SEEN: number[] = [];
 
 /** `schema`'s data on the nearest owner of `eid` holding it. Throws when no owner up the chain does. */
 export const ownedBy = <T extends Schema>(world: World, eid: number, schema: Constructor<T>): T => {

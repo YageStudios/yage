@@ -58,6 +58,12 @@ function envelope(param: AudioParam, t: number, dur: number, o: { a?: number; at
 }
 
 /** One playback instance. Every primitive owns and releases its entire graph. */
+/** A source Voice.own scheduled: its voice and the nodes that go with it, until it ends. */
+type Owned = AudioScheduledSourceNode & { _voice?: Voice; _owned?: AudioNode[] };
+function ended(this: AudioScheduledSourceNode) {
+  (this as Owned)._voice?._ended(this as Owned);
+}
+
 export class Voice {
   engine: GameAudio;
   ctx: AudioContext | OfflineAudioContext;
@@ -273,11 +279,22 @@ export class Voice {
   }
   /** Track a custom graph too; onended releases nodes while loops keep playing. */
   own(source: AudioScheduledSourceNode, ...nodes: AudioNode[]): void {
-    this._sources.add(source); this._nodes.add(source); nodes.forEach(n => this._nodes.add(n));
-    source.onended = () => {
-      this._sources.delete(source);
-      for (const n of [source, ...nodes]) { try { n.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ } this._nodes.delete(n); }
-    };
+    this._sources.add(source); this._nodes.add(source);
+    for (let i = 0; i < nodes.length; i++) this._nodes.add(nodes[i]);
+    // One handler for every source (a sound starts many): the source carries its voice and nodes.
+    const owned = source as Owned; owned._voice = this; owned._owned = nodes; source.onended = ended;
+  }
+  /** `source` has ended: it and the nodes it was owned with are disconnected and let go. */
+  _ended(source: Owned): void {
+    this._sources.delete(source);
+    const nodes = source._owned!;
+    source._voice = source._owned = undefined;
+    this._drop(source);
+    for (let i = 0; i < nodes.length; i++) this._drop(nodes[i]);
+  }
+  private _drop(n: AudioNode): void {
+    try { n.disconnect(); } catch { /* Cleanup also runs after nodes have ended or disconnected. */ }
+    this._nodes.delete(n);
   }
   /** Control-rate callback on the engine scheduler; cancelled when the voice stops. */
   later(fn: () => void, ms: number): Timer {
@@ -309,7 +326,7 @@ export class Voice {
     const curve = o.curve?.map(f => clamp(hz(f) * this.pitch, 1, nyquist));
     if (o.curve && o.curve.length < 2) throw new RangeError("bleep-bloop: curve needs at least two frequencies");
     const osc = ctx.createOscillator(); osc.type = o.type ?? "sine"; osc.detune.value = finite(o.detune ?? 0, "detune");
-    if (curve) osc.frequency.setValueCurveAtTime(Float32Array.from(curve), t, dur);
+    if (curve) osc.frequency.setValueCurveAtTime(curve, t, dur);
     else frequency(osc.frequency, path, t, this.pitch, nyquist);
     const g = ctx.createGain(); envelope(g.gain, t, dur, o, 0.5);
     const filters = this.filter(osc, o.filter, t, dur, glide);

@@ -28,6 +28,7 @@ import { withinFrame } from "../game/FrameBudget";
 import { depthMesh, SILHOUETTES } from "./statics";
 import type { Rect } from "./vector";
 import { chunkKey, chunkX, chunkY } from "./coord";
+import { empty } from "yage/utils/empty";
 
 export type FarBakeOptions = {
   /** Zoom (screen px per world unit) under which chunks show their pictures. */
@@ -275,7 +276,7 @@ export class FarBake {
     }
     this.evict(near, x0, x1, y0, y1);
     const wanted = this.wanted;
-    wanted.length = 0;
+    empty(wanted);
     // A ring past the view too: a chunk's instances overhang it (a tall building rises up the
     // screen into the next), and left as they are they would stack out of order with the pictures.
     for (let y = y0 - 1; y <= y1 + 1; y++) {

@@ -136,3 +136,37 @@ test("anchors follow at(), and a clear starts an empty frame", () => {
   expect(() => g.beginTextureFill({ texture: PIXI.Texture.EMPTY }).drawRect(0, 0, 1, 1)).toThrow();
   g.destroy();
 });
+
+test("a shift set with setMatrix (ChunkScene.anchor's) moves what is drawn after it, exact far from 0,0; any other matrix throws", () => {
+  const far = 3e8, near = new RetainedGraphics(), shifted = new RetainedGraphics();
+  near.beginFill(0x336699).drawPolygon([10, 0, 30, 5, 20, 25]).endFill();
+  shifted.setMatrix(new PIXI.Matrix(1, 0, 0, 1, -far, -far));
+  shifted.beginFill(0x336699).drawPolygon([far + 10, far, far + 30, far + 5, far + 20, far + 25]).endFill();
+  expect(Array.from(shifted.triangles().positions)).toEqual(Array.from(near.triangles().positions));
+  const turned = new RetainedGraphics().setMatrix(new PIXI.Matrix(0, 1, -1, 0, 0, 0));
+  expect(() => turned.beginFill(0).drawCircle(0, 0, 4)).toThrow(/setMatrix/);
+});
+
+test("circleAt and ellipseAt (their numbers in `shape`) draw what drawCircle, drawEllipse and drawShape do", () => {
+  const draw = (g: RetainedGraphics, way: number) => {
+    g.lineStyle(0.4, 0x222222).beginFill(0x8a6b4f, 0.8);
+    if (way === 0) g.drawCircle(3.3, -2.1, 1.7).drawEllipse(-4.2, 6.5, 3.1, 1.2);
+    else if (way === 1) g.drawShape(new PIXI.Circle(3.3, -2.1, 1.7)).drawShape(new PIXI.Ellipse(-4.2, 6.5, 3.1, 1.2));
+    else {
+      const at = g.shape;
+      (at[0] = 3.3), (at[1] = -2.1), (at[2] = 1.7);
+      g.circleAt();
+      (at[0] = -4.2), (at[1] = 6.5), (at[2] = 3.1), (at[3] = 1.2);
+      g.ellipseAt();
+    }
+    g.endFill();
+    return g.triangles();
+  };
+  const [a, b, c] = [0, 1, 2].map((way) => draw(new RetainedGraphics(), way));
+  expect(a.positions.length).toBeGreaterThan(50);
+  for (const t of [b, c]) {
+    expect(Array.from(t.positions)).toEqual(Array.from(a.positions));
+    expect(Array.from(t.indices)).toEqual(Array.from(a.indices));
+    expect(Array.from(t.colors)).toEqual(Array.from(a.colors));
+  }
+});

@@ -29,7 +29,7 @@ import * as PIXI from "pixi.js";
 import { withinFrame } from "../game/FrameBudget";
 import type { FarBake } from "./far";
 import type { ShadowPass } from "./shadow-pass";
-import { rotatedBounds, toLocal, type Point, type Rect, type VectorMesh } from "./vector";
+import { rotatedBounds, type Point, type Rect, type VectorMesh } from "./vector";
 import { footprintContains, footprintCovers, footprintIsRectangle, footprintSlabs, type StaticFootprint } from "./polygon-depth";
 
 /** A Pixi geometry with `aVertexPosition` plus one attribute per mesh attribute (`uv` → `aUv`). */
@@ -638,8 +638,44 @@ export const behind = (a: StaticSpec, b: StaticSpec): boolean | null => {
 /** Squared distance from a bounds' centre to a point. */
 const distance = (b: Rect, x: number, y: number) => ((b.minX + b.maxX) / 2 - x) ** 2 + ((b.minY + b.maxY) / 2 - y) ** 2;
 const CELL = 512;
-/** A lookup cell's exact key: ±2²⁰ cells a side (a whole Earth of 512 px cells at 16 px a metre). */
-const cellKey = (i: number, j: number) => (i + 1048576) * 2097152 + (j + 1048576);
+
+/** A listed instance as the cull keeps it: the stamp of the last cull that looked at it (`GONE` once released). */
+type Looked = StaticInstance & { looked: number };
+const GONE = -1;
+
+/** Empties `list` keeping its backing store (`length = 0` lets it go, and the next push makes another). */
+const empty = (list: unknown[]) => {
+  while (list.length) list.pop();
+};
+
+/**
+ * at/covering's local points (vector.toLocal, written in place): read before the next call. Their
+ * own class, not `{ x, y }` literals: a literal shares its shape with every point anywhere, whose
+ * fields may hold anything, and then each write would box a fresh number.
+ */
+class LocalPoint {
+  x = NaN;
+  y = NaN;
+}
+const LOCAL_A = new LocalPoint();
+const LOCAL_E = new LocalPoint();
+/** Whether `item`'s local rectangle (its footprint, when measured) holds the world point (`at`). */
+const contains = (item: StaticInstance, x: number, y: number) => {
+  const b = item.bounds;
+  if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) return false;
+  const s = item.spec;
+  const p = localInto(LOCAL_A, s.x, s.y, s.angle, x, y);
+  return p.x >= 0 && p.y >= 0 && p.x <= s.w && p.y <= s.h && (!s.footprint || footprintContains(s.footprint, p));
+};
+const localInto = (out: LocalPoint, x: number, y: number, angle: number, px: number, py: number) => {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const dx = px - x;
+  const dy = py - y;
+  out.x = dx * c + dy * s;
+  out.y = -dx * s + dy * c;
+  return out;
+};
 
 /** The instances of a scene; see ChunkScene.setStatics. */
 /** The least a waiting cull asks the frame's floor for: any room at all builds the nearest item. */
@@ -658,8 +694,17 @@ const AHEAD_LEAD_FRAMES = 30;
 
 export class StaticSet {
   readonly items = new Map<string | number, StaticInstance>();
-  /** Each lookup cell's instances (those whose bounds reach it), so `at` looks only near the point. */
-  private readonly cells = new Map<number, StaticInstance[]>();
+  /**
+   * Each lookup cell's instances (those whose bounds reach it), so `at` looks only near the point:
+   * by row, then column (small whole-number keys; one key for both would be a boxed number per lookup).
+   */
+  private readonly cells = new Map<number, Map<number, StaticInstance[]>>();
+  /** How many cells hold instances. */
+  private cellCount = 0;
+
+  private cell(i: number, j: number) {
+    return this.cells.get(j)?.get(i);
+  }
   /** Each chunk's listed instances, so relisting or dropping a chunk touches only its own. */
   private readonly byChunk = new Map<number, Set<StaticInstance>>();
   private tint = 0xffffff;
@@ -704,10 +749,20 @@ export class StaticSet {
   private readonly seen: StaticInstance[] = [];
   /** Unbuilt instances in the build-ahead margin (lazy, budgeted only), found again when the margin's cells change or more are listed. */
   private ahead: StaticInstance[] = [];
-  private aheadCells = "";
+  /** The build-ahead margin's cells at the last search (x0, x1, y0, y1). */
+  private readonly aheadCells = new Float64Array(4);
   private aheadStale = true;
-  /** The view's centre at the last cull, for the direction it travels. */
-  private lastCentre: [number, number] | null = null;
+  /** The unbuilt in the margin this cull (reused). */
+  private readonly aheadNow: StaticInstance[] = [];
+  /** Where the cull's builds sort from (`nearer`), and its sort and builds, bound once. */
+  private readonly sortFrom = new Float64Array(2);
+  private readonly nearer = (a: StaticInstance, b: StaticInstance) => distance(a.bounds, this.sortFrom[0], this.sortFrom[1]) - distance(b.bounds, this.sortFrom[0], this.sortFrom[1]);
+  private readonly buildSeen = (budget: number) => this.buildEach(this.seen, budget);
+  private readonly buildInView = (budget: number) => this.buildEach(this.seen, Math.max(budget, this.buildBudget, MIN_STEP_MS));
+  private readonly buildAhead = (budget: number) => this.buildEach(this.aheadNow, budget, false);
+  /** The view's centre at the last cull, for the direction it travels (`hasCentre`: there was one). */
+  private readonly lastCentre = new Float64Array(2);
+  private hasCentre = false;
 
   /** Far-off chunks' pictures (ChunkScene's `farBake`): told of every instance and change (but `detail` ones), and hiding the instances it draws. */
   far: FarBake | null = null;
@@ -794,10 +849,10 @@ export class StaticSet {
           this.overRoot.sortableChildren = true;
           if (this.shadow) this.shadow.tops.sortableChildren = true;
         }
-        item = { spec, under, over, heights, tops, occluder: null, bounds: boundsOf(spec), holders: new Set() };
+        item = { spec, under, over, heights, tops, occluder: null, bounds: boundsOf(spec), holders: new Set(), looked: 0 } as Looked;
         this.items.set(spec.id, item);
         this.index(item, true);
-        this.fresh.add(item);
+        this.fresh[this.freshCount++] = item as Looked;
         if (!spec.detail) this.far?.add(item);
         if (this.lazy) {
           const order = this.nextOrder++;
@@ -828,7 +883,7 @@ export class StaticSet {
     const stacked = [...this.items.values()].filter((item) => item.spec.z !== undefined);
     const after = new Map<StaticInstance, StaticInstance[]>(stacked.map((item) => [item, []]));
     const waits = new Map<StaticInstance, number>(stacked.map((item) => [item, 0]));
-    for (const [key, cell] of this.cells) {
+    for (const [row, cells] of this.cells) for (const [column, cell] of cells) {
       for (let i = 0; i < cell.length; i++) {
         const a = cell[i];
         if (a.spec.z === undefined) continue;
@@ -839,7 +894,7 @@ export class StaticSet {
           const bb = b.bounds;
           if (ab.maxX < bb.minX || bb.maxX < ab.minX || ab.maxY < bb.minY || bb.maxY < ab.minY) continue;
           // Met once: in the cell holding their bounds' overlap's top-left.
-          if (cellKey(Math.floor(Math.max(ab.minX, bb.minX) / CELL), Math.floor(Math.max(ab.minY, bb.minY) / CELL)) !== key) continue;
+          if (Math.floor(Math.max(ab.minX, bb.minX) / CELL) !== column || Math.floor(Math.max(ab.minY, bb.minY) / CELL) !== row) continue;
           const order = behind(a.spec, b.spec);
           if (order === null) continue;
           const [first, then] = order ? [a, b] : [b, a];
@@ -926,8 +981,8 @@ export class StaticSet {
     this.items.delete(item.spec.id);
     this.index(item, false);
     this.unbuilt.delete(item);
-    this.lookedAt.delete(item);
-    this.fresh.delete(item);
+    // Left in the cull's lists until they turn over: marked gone, they are passed by.
+    (item as Looked).looked = GONE;
   }
 
   /** Adds `item` to (or takes it from) every lookup cell its bounds reach. */
@@ -935,60 +990,79 @@ export class StaticSet {
     const b = item.bounds;
     for (let j = Math.floor(b.minY / CELL); j <= Math.floor(b.maxY / CELL); j++) {
       for (let i = Math.floor(b.minX / CELL); i <= Math.floor(b.maxX / CELL); i++) {
-        const key = cellKey(i, j);
-        const cell = this.cells.get(key);
+        let row = this.cells.get(j);
+        const cell = row?.get(i);
         if (add) {
           if (cell) cell.push(item);
-          else this.cells.set(key, [item]);
+          else {
+            if (!row) this.cells.set(j, (row = new Map()));
+            row.set(i, [item]);
+            this.cellCount++;
+          }
         } else if (cell) {
           cell.splice(cell.indexOf(item), 1);
-          if (!cell.length) this.cells.delete(key);
+          if (!cell.length) {
+            row!.delete(i);
+            if (!row!.size) this.cells.delete(j);
+            this.cellCount--;
+          }
         }
       }
     }
   }
 
-  /** Instances whose local rectangle contains the world point. */
-  at(x: number, y: number) {
-    const hits: StaticInstance[] = [];
-    for (const item of this.cells.get(cellKey(Math.floor(x / CELL), Math.floor(y / CELL))) ?? []) {
-      const b = item.bounds;
-      if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
-      const s = item.spec;
-      const p = toLocal(s.x, s.y, s.angle, x, y);
-      if (p.x >= 0 && p.y >= 0 && p.x <= s.w && p.y <= s.h && (!s.footprint || footprintContains(s.footprint, p))) hits.push(item);
-    }
+  /**
+   * Instances whose local rectangle contains the world point. With `out`, it is cleared, filled and
+   * returned (a caller asking every frame passes its own scratch and nothing is made).
+   */
+  at(x: number, y: number, out?: StaticInstance[]) {
+    const hits = out ?? [];
+    empty(hits);
+    const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
+    if (!cell) return hits;
+    for (let i = 0; i < cell.length; i++) if (contains(cell[i], x, y)) hits.push(cell[i]);
     return hits;
   }
 
   /**
    * Instances whose over part covers the world point on screen: its rectangle, or the walls and
-   * roof standing `rise` up the screen from it (someone there is behind them).
+   * roof standing `rise` up the screen from it (someone there is behind them). `out` as for `at`.
    */
-  covering(x: number, y: number) {
-    const hits: StaticInstance[] = [];
-    for (const item of this.cells.get(cellKey(Math.floor(x / CELL), Math.floor(y / CELL))) ?? []) {
+  covering(x: number, y: number, out?: StaticInstance[]) {
+    const hits = out ?? [];
+    empty(hits);
+    const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
+    if (!cell) return hits;
+    for (let i = 0; i < cell.length; i++) {
+      const item = cell[i];
       const b = item.bounds;
       if (x < b.minX || x > b.maxX || y < b.minY || y > b.maxY) continue;
       // The screen-down segment from the point, `rise` long, against the rectangle (in its frame).
       const s = item.spec;
-      const a = toLocal(s.x, s.y, s.angle, x, y);
-      const e = toLocal(s.x, s.y, s.angle, x, y + (s.rise ?? 0));
+      const a = localInto(LOCAL_A, s.x, s.y, s.angle, x, y);
+      const e = localInto(LOCAL_E, s.x, s.y, s.angle, x, y + (s.rise ?? 0));
       if (s.footprint) {
         if (footprintCovers(s.footprint, a, e)) hits.push(item);
         continue;
       }
+      // Clipped against x in [0, w], then y in [0, h] (the two slabs written out: no per-call pairs).
       let t0 = 0;
       let t1 = 1;
-      for (const [p, d, lo, hi] of [
-        [a.x, e.x - a.x, 0, s.w],
-        [a.y, e.y - a.y, 0, s.h],
-      ]) {
-        if (Math.abs(d) < 1e-9) {
-          if (p < lo || p > hi) t1 = -1;
-          continue;
-        }
-        const [u, v] = [(lo - p) / d, (hi - p) / d];
+      const dx = e.x - a.x;
+      if (Math.abs(dx) < 1e-9) {
+        if (a.x < 0 || a.x > s.w) t1 = -1;
+      } else {
+        const u = (0 - a.x) / dx;
+        const v = (s.w - a.x) / dx;
+        t0 = Math.max(t0, Math.min(u, v));
+        t1 = Math.min(t1, Math.max(u, v));
+      }
+      const dy = e.y - a.y;
+      if (Math.abs(dy) < 1e-9) {
+        if (a.y < 0 || a.y > s.h) t1 = -1;
+      } else {
+        const u = (0 - a.y) / dy;
+        const v = (s.h - a.y) / dy;
         t0 = Math.max(t0, Math.min(u, v));
         t1 = Math.min(t1, Math.max(u, v));
       }
@@ -999,14 +1073,36 @@ export class StaticSet {
 
   /** Whether a roof hides the world point: a shown, unfaded over part over it. */
   roofed(x: number, y: number) {
-    return this.at(x, y).some((it) => it.over.visible && it.over.alpha > 0.6 && it.over.children.length > 0);
+    const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
+    if (!cell) return false;
+    for (let i = 0; i < cell.length; i++) {
+      const it = cell[i];
+      if (it.over.visible && it.over.alpha > 0.6 && it.over.children.length > 0 && contains(it, x, y)) return true;
+    }
+    return false;
   }
 
-  /** The instances the last cull looked at, and the set the next fills (swapped each cull). */
-  private lookedAt = new Set<StaticInstance>();
-  private looking = new Set<StaticInstance>();
+  /**
+   * The instances the last cull looked at, and the list the next fills (swapped each cull; slots past
+   * the count are emptied as a cull turns them over). An instance looked at by this cull carries its
+   * stamp (`Looked`).
+   */
+  private lookedAt: (Looked | null)[] = [];
+  private lookedCount = 0;
+  private looking: (Looked | null)[] = [];
+  private lookingCount = 0;
+  private stamp = 0;
   /** Instances made since the last cull: it looks at them wherever they are (one built at once shows until hidden). */
-  private readonly fresh = new Set<StaticInstance>();
+  private readonly fresh: (Looked | null)[] = [];
+  private freshCount = 0;
+  /** Puts every instance in the looking list (a view wider than the cells held). */
+  private readonly lookEvery = (item: StaticInstance) => this.look(item as Looked);
+
+  private look(item: Looked) {
+    if (item.looked === this.stamp) return;
+    item.looked = this.stamp;
+    this.looking[this.lookingCount++] = item;
+  }
 
   /** Hides an instance the view has left, as a cull that looked at it would. */
   private hide(item: StaticInstance) {
@@ -1028,19 +1124,35 @@ export class StaticSet {
     // looks at every instance instead.
     const x0 = Math.floor((view.minX - CAST_REACH) / CELL), x1 = Math.floor((view.maxX + CAST_REACH) / CELL);
     const y0 = Math.floor((view.minY - CAST_REACH) / CELL), y1 = Math.floor((view.maxY + CAST_REACH) / CELL);
-    let near: Iterable<StaticInstance> = this.items.values();
-    const looked = this.looking;
-    looked.clear();
-    if ((x1 - x0 + 1) * (y1 - y0 + 1) <= this.cells.size) {
-      for (let j = y0; j <= y1; j++) for (let i = x0; i <= x1; i++) for (const item of this.cells.get(cellKey(i, j)) ?? []) looked.add(item);
-      near = looked;
-    } else for (const item of this.items.values()) looked.add(item);
-    for (const item of this.lookedAt) if (!looked.has(item)) this.hide(item);
-    for (const item of this.fresh) if (!looked.has(item)) this.hide(item);
-    this.fresh.clear();
-    this.looking = this.lookedAt;
+    const stamp = ++this.stamp;
+    this.lookingCount = 0;
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) <= this.cellCount) {
+      for (let j = y0; j <= y1; j++)
+        for (let i = x0; i <= x1; i++) {
+          const cell = this.cell(i, j);
+          if (cell) for (let k = 0; k < cell.length; k++) this.look(cell[k] as Looked);
+        }
+    } else this.items.forEach(this.lookEvery);
+    const looked = this.looking, count = this.lookingCount;
+    const last = this.lookedAt;
+    for (let i = 0; i < this.lookedCount; i++) {
+      const item = last[i]!;
+      if (item.looked !== stamp && item.looked !== GONE) this.hide(item);
+    }
+    for (let i = 0; i < this.freshCount; i++) {
+      const item = this.fresh[i]!;
+      if (item.looked !== stamp && item.looked !== GONE) this.hide(item);
+      this.fresh[i] = null;
+    }
+    this.freshCount = 0;
+    // The last cull's list is the next one's to fill: what it held past this cull's count is let go.
+    for (let i = this.lookedCount; i < last.length && last[i]; i++) last[i] = null;
+    for (let i = count; i < looked.length && looked[i]; i++) looked[i] = null;
+    this.looking = last;
     this.lookedAt = looked;
-    for (const item of near) {
+    this.lookedCount = count;
+    for (let n = 0; n < count; n++) {
+      const item = looked[n]!;
       if (this.sparse && item.spec.detail) {
         this.hide(item);
         continue;
@@ -1067,16 +1179,21 @@ export class StaticSet {
     }
     const cx = (view.minX + view.maxX) / 2;
     const cy = (view.minY + view.maxY) / 2;
-    const last = this.lastCentre;
-    this.lastCentre = [cx, cy];
+    const centre = this.lastCentre, moved = this.hasCentre;
+    const lastX = centre[0], lastY = centre[1];
+    centre[0] = cx;
+    centre[1] = cy;
+    this.hasCentre = true;
     const budgeted = this.buildBudget < Infinity;
     if (!budgeted) {
       if (seen.length) this.buildEach(seen, Infinity);
-      seen.length = 0;
+      empty(seen);
       return;
     }
     if (seen.length) {
-      seen.sort((a, b) => distance(a.bounds, cx, cy) - distance(b.bounds, cx, cy));
+      this.sortFrom[0] = cx;
+      this.sortFrom[1] = cy;
+      seen.sort(this.nearer);
       // Zoomed out under the far pictures' zoom a backlog waits at the budget: the scene's own far
       // pictures (the ground's, from the plan) stand in for buildings that small, and a picture takes
       // each building in once built, so standing hundreds at once buys nothing a frame can show.
@@ -1085,14 +1202,14 @@ export class StaticSet {
       // waiting seconds. Those build now, like a view's below the far zoom.
       if (this.far?.active && seen.length > BUILD_BACKLOG) {
         const floor = Math.max(this.buildFloor, this.buildBudget);
-        withinFrame(this.buildBudget, (budget) => this.buildEach(seen, budget), "statics", Math.max(floor, MIN_STEP_MS));
+        withinFrame(this.buildBudget, this.buildSeen, "statics", Math.max(floor, MIN_STEP_MS));
       } else {
         // In view and unbuilt is an empty lot on screen: it gets the whole budget whatever the frame
         // has left (a building costs a fraction of a millisecond, so a jump's worth stands in a few
         // frames). The margin built ahead below keeps a pan from ever getting here.
-        withinFrame(this.buildBudget, (budget) => this.buildEach(seen, Math.max(budget, this.buildBudget, MIN_STEP_MS)), "statics");
+        withinFrame(this.buildBudget, this.buildInView, "statics");
       }
-      seen.length = 0;
+      empty(seen);
     }
     if (this.far?.active) return;
     // Build ahead: the unbuilt instances within the margin round the view, hidden until a cull sees
@@ -1100,26 +1217,34 @@ export class StaticSet {
     const mx = (view.maxX - view.minX) * AHEAD_SHARE, my = (view.maxY - view.minY) * AHEAD_SHARE;
     const ax0 = Math.floor((view.minX - mx) / CELL), ax1 = Math.floor((view.maxX + mx) / CELL);
     const ay0 = Math.floor((view.minY - my) / CELL), ay1 = Math.floor((view.maxY + my) / CELL);
-    const cells = `${ax0},${ax1},${ay0},${ay1}`;
-    if (cells !== this.aheadCells || this.aheadStale) {
-      this.aheadCells = cells;
+    const cells = this.aheadCells;
+    if (ax0 !== cells[0] || ax1 !== cells[1] || ay0 !== cells[2] || ay1 !== cells[3] || this.aheadStale) {
+      cells[0] = ax0;
+      cells[1] = ax1;
+      cells[2] = ay0;
+      cells[3] = ay1;
       this.aheadStale = false;
       const found = new Set<StaticInstance>();
-      if ((ax1 - ax0 + 1) * (ay1 - ay0 + 1) <= this.cells.size) {
-        for (let j = ay0; j <= ay1; j++) for (let i = ax0; i <= ax1; i++) for (const item of this.cells.get(cellKey(i, j)) ?? []) if (this.unbuilt.has(item)) found.add(item);
+      if ((ax1 - ax0 + 1) * (ay1 - ay0 + 1) <= this.cellCount) {
+        for (let j = ay0; j <= ay1; j++) for (let i = ax0; i <= ax1; i++) for (const item of this.cell(i, j) ?? []) if (this.unbuilt.has(item)) found.add(item);
       } else for (const item of this.unbuilt) found.add(item);
       this.ahead = [...found];
     }
-    const ahead = this.ahead.filter((item) => {
-      if (!this.unbuilt.has(item) || (this.sparse && item.spec.detail)) return false;
+    const ahead = this.aheadNow;
+    empty(ahead);
+    for (let i = 0; i < this.ahead.length; i++) {
+      const item = this.ahead[i];
+      if (!this.unbuilt.has(item) || (this.sparse && item.spec.detail)) continue;
       const b = item.bounds;
-      return b.maxX >= view.minX - mx && b.minX <= view.maxX + mx && b.maxY >= view.minY - my && b.minY <= view.maxY + my;
-    });
+      if (b.maxX >= view.minX - mx && b.minX <= view.maxX + mx && b.maxY >= view.minY - my && b.minY <= view.maxY + my) ahead.push(item);
+    }
     if (!ahead.length) return;
-    const lead = last ? AHEAD_LEAD_FRAMES : 0;
-    const hx = cx + (last ? cx - last[0] : 0) * lead, hy = cy + (last ? cy - last[1] : 0) * lead;
-    ahead.sort((a, b) => distance(a.bounds, hx, hy) - distance(b.bounds, hx, hy));
-    withinFrame(this.buildBudget, (budget) => this.buildEach(ahead, budget, false), "statics-ahead", Math.max(this.buildFloor, MIN_STEP_MS));
+    const lead = moved ? AHEAD_LEAD_FRAMES : 0;
+    const hx = cx + (moved ? cx - lastX : 0) * lead, hy = cy + (moved ? cy - lastY : 0) * lead;
+    this.sortFrom[0] = hx;
+    this.sortFrom[1] = hy;
+    ahead.sort(this.nearer);
+    withinFrame(this.buildBudget, this.buildAhead, "statics-ahead", Math.max(this.buildFloor, MIN_STEP_MS));
   }
 
   /**
@@ -1167,10 +1292,13 @@ export class StaticSet {
     }
     this.items.clear();
     this.cells.clear();
+    this.cellCount = 0;
     this.byChunk.clear();
     this.unbuilt.clear();
-    this.lookedAt.clear();
-    this.fresh.clear();
+    this.lookedAt.fill(null);
+    this.looking.fill(null);
+    this.fresh.fill(null);
+    this.lookedCount = this.lookingCount = this.freshCount = 0;
     this.far?.clear();
   }
 }

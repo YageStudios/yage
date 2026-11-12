@@ -12,6 +12,11 @@
 import { chunkX, chunkY, keySpace, spaceChunkKey } from "./coord";
 import {
   decodeMessage,
+  decodeSnapshotInto,
+  HostReportReader,
+  snapshotCx,
+  snapshotCy,
+  snapshotSpace,
   encodeArrive,
   encodeAt,
   encodeCommit,
@@ -53,6 +58,7 @@ import {
 } from "./protocol";
 import type { HostProfile } from "./profile";
 import { portTransport, type ChunkTransport } from "./transport";
+import { empty } from "yage/utils/empty";
 
 export type ChunkHostHandle = {
   index: number;
@@ -87,11 +93,13 @@ export type ChunkState = {
 };
 
 export type ChunkPoolEvents = {
+  /** The pool reuses `snapshot` for the chunk's next one: it is the chunk's only until the call returns (copySnapshot keeps one; SnapshotPair copies). */
   snapshot?: (snapshot: Snapshot, host: number) => void;
   /** Game-defined bytes that came with a hot chunk's snapshot (ChunkModule.overlay). */
   overlay?: (overlay: OverlayMessage, host: number) => void;
+  /** `entries` (and their bytes) are the pool's, reused for the next Stats message: copy what is kept. */
   stats?: (entries: StatsEntry[], host: number, tick: number) => void;
-  /** A tracked or controlled entity as `host` found it after stepping `tick`. */
+  /** A tracked or controlled entity as `host` found it after stepping `tick` (the pool reuses `entry`: copy what is kept). */
   locate?: (entry: LocateEntry, host: number, tick: number) => void;
   ready?: (chunk: ChunkState) => void;
   staticData?: (cx: number, cy: number, bytes: Uint8Array, space: number) => void;
@@ -126,6 +134,9 @@ export type LocalPoolOptions = {
   lockstep?: number;
 };
 
+/** Chunks whose decoded snapshot the pool keeps for reuse (ChunkPool.decoded): far more than are ever hot at once. */
+const DECODED_KEPT = 1024;
+
 /** Spreads chunks in bands of rows, so most borders are between chunks on the same host. */
 export const bandedPlacement =
   (bandRows: number): Placement =>
@@ -139,6 +150,23 @@ export const bandedPlacement =
 export class ChunkPool {
   readonly hosts: ChunkHostHandle[] = [];
   readonly chunks = new Map<number, ChunkState>();
+  /**
+   * Each chunk's decoded snapshot, rewritten by its next message; found by its own space and
+   * coordinates (a Map's spaceChunkKey is a boxed double per lookup). Past DECODED_KEPT one is replaced in turn.
+   */
+  private readonly decoded: Snapshot[] = [];
+  private decodedNext = 0;
+  /** Stats and Locate messages, read into objects reused message after message. */
+  private readonly reports = new HostReportReader();
+
+  private decodedAt(space: number, cx: number, cy: number) {
+    const decoded = this.decoded;
+    for (let i = 0; i < decoded.length; i++) {
+      const s = decoded[i];
+      if (s.cx === cx && s.cy === cy && s.space === space) return i;
+    }
+    return -1;
+  }
   /** Bumped whenever a chunk is added, removed or becomes ready, so watchers can skip unchanged frames. */
   revision = 0;
   private readonly events: ChunkPoolEvents = {};
@@ -285,6 +313,11 @@ export class ChunkPool {
     return new Promise((resolve) => {
       this.unloadWaiters.set(key, (bytes) => {
         this.chunks.delete(key);
+        const at = this.decodedAt(space, cx, cy);
+        if (at >= 0) {
+          this.decoded[at] = this.decoded[this.decoded.length - 1];
+          this.decoded.pop();
+        }
         this.revision++;
         this.hosts[state.host].chunks--;
         if (!lockstep) {
@@ -548,7 +581,7 @@ export class ChunkPool {
   /** Every host has completed all ticks before the returned one. */
   private commit() {
     let committed = Infinity;
-    for (const host of this.hosts) committed = Math.min(committed, host.tick + 1);
+    for (let i = 0; i < this.hosts.length; i++) committed = Math.min(committed, this.hosts[i].tick + 1);
     if (!Number.isFinite(committed) || committed <= this.committed) return;
     this.committed = committed;
     if (this.maxLead > 0) {
@@ -621,7 +654,7 @@ export class ChunkPool {
 
   destroy() {
     for (const host of this.hosts) host.transport.close?.();
-    this.hosts.length = 0;
+    empty(this.hosts);
     this.chunks.clear();
   }
 
@@ -654,6 +687,37 @@ export class ChunkPool {
   // Host messages
 
   private receive(host: ChunkHostHandle, bytes: Uint8Array) {
+    if (bytes[0] === Op.Snapshot) {
+      // Decoded into the chunk's own snapshot, reused message after message (the event's is lent).
+      const at = this.decodedAt(snapshotSpace(bytes), snapshotCx(bytes), snapshotCy(bytes));
+      const kept = at < 0 ? null : this.decoded[at];
+      const snapshot = decodeSnapshotInto(bytes, kept);
+      if (at >= 0) this.decoded[at] = snapshot;
+      else if (this.decoded.length < DECODED_KEPT) this.decoded.push(snapshot);
+      else this.decoded[(this.decodedNext = (this.decodedNext + 1) % DECODED_KEPT)] = snapshot;
+      this.events.snapshot?.(snapshot, host.index);
+      return;
+    }
+    if (bytes[0] === Op.Stats) {
+      // Into the pool's own entries (the event's are lent for the call).
+      const reports = this.reports;
+      const entries = reports.stats(bytes);
+      host.busyMs = reports.busyMs;
+      host.tick = Math.max(host.tick, reports.tick);
+      if (entries.length) this.events.stats?.(entries, host.index, reports.tick);
+      this.commit();
+      return;
+    }
+    if (bytes[0] === Op.Locate) {
+      const reports = this.reports;
+      const count = reports.locateCount(bytes);
+      const tick = reports.tick;
+      for (let i = 0; i < count; i++) {
+        const entry = reports.locateAt(bytes, i);
+        this.events.locate?.(entry, host.index, tick);
+      }
+      return;
+    }
     const message = decodeMessage(bytes);
     switch (message.op) {
       case Op.Hello:
@@ -664,23 +728,11 @@ export class ChunkPool {
           else console.error(text);
         }
         break;
-      case Op.Snapshot:
-        this.events.snapshot?.(message.snapshot, host.index);
-        break;
       case Op.Overlay: {
         const { op: _op, ...overlay } = message;
         this.events.overlay?.(overlay, host.index);
         break;
       }
-      case Op.Stats:
-        host.busyMs = message.busyMs;
-        host.tick = Math.max(host.tick, message.tick);
-        if (message.entries.length) this.events.stats?.(message.entries, host.index, message.tick);
-        this.commit();
-        break;
-      case Op.Locate:
-        for (const entry of message.entries) this.events.locate?.(entry, host.index, message.tick);
-        break;
       case Op.Ready: {
         const state = this.chunks.get(spaceChunkKey(message.space, message.cx, message.cy));
         if (state) {

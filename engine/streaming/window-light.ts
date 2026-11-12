@@ -18,6 +18,7 @@
  */
 import * as PIXI from "pixi.js";
 import { FramePrint } from "./frame-print";
+import { empty } from "yage/utils/empty";
 
 const GL_FLOAT = 5126;
 
@@ -357,8 +358,8 @@ class LightBatch {
   }
 
   begin() {
-    this.members.length = 0;
-    this.alphas.length = 0;
+    empty(this.members);
+    empty(this.alphas);
     this.print.begin();
   }
 
@@ -409,7 +410,7 @@ class LightBatch {
     const alphaData = new Float32Array(vertices);
     const data = this.attributes.map(([, size]) => new Float32Array(vertices * size));
     const index = new Uint32Array(indices);
-    this.spans.length = 0;
+    empty(this.spans);
     const local = new PIXI.Matrix();
     let v = 0, k = 0;
     members.forEach((light, m) => {
@@ -491,7 +492,7 @@ export class LightPass extends PIXI.Container {
     const windows = (this.windows ??= new LightBatch(windowBatchProgram, WINDOW_ATTRIBUTES));
     const lamps = (this.lamps ??= new LightBatch(lampBatchProgram, LAMP_ATTRIBUTES));
     const alone = this.alone;
-    alone.length = 0;
+    empty(alone);
     windows.begin();
     lamps.begin();
     let any = false;

@@ -13,6 +13,7 @@
  * hand-offs, not saved state.
  */
 import { defaultValue, Schema, type } from "minecs";
+import { empty } from "yage/utils/empty";
 
 export class Commands<T> extends Schema {
   @type(["object"])
@@ -34,7 +35,7 @@ export const drainCommands = <T>(queue: Commands<T>, each: (command: T) => void)
   try {
     for (let i = 0; i < list.length; i++) each(list[i]);
   } finally {
-    list.length = 0;
+    empty(list);
   }
 };
 

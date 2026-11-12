@@ -43,6 +43,14 @@ vi.mock("pixi.js", () => {
     Sprite: class extends Container {},
     Texture: { from: vi.fn(), EMPTY: {} },
     Graphics: class extends Container {},
+    GraphicsGeometry: class {},
+    Matrix: class {},
+    Runner: class {
+      add() {
+        return this;
+      }
+    },
+    graphicsUtils: { FILL_COMMANDS: {}, buildLine: () => {} },
     Text: class extends Container {},
     BaseTexture: class {},
     Spritesheet: class {
