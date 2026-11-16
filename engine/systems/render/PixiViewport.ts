@@ -10,6 +10,7 @@ import { installPackedBatchColors } from "./packed-batch-colors";
 import { installRunnerAdd } from "./runner-add";
 import { installTaggedAlpha } from "./tagged-alpha";
 import { installColorNoGarbage, installPackNoGarbage } from "./color-no-garbage";
+import { installPixiNoGarbage } from "./pixi-no-garbage";
 
 export interface PixiViewportOptions {
   /** Hold scene drawing behind a loading screen while the model continues preparing. Default: render every frame. */
@@ -161,6 +162,7 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
       installTaggedAlpha(this.pixiApp.stage);
       installColorNoGarbage();
       installPackNoGarbage();
+      installPixiNoGarbage();
       PixiViewportSystem.releasePackedBatchColors = installPackedBatchColors(this.pixiApp.renderer);
     }
 

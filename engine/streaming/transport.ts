@@ -32,6 +32,11 @@ export interface ChunkTransport {
    * per message. A transport without it hands each message to onMessage.
    */
   onMessageAt?(handler: (buffer: Uint8Array, offset: number, length: number) => void): void;
+  /**
+   * Reads what has arrived now (a ring's messages, see portTransport `ring`). An owner that calls
+   * it every frame is read then and posted nothing; one that doesn't is woken by a message event.
+   */
+  poll?(): void;
   close?(): void;
   /** A network transport's sending so far (`backpressure`). */
   stats?(): TransportStats;
@@ -206,7 +211,49 @@ export type PortTransportOptions = {
    * no new buffer per message). The receiving portTransport unbatches whatever it is sent.
    */
   batch?: boolean;
+  /**
+   * With `batch`, write into a shared ring instead of posting batches (see the ring's notes below).
+   * Default: when the realm is cross-origin isolated (SharedArrayBuffer can be posted).
+   */
+  ring?: boolean;
 };
+
+/**
+ * Rings (PortTransportOptions.ring): every message event costs the receiver a MessageEvent and a
+ * deserialised ArrayBuffer (some hundreds of bytes of garbage), so a batching sender that may share
+ * memory writes its messages into a SharedArrayBuffer ring it posts once (`{ yageRing }`) and posts
+ * nothing else in steady state. The ring is RING_HEAD bytes of i32 header (W: the write position
+ * the sender published at its task's end, R: what the receiver has delivered, BELL: a doorbell is
+ * in flight, POLLS: the receiver's poll count, BLOCKED: the sender holds messages the ring had no
+ * room for) and then records, each a i32 length and its bytes padded to 4; REC_WRAP sends the
+ * reader back to 0 and REC_OOB says the next message came as its own posted buffer (one too big
+ * for the ring, first byte OOB). A task's records become visible together (W at its end), as a
+ * batch did.
+ *
+ * Who reads: a receiver whose owner calls `poll()` every frame (the page's ChunkPool.poll) reads
+ * then, and its sender sees POLLS move and posts nothing. A receiver that doesn't poll (or stops:
+ * a hidden page) gets a doorbell (the number BELL) once POLLS has stood still for QUIET_FLUSHES of
+ * the sender's tasks, at most one in flight. A sender with messages held (ring full) sets BLOCKED;
+ * the receiver posts SPACE after it next reads.
+ */
+const RING_HEAD = 32;
+const H_W = 0;
+const H_R = 1;
+const H_BELL = 2;
+const H_POLLS = 3;
+const H_BLOCKED = 4;
+/** A ring's record space; a message over half of it goes out of band. */
+const RING_BYTES = 1 << 20;
+const REC_WRAP = -1;
+const REC_OOB = -2;
+const OOB = 0xfd;
+const BELL = 1;
+const SPACE = 2;
+const QUIET_FLUSHES = 8;
+const EMPTY_BYTES = new Uint8Array(0);
+const canRing = () => (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === true && typeof SharedArrayBuffer === "function";
+const isRingSetup = (data: unknown): data is { yageRing: SharedArrayBuffer } =>
+  typeof data === "object" && data !== null && typeof SharedArrayBuffer === "function" && (data as { yageRing?: unknown }).yageRing instanceof SharedArrayBuffer;
 
 /**
  * A Worker, MessagePort or worker-global `self`. Messages are ArrayBuffers; other message shapes
@@ -271,6 +318,114 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
     outAt += align4(length);
   };
 
+  // Sending into a ring (options.ring): the ring, the write position not yet published and what
+  // waits for room. The receiving side's ring is `inHead` and friends below.
+  const ringing = batching && (options.ring ?? canRing());
+  let outHead: Int32Array | null = null;
+  let outWords: Int32Array = new Int32Array(0);
+  let outBytes: Uint8Array = EMPTY_BYTES;
+  let outCap = 0;
+  let w = 0;
+  let wrote = false;
+  let ringFlushQueued = false;
+  let lastPolls = 0;
+  let quiet = QUIET_FLUSHES;
+  const stalled: Uint8Array[] = [];
+  const setupRing = () => {
+    const shared = new SharedArrayBuffer(RING_HEAD + RING_BYTES);
+    outHead = new Int32Array(shared, 0, RING_HEAD >> 2);
+    outWords = new Int32Array(shared, RING_HEAD, RING_BYTES >> 2);
+    outBytes = new Uint8Array(shared, RING_HEAD, RING_BYTES);
+    outCap = RING_BYTES;
+    port.postMessage({ yageRing: shared });
+  };
+  /** Room for `need` bytes at the write position (wrapping to 0 if they don't fit before the end): where, or -1. */
+  const reserve = (need: number) => {
+    const r = Atomics.load(outHead!, H_R);
+    if (w >= r) {
+      const end = outCap - w;
+      if (need < end || (need === end && r !== 0)) {
+        const at = w;
+        w = need === end ? 0 : w + need;
+        return at;
+      }
+      if (need >= r) return -1;
+      outWords[w >> 2] = REC_WRAP;
+      w = need;
+      return 0;
+    }
+    if (need >= r - w) return -1;
+    const at = w;
+    w += need;
+    return at;
+  };
+  /** A message too big for the ring as its own buffer, after an OOB record. */
+  const postOutOfBand = (source: Uint8Array, offset: number, length: number) => {
+    const buffer = new ArrayBuffer(BATCH_HEAD + length);
+    const bytes = new Uint8Array(buffer);
+    bytes[0] = OOB;
+    putU32(bytes, 4, length);
+    for (let k = 0; k < length; k++) bytes[BATCH_HEAD + k] = source[offset + k];
+    transferList[0] = buffer;
+    port.postMessage(buffer, transferList);
+    empty(transferList);
+  };
+  /** One message into the ring (or out of band); false when the ring has no room. */
+  const ringWrite = (source: Uint8Array, offset: number, length: number) => {
+    const need = 4 + align4(length);
+    if (need > outCap >> 1) {
+      const at = reserve(4);
+      if (at < 0) return false;
+      outWords[at >> 2] = REC_OOB;
+      postOutOfBand(source, offset, length);
+      wrote = true;
+      return true;
+    }
+    const at = reserve(need);
+    if (at < 0) return false;
+    outWords[at >> 2] = length;
+    if (offset === 0 && length === source.byteLength) outBytes.set(source, at + 4);
+    else for (let k = 0; k < length; k++) outBytes[at + 4 + k] = source[offset + k];
+    wrote = true;
+    return true;
+  };
+  /** Held messages into the ring while they fit, in order. BLOCKED goes up first, so a read after this can't miss it. */
+  const unstall = () => {
+    if (!stalled.length) return;
+    Atomics.store(outHead!, H_BLOCKED, 1);
+    let moved = 0;
+    while (moved < stalled.length && ringWrite(stalled[moved], 0, stalled[moved].byteLength)) moved++;
+    if (moved) stalled.splice(0, moved);
+  };
+  /** The task's end: publish its records, and ring the receiver if it isn't polling. */
+  const flushRing = () => {
+    ringFlushQueued = false;
+    unstall();
+    if (!wrote) return;
+    wrote = false;
+    const head = outHead!;
+    Atomics.store(head, H_W, w);
+    const polls = Atomics.load(head, H_POLLS);
+    if (polls !== lastPolls) {
+      lastPolls = polls;
+      quiet = 0;
+    } else if (quiet < QUIET_FLUSHES) quiet++;
+    if ((quiet >= QUIET_FLUSHES || stalled.length) && Atomics.compareExchange(head, H_BELL, 0, 1) === 0) port.postMessage(BELL);
+  };
+  const ringSend = (source: Uint8Array, offset: number, length: number) => {
+    if (!outHead) setupRing();
+    if (!ringFlushQueued) {
+      ringFlushQueued = true;
+      queueMicrotask(flushRing);
+    }
+    if (!stalled.length) {
+      if (ringWrite(source, offset, length)) return;
+      Atomics.store(outHead!, H_BLOCKED, 1);
+      if (ringWrite(source, offset, length)) return;
+    }
+    stalled.push(source.slice(offset, offset + length));
+  };
+
   // Receiving.
   const deliver = (buffer: Uint8Array, offset: number, length: number) => {
     if (handlerAt) handlerAt(buffer, offset, length);
@@ -299,6 +454,60 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
     empty(transferList);
     if (failed) throw error;
   };
+  // Receiving from a ring the other side posted: read up to its published W, in order.
+  let inHead: Int32Array | null = null;
+  let inWords: Int32Array = new Int32Array(0);
+  let inBytes: Uint8Array = EMPTY_BYTES;
+  let inCap = 0;
+  let r = 0;
+  let reading = false;
+  let polls = 0;
+  /** Out-of-band messages, in the order their OOB records come. */
+  const outOfBand: Uint8Array[] = [];
+  let outOfBandAt = 0;
+  const readRing = () => {
+    const head = inHead;
+    if (!head || reading) return;
+    reading = true;
+    let failed = false;
+    let error: unknown = null;
+    const end = Atomics.load(head, H_W);
+    while (r !== end) {
+      const length = inWords[r >> 2];
+      if (length === REC_WRAP) {
+        r = 0;
+        continue;
+      }
+      if (length === REC_OOB) {
+        // Its buffer is posted before W shows the record, but may not have been delivered yet.
+        if (outOfBandAt >= outOfBand.length) break;
+        const bytes = outOfBand[outOfBandAt];
+        outOfBand[outOfBandAt++] = EMPTY_BYTES;
+        if (outOfBandAt === outOfBand.length) {
+          empty(outOfBand);
+          outOfBandAt = 0;
+        }
+        try {
+          deliver(bytes, 0, bytes.byteLength);
+        } catch (thrown) {
+          if (!failed) (failed = true), (error = thrown);
+        }
+        r += 4;
+      } else {
+        try {
+          deliver(inBytes, r + 4, length);
+        } catch (thrown) {
+          if (!failed) (failed = true), (error = thrown);
+        }
+        r += 4 + align4(length);
+      }
+      if (r === inCap) r = 0;
+      Atomics.store(head, H_R, r);
+    }
+    reading = false;
+    if (Atomics.load(head, H_BLOCKED) === 1 && Atomics.compareExchange(head, H_BLOCKED, 1, 0) === 1) port.postMessage(SPACE);
+    if (failed) throw error;
+  };
   const listener = (event: MessageEvent) => {
     const data = event.data;
     if (data instanceof ArrayBuffer) {
@@ -307,7 +516,25 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
       if (first === RETURNED) {
         if (batching && kept.length < BATCH_KEPT) kept.push(data);
       } else if (first === BATCH) unbatch(data, bytes);
-      else deliver(bytes, 0, bytes.byteLength);
+      else if (first === OOB && inHead) {
+        outOfBand.push(new Uint8Array(data, BATCH_HEAD, Math.min(u32At(bytes, 4), bytes.byteLength - BATCH_HEAD)));
+        readRing();
+      } else deliver(bytes, 0, bytes.byteLength);
+    } else if (data === BELL) {
+      if (inHead) {
+        Atomics.store(inHead, H_BELL, 0);
+        readRing();
+      }
+    } else if (data === SPACE) {
+      if (outHead) flushRing();
+    } else if (isRingSetup(data)) {
+      const shared = data.yageRing;
+      const cap = shared.byteLength - RING_HEAD;
+      inHead = new Int32Array(shared, 0, RING_HEAD >> 2);
+      inWords = new Int32Array(shared, RING_HEAD, cap >> 2);
+      inBytes = new Uint8Array(shared, RING_HEAD, cap);
+      inCap = cap;
+      r = Atomics.load(inHead, H_R);
     } else {
       onControl?.(data, event);
     }
@@ -317,7 +544,8 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
   port.start?.();
   return {
     send(bytes, transfer = false) {
-      if (batching) append(bytes, 0, bytes.byteLength);
+      if (ringing) ringSend(bytes, 0, bytes.byteLength);
+      else if (batching) append(bytes, 0, bytes.byteLength);
       else if (transfer && ownsBuffer(bytes)) {
         transferList[0] = bytes.buffer as ArrayBuffer;
         port.postMessage(bytes.buffer, transferList);
@@ -329,7 +557,13 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
         empty(transferList);
       }
     },
-    ...(batching ? { sendFrom: append } : null),
+    ...(ringing ? { sendFrom: ringSend } : batching ? { sendFrom: append } : null),
+    poll() {
+      if (!inHead) return;
+      polls = (polls + 1) & 0x3fffffff;
+      Atomics.store(inHead, H_POLLS, polls);
+      readRing();
+    },
     onMessage(next) {
       handler = next;
       while (pending.length) next(pending.shift()!);
@@ -342,6 +576,7 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
       }
     },
     close() {
+      if (ringing && outHead) flushRing();
       flush();
       port.close?.();
       port.terminate?.();

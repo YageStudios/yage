@@ -23,6 +23,8 @@ The target is Dwarf Fortress-level simulation depth, which only fits in a frame 
 
 ## Memory: zero GC on the frame path
 
+**Every NEW system must have zero steady-state allocation and a colocated `SystemName.gc.test.ts` that exercises its real populated hot path and verifies behavior.** Use `expectZeroGC` from `yage/testing/gc`; run `npm run test:gc -- <path>` before landing it. Any nonzero sampled bytes fail. Read [zero-GC testing](docs/zero-gc-testing.md) when adding a system or its allocation test.
+
 The target is zero garbage per frame: a steady frame (drawing, sim ticks, workers' steady loops) allocates nothing, so GC never shows up as hitches or as climbing memory. Small incidental allocations are not harmless: at 60 fps, 1 KB a frame from each of forty systems is a minor GC every few seconds. Every system you add or change must follow these rules, and a change must not bring back an allocation that was removed.
 
 What allocates in V8 (measured on this engine's Node/Chromium, not guessed):

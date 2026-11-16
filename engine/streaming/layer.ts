@@ -16,7 +16,7 @@
 import * as PIXI from "pixi.js";
 import { glowUniforms, MAX_GLOW_RAMP, MAX_GLOWS, MAX_PALETTE, paletteArray, type GlowRange } from "./tint";
 import { CHUNK_COORD_MAX, CHUNK_COORD_MIN, chunkKey } from "./coord";
-import { SnapshotPair } from "./interp";
+import { PAIR_ALPHA, SnapshotPair } from "./interp";
 import { Facings } from "./facing";
 import { U32Index } from "../utils/u32-index";
 import { EMPTY_SLOT, POSITION_SCALE, type Snapshot } from "./protocol";
@@ -159,7 +159,7 @@ attribute float aLook;
 attribute float aPiece;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
-uniform float uAlpha;
+uniform float uAlpha[1];
 uniform float uPositionScale;
 uniform vec2 uSize;
 uniform float uMinPixels;
@@ -169,7 +169,7 @@ uniform vec2 uRigGrid;
 uniform float uRigNeck;
 
 vec2 footOf() {
-  return mix(vec2(aPrevX, aPrevY), vec2(aCurX, aCurY), uAlpha) / uPositionScale;
+  return mix(vec2(aPrevX, aPrevY), vec2(aCurX, aCurY), uAlpha[0]) / uPositionScale;
 }
 // Its sprite's height against the layer's (ChunkLayerStyle \`scales\`, [from, to) ranges, the last match wins).
 float scaleOf() {
@@ -996,7 +996,7 @@ class LayerKind {
       uMask: this.style.mask ?? this.style.atlas,
       uRigAtlas: this.style.rig?.atlas ?? this.style.atlas,
       uRigMask: this.style.rig?.mask ?? this.style.rig?.atlas ?? this.style.atlas,
-      uAlpha: 1,
+      uAlpha: new Float32Array([1]),
       uEdges: edges ? 1 : 0,
       shared: this.shared,
       lights: lightUniforms(),
@@ -1008,7 +1008,7 @@ class LayerKind {
     return new PIXI.Shader(this.surfaceProgram, {
       uAtlas: this.style.atlas,
       uRigAtlas: this.style.rig?.atlas ?? this.style.atlas,
-      uAlpha: 1,
+      uAlpha: new Float32Array([1]),
       uSurface: this.style.surface ?? this.style.atlas,
       uSurfaced: this.style.surface ? 1 : 0,
       shared: this.shared,
@@ -1230,7 +1230,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       shadowState.depthTest = false;
       shadowState.depthMask = false;
       shadowState.blend = true;
-      this.shadow = new PIXI.Mesh(geometry, new PIXI.Shader(kind.shadowProgram, { uAlpha: 1, shared }), shadowState);
+      this.shadow = new PIXI.Mesh(geometry, new PIXI.Shader(kind.shadowProgram, { uAlpha: new Float32Array([1]), shared }), shadowState);
     } else {
       this.shadow = null;
     }
@@ -1243,7 +1243,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       glowState.blend = true;
       // Additive: halos read as light, and overlapping halos in a crowd brighten together.
       glowState.blendMode = PIXI.BLEND_MODES.ADD;
-      this.glow = new PIXI.Mesh(geometry, new PIXI.Shader(kind.glowProgram, { uAlpha: 1, uAtlas: kind.style.atlas, uRigAtlas: kind.style.rig?.atlas ?? kind.style.atlas, shared }), glowState);
+      this.glow = new PIXI.Mesh(geometry, new PIXI.Shader(kind.glowProgram, { uAlpha: new Float32Array([1]), uAtlas: kind.style.atlas, uRigAtlas: kind.style.rig?.atlas ?? kind.style.atlas, shared }), glowState);
     } else {
       this.glow = null;
     }
@@ -1252,7 +1252,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       castState.depthTest = false;
       castState.depthMask = false;
       castState.blend = false;
-      const uniforms = { uAlpha: 1, uAtlas: kind.style.atlas, uRigAtlas: kind.style.rig?.atlas ?? kind.style.atlas, uCasting: kind.casting, uCastLength: kind.style.cast.length ?? 1, uCastFeet: kind.style.cast.feet ?? 0, shared: kind.shared };
+      const uniforms = { uAlpha: new Float32Array([1]), uAtlas: kind.style.atlas, uRigAtlas: kind.style.rig?.atlas ?? kind.style.atlas, uCasting: kind.casting, uCastLength: kind.style.cast.length ?? 1, uCastFeet: kind.style.cast.feet ?? 0, shared: kind.shared };
       this.cast = new PIXI.Mesh(geometry, new PIXI.Shader(kind.castProgram, uniforms), castState);
     } else {
       this.cast = null;
@@ -1267,7 +1267,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       heightsState.depthTest = false;
       heightsState.depthMask = false;
       heightsState.blend = false;
-      this.heights = new PIXI.Mesh(geometry, new PIXI.Shader(kind.heightsProgram, { uAlpha: 1, uHeights: kind.style.heights, uLift: kind.style.heightsLift ?? 0, shared: kind.shared }), heightsState);
+      this.heights = new PIXI.Mesh(geometry, new PIXI.Shader(kind.heightsProgram, { uAlpha: new Float32Array([1]), uHeights: kind.style.heights, uLift: kind.style.heightsLift ?? 0, shared: kind.shared }), heightsState);
     } else {
       this.heights = null;
     }
@@ -1780,12 +1780,13 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     this.flushPoses();
     const pair = this.pair;
     pair.alphaAt(now);
-    const alpha = pair.alphaNow;
+    // Off the clock array, not the alphaNow getter: a fraction returned from a call is a new heap number.
+    const clock = pair.clock;
     const meshes = this.companions();
-    // Stored only when it changed: a fraction stored in a uniforms object is a new heap number.
+    // A one-element uniform array uses uniform1fv, keeping its float32 value out of boxed scalar fields.
     for (let i = 0; i < meshes.length; i++) {
       const uniforms = meshes[i].shader.uniforms;
-      if (uniforms.uAlpha !== alpha) uniforms.uAlpha = alpha;
+      (uniforms.uAlpha as Float32Array)[0] = clock[PAIR_ALPHA];
     }
   }
 

@@ -172,7 +172,7 @@ type BodyEntry = {
 /** Entries of removed bodies, for the next bodies made (a few thousand at most are kept). */
 const spareEntries: BodyEntry[] = [];
 const SPARE_ENTRIES = 4096;
-const newEntry = (): BodyEntry => ({ body: null as unknown as number, collider: null, kind: 0, ghost: false, dominance: 0, stuck: false, at: new Float64Array(4) });
+const newEntry = (): BodyEntry => ({ body: null as unknown as number, collider: null, kind: 0, ghost: false, dominance: 0, stuck: false, at: new Float64Array(6) });
 
 @Component("LeanPhysics")
 export class LeanPhysics extends Schema {
@@ -917,6 +917,8 @@ export const stepLeanPhysics = (world: World, position: LeanPosition, entities: 
     HEAD[0] = dx * scale;
     HEAD[1] = dy * scale;
     HEAD[2] = (speed * dt) / substeps;
+    entry.at[4] = HEAD[0];
+    entry.at[5] = HEAD[1];
     headBody(physics, entry);
   }
 
@@ -1068,4 +1070,13 @@ export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe 
       releaseLeanPhysicsState(state);
     },
   };
+};
+
+export { LeanObstacleBoxes } from "./obstacles";
+
+/** Incoming body velocity before this step's contact impulses, written into out[0..1]. */
+export const leanIncomingVelocity = (world: World, eid: number, out: Float64Array): void => {
+  const entry = leanPhysicsOf(world).bodies?.get(eid);
+  out[0] = entry?.kind === LeanBodyKind.Dynamic ? entry.at[4] : 0;
+  out[1] = entry?.kind === LeanBodyKind.Dynamic ? entry.at[5] : 0;
 };

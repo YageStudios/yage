@@ -63,7 +63,9 @@ vi.mock("pixi.js", () => {
     settings: {},
     Rectangle: class {},
     Color: class { static shared = {}; },
-    BatchRenderer: class {},
+    BatchRenderer: class { static _drawCallPool = []; },
+    StateSystem: class {},
+    utils: { premultiplyBlendMode: [[], []] },
   };
 });
 

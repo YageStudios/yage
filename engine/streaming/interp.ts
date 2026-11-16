@@ -27,7 +27,15 @@ const RING = QUEUE_LIMIT + 1;
 /** Spent snapshots a pair keeps to copy the next arrivals into. */
 const SPARE_LIMIT = 8;
 
+// SnapshotPair.clock slots: a double in an object field is a fresh heap number on every write
+// (V8 here keeps no unboxed double fields), and these are written per chunk per frame.
+const RECEIVED_AT = 0, INTERVAL = 1, NEWEST = 2, GAP = 3, ORIGIN = 4, JITTER = 5, DRAWN = 6, REACHED = 7;
+/** `clock[PAIR_ALPHA]` is `alphaNow`, read without a getter call. */
+export const PAIR_ALPHA = 8;
+
 export class SnapshotPair {
+  /** The pair's fractional numbers (slots above); read `alphaNow` as `clock[PAIR_ALPHA]` in hot code. */
+  readonly clock = new Float64Array(9);
   current: Snapshot | null = null;
   /** Previous positions, aligned to `current` (length ≥ current.count). */
   prevX = new Int16Array(0);
@@ -35,9 +43,12 @@ export class SnapshotPair {
   /** The tick of the snapshot before `current` (its own tick when there is none). */
   prevTick = 0;
   /** When the newest snapshot arrived, and the smoothed interval between arrivals (ms). */
-  receivedAt = 0;
-  /** (Initialised to a fraction so the field holds doubles in place: declared bare it starts undefined, and every store boxes.) */
-  interval = 0.5;
+  get receivedAt() {
+    return this.clock[RECEIVED_AT];
+  }
+  get interval() {
+    return this.clock[INTERVAL];
+  }
   /** Arrived and not yet reached by the drawn tick, oldest first (a new array: inspection only). */
   get queue(): readonly Snapshot[] {
     const out: Snapshot[] = [];
@@ -59,15 +70,14 @@ export class SnapshotPair {
   version = 0;
   /** Milliseconds per sim tick. */
   private readonly tickMs: number;
-  private newest = 0;
-  private gap = 1;
-  /** Sim tick at time 0 by the earliest arrivals, and how late arrivals run past it (ticks). */
-  private origin = 0;
-  private jitter = 0;
-  private drawn = 0;
+  // clock: NEWEST, GAP; ORIGIN (sim tick at time 0 by the earliest arrivals) and JITTER (how late arrivals run past it, ticks); DRAWN.
 
   constructor(expectedInterval = 50, tickInterval = expectedInterval) {
-    this.interval = expectedInterval;
+    const c = this.clock;
+    c[INTERVAL] = expectedInterval;
+    c[GAP] = 1;
+    c[REACHED] = NaN;
+    c[PAIR_ALPHA] = 0.5;
     this.tickMs = Math.max(1e-3, tickInterval);
   }
 
@@ -76,79 +86,85 @@ export class SnapshotPair {
    * `current` and the queue hold copies, recycled once they are spent.
    */
   push(next: Snapshot, now: number) {
+    const c = this.clock;
     if (this.current) {
-      const elapsed = now - this.receivedAt;
-      if (elapsed > 0 && elapsed < 2000) this.interval += (elapsed - this.interval) * 0.2;
+      const elapsed = now - c[RECEIVED_AT];
+      if (elapsed > 0 && elapsed < 2000) c[INTERVAL] += (elapsed - c[INTERVAL]) * 0.2;
     }
-    this.receivedAt = now;
+    c[RECEIVED_AT] = now;
     const sample = next.tick - now / this.tickMs;
-    if (!this.current || next.tick <= this.newest) {
+    if (!this.current || next.tick <= c[NEWEST]) {
       // First, repeated or stale: show it now and start the clock again from it.
       while (this.queued) this.recycle(this.dequeue());
       this.apply(this.own(next));
-      this.newest = this.drawn = next.tick;
-      this.origin = sample;
-      this.jitter = 0;
+      c[NEWEST] = c[DRAWN] = next.tick;
+      c[ORIGIN] = sample;
+      c[JITTER] = 0;
       return;
     }
-    this.gap = next.tick - this.newest;
-    this.newest = next.tick;
+    c[GAP] = next.tick - c[NEWEST];
+    c[NEWEST] = next.tick;
     this.ring[(this.head + this.queued) % RING] = this.own(next);
     this.queued++;
     // A render stall must not grow a long stale tail: past the bound, the oldest are reached at once.
     while (this.queued > QUEUE_LIMIT) this.apply(this.dequeue());
-    const late = this.origin - sample;
+    const late = c[ORIGIN] - sample;
     // Earlier than ever (or long late: a pause, a stall): the clock follows at once.
-    if (late < 0 || late > this.gap + 250 / this.tickMs) {
-      this.origin = sample;
-      this.jitter = 0;
+    if (late < 0 || late > c[GAP] + 250 / this.tickMs) {
+      c[ORIGIN] = sample;
+      c[JITTER] = 0;
     } else {
-      this.origin -= late * 0.02;
-      this.jitter += (late - this.jitter) * 0.1;
+      c[ORIGIN] -= late * 0.02;
+      c[JITTER] += (late - c[JITTER]) * 0.1;
     }
   }
 
   /** The tick drawn at `now`: steady, never past the newest arrival, never back. */
   tickAt(now: number) {
     this.reach(now);
-    return this.reached;
+    return this.clock[REACHED];
   }
   /** Sets `reached` to the drawn tick at `now` (a field: a fractional tick returned from a call is a new heap number). */
   private reach(now: number) {
-    if (!Number.isFinite(now)) this.reached = this.newest;
-    else this.reached = Math.min(this.newest, Math.max(this.drawn, now / this.tickMs + this.origin - this.gap - 2 * this.jitter - MARGIN));
+    const c = this.clock;
+    if (!Number.isFinite(now)) c[REACHED] = c[NEWEST];
+    else c[REACHED] = Math.min(c[NEWEST], Math.max(c[DRAWN], now / this.tickMs + c[ORIGIN] - c[GAP] - 2 * c[JITTER] - MARGIN));
   }
-  private reached = NaN;
 
   /** Moves the drawn tick to `now`, releasing the snapshots it reached; true if `current` changed. */
   advance(now: number) {
     const before = this.version;
     this.reach(now);
-    this.drawn = this.reached;
-    while (this.queued && this.current!.tick < this.drawn) this.apply(this.dequeue());
+    const c = this.clock;
+    c[DRAWN] = c[REACHED];
+    while (this.queued && this.current!.tick < c[DRAWN]) this.apply(this.dequeue());
     return this.version !== before;
   }
 
   /** 0 at the previous snapshot's tick, 1 at the current one's, by the drawn tick at `now`. */
   alpha(now: number) {
     this.alphaAt(now);
-    return this.alphaNow;
+    return this.clock[PAIR_ALPHA];
   }
   /** `alpha(now)` into `alphaNow` (a fraction returned from a call is a new heap number). */
   alphaAt(now: number) {
+    const c = this.clock;
     if (!this.current) {
-      this.alphaNow = 1;
+      c[PAIR_ALPHA] = 1;
       return;
     }
     const span = this.current.tick - this.prevTick;
     if (span <= 0) {
-      this.alphaNow = 1;
+      c[PAIR_ALPHA] = 1;
       return;
     }
     this.reach(now);
-    this.alphaNow = Math.min(1, Math.max(0, (this.reached - this.prevTick) / span));
+    c[PAIR_ALPHA] = Math.min(1, Math.max(0, (c[REACHED] - this.prevTick) / span));
   }
-  alphaNow = 0.5;
+  /** Set by `alphaAt`. */
+  get alphaNow() {
+    return this.clock[PAIR_ALPHA];
+  }
 
   private apply(next: Snapshot) {
     const count = next.count;

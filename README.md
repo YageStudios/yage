@@ -84,7 +84,9 @@ See [linked development](docs/linked-development.md) for peer versions, package
 exports, build/typecheck separation and packed-consumer validation. Engine library
 builds are `npm run build`; semantic checks are `npm run typecheck`.
 
-Run `npm run check` for the complete non-browser check: TypeScript, Vitest,
+New systems carry colocated `*.gc.test.ts` allocation gates. Run `npm run test:gc`, or use the packaged `yage-test-gc` command in a consuming game, with `expectZeroGC` from `yage/testing/gc`. See [zero-GC testing](docs/zero-gc-testing.md) for fixtures, diagnostics and measurement limits.
+
+Run `npm run check` for the complete non-browser check: TypeScript, Vitest, zero-GC system tests,
 the separate Node tooling and UI Final suites, save API, local operating helpers,
 peer-join and IndexedDB durability coverage gates, then the package build and package export/declaration checks.
 Use Node 24 or newer for the save-server process tests. The save API suite opens local sockets; run this command where loopback connections are allowed.

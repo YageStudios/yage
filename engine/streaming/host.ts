@@ -142,11 +142,42 @@ export const stepChunkWorld = (world: World, ctx: StepContext) => {
   }
   world.frame = ctx.tick;
   // minecs' step list: world.systems in run order, past the manual (negative depth) ones.
-  for (const system of world.systems) {
-    const type = system.constructor as typeof SystemImpl;
-    if (type.depth < 0) continue;
-    if (type.runEmpty || system.query(world).length) system.runAll(world);
+  // Indexed, not for-of: a warm step runs at a chunk's rate, too seldom for every caller's code to be
+  // optimized, and an unoptimized for-of makes an iterator and a result object per system.
+  const systems = world.systems;
+  const flags = warmFlags(systems);
+  for (let i = 0; i < systems.length; i++) {
+    const flag = flags[i];
+    if (flag === WarmFlag.Skip) continue;
+    const system = systems[i];
+    if (flag === WarmFlag.Always || system.query(world).length) system.runAll(world);
   }
+};
+
+const enum WarmFlag {
+  /** Manual (negative depth): never stepped. */
+  Skip = 0,
+  /** Runs when its query has entities. */
+  Query = 1,
+  /** runEmpty: runs every step. */
+  Always = 2,
+}
+/**
+ * Each system's WarmFlag, per step list, made again when the list's length changes. Read from a
+ * typed array, not from each system's class: those reads (constructor, depth, runEmpty) see as many
+ * shapes as there are systems, and their lookups make garbage while the warm step is unoptimized.
+ */
+const WARM_FLAGS = new WeakMap<readonly SystemImpl[], Uint8Array>();
+const warmFlags = (systems: readonly SystemImpl[]) => {
+  let flags = WARM_FLAGS.get(systems);
+  if (flags && flags.length === systems.length) return flags;
+  flags = new Uint8Array(systems.length);
+  for (let i = 0; i < systems.length; i++) {
+    const type = systems[i].constructor as typeof SystemImpl;
+    flags[i] = type.depth < 0 ? WarmFlag.Skip : type.runEmpty ? WarmFlag.Always : WarmFlag.Query;
+  }
+  WARM_FLAGS.set(systems, flags);
+  return flags;
 };
 
 export interface ChunkModule {
@@ -301,8 +332,83 @@ const atLeast = (buffer: Uint8Array | null, need: number) => {
 };
 
 /** Sends `length` bytes of `buffer` (which the caller keeps): copied by a transport that copies, else as a copy of their own. */
+/** An applied post's bytes, let go. */
+const NO_BYTES = new Uint8Array(0);
 /** applyPosts' order: by source chunk, then by when each was posted. */
-const bySourceThenSeq = (a: Post, b: Post) => a.source - b.source || a.seq - b.seq;
+const postBefore = (a: Post, b: Post) => a.source < b.source || (a.source === b.source && a.seq < b.seq);
+/**
+ * Sorts `list` into applyPosts' order in place (a bottom-up merge through `scratch`, grown to fit):
+ * no comparator closure and no array of Array.sort's own. (source, seq) is unique, so any sort agrees.
+ */
+const sortPosts = (list: Post[], scratch: Post[]) => {
+  const n = list.length;
+  if (n < 2) return;
+  while (scratch.length < n) scratch.push(list[0]);
+  let from = list, to = scratch;
+  for (let width = 1; width < n; width *= 2) {
+    for (let lo = 0; lo < n; lo += width * 2) {
+      const mid = Math.min(lo + width, n), hi = Math.min(lo + width * 2, n);
+      let i = lo, j = mid, k = lo;
+      while (i < mid && j < hi) to[k++] = postBefore(from[j], from[i]) ? from[j++] : from[i++];
+      while (i < mid) to[k++] = from[i++];
+      while (j < hi) to[k++] = from[j++];
+    }
+    const swap = from;
+    from = to;
+    to = swap;
+  }
+  if (from !== list) for (let i = 0; i < n; i++) list[i] = from[i];
+};
+/** Lockstep's post numbers this tick per source chunk: open addressing on whole-number keys (no Map, so a chunk key is never boxed to look up, and resetting rebuilds nothing). */
+class SeqTable {
+  private keys = new Float64Array(64);
+  private seqs = new Int32Array(64);
+  private used = new Uint8Array(64);
+  /** The slots in use, to reset only those. */
+  private filled = new Int32Array(32);
+  private count = 0;
+  /** `key`'s next number (from 0 this tick), counted. */
+  next(key: number) {
+    let i = this.slot(key);
+    if (this.used[i]) return this.seqs[i]++;
+    if ((this.count + 1) * 2 > this.used.length) {
+      this.grow();
+      i = this.slot(key);
+    }
+    this.used[i] = 1;
+    this.keys[i] = key;
+    this.seqs[i] = 1;
+    this.filled[this.count++] = i;
+    return 0;
+  }
+  reset() {
+    for (let i = 0; i < this.count; i++) this.used[this.filled[i]] = 0;
+    this.count = 0;
+  }
+  /** The slot holding `key`, or the empty one where it would go. */
+  private slot(key: number) {
+    const used = this.used, keys = this.keys, mask = used.length - 1;
+    let i = (Math.imul((key >>> 0) ^ Math.imul(Math.floor(key / 4294967296) | 0, 0x85ebca6b), 0x9e3779b1) >>> 0) & mask;
+    while (used[i] && keys[i] !== key) i = (i + 1) & mask;
+    return i;
+  }
+  private grow() {
+    const keys = this.keys, seqs = this.seqs, filled = this.filled, count = this.count;
+    const size = this.used.length * 2;
+    this.keys = new Float64Array(size);
+    this.seqs = new Int32Array(size);
+    this.used = new Uint8Array(size);
+    this.filled = new Int32Array(size / 2);
+    for (let n = 0; n < count; n++) {
+      const from = filled[n];
+      const i = this.slot(keys[from]);
+      this.used[i] = 1;
+      this.keys[i] = keys[from];
+      this.seqs[i] = seqs[from];
+      this.filled[n] = i;
+    }
+  }
+}
 const sendBytes = (transport: ChunkTransport, buffer: Uint8Array, length: number) => {
   if (transport.sendFrom) transport.sendFrom(buffer, 0, length);
   else transport.send(buffer.slice(0, length), true);
@@ -390,6 +496,10 @@ export class ChunkHost {
   private readonly stamped = new Map<number, { connection: Connection | null; bytes: Uint8Array }[]>();
   /** In lockstep, the posts to apply at each tick, this host's and its peers'. */
   private readonly posts = new Map<number, Post[]>();
+  /** Posts and per-tick lists applied, kept to fill again (queuePost), and applyPosts' sort scratch. */
+  private readonly freePosts: Post[] = [];
+  private readonly freeLists: Post[][] = [];
+  private readonly sortScratch: Post[] = [];
   /** In lockstep, the last tick each peer finished (Op.Done). */
   private readonly peerDone = new Map<number, number>();
   /** The tick this host's clock started at (Op.Resume): every peer counts as having finished the ticks before it. */
@@ -397,7 +507,7 @@ export class ChunkHost {
   /** In lockstep, the chunks stepped hot (stamped Tier). */
   private readonly simHot = new Set<number>();
   /** In lockstep, each chunk's next post number this tick. */
-  private readonly seqs = new Map<number, number>();
+  private readonly seqs = new SeqTable();
   /** Chunks in key order (lockstep steps them so), rebuilt when chunks come or go. */
   private ordered: Chunk[] | null = null;
   /** The chunks in the map's own order, made again only after one comes or goes (tick walks it: no iterator a tick). */
@@ -527,7 +637,7 @@ export class ChunkHost {
         return;
       }
       clock[INTERVAL] = 1000 / (this.module.tickRate * clock[SPEED]);
-      if (!this.canTick()) {
+      if (!this.tick()) {
         // Held by the campaign clock: wait for the slow host instead of skipping ahead.
         clock[DUE] = performance.now() + clock[INTERVAL];
         if (this.lead > 0) {
@@ -538,7 +648,6 @@ export class ChunkHost {
         this.timer = setTimeout(loop, clock[INTERVAL]);
         return;
       }
-      this.tick();
       const interval = clock[INTERVAL];
       clock[DUE] += interval;
       const now = performance.now();
@@ -657,7 +766,7 @@ export class ChunkHost {
           this.module.loadShared?.(message.shared.slice());
           this.touchAll();
         }
-        for (const { tick, ...post } of message.posts) this.queuePost(tick, { ...post, bytes: post.bytes.slice() });
+        for (const post of message.posts) this.queuePost(post.tick, post.kind, post.source, post.seq, post.bytes.slice());
         break;
       case Op.Tier:
         if (connection) this.subscribe(connection, message.space, message.cx, message.cy, message.tier, message.snapshotEvery);
@@ -777,7 +886,7 @@ export class ChunkHost {
   private peerPost(bytes: Uint8Array) {
     const head = this.postHead;
     if (head.tick < this.tickCount) this.log(2, `Lockstep: a post for tick ${head.tick} came after it ran (now ${this.tickCount})`);
-    this.queuePost(head.tick, { kind: head.kind, source: head.source, seq: head.seq, bytes });
+    this.queuePost(head.tick, head.kind, head.source, head.seq, bytes);
   }
 
   /**
@@ -801,9 +910,18 @@ export class ChunkHost {
     else this.simHot.delete(key);
   }
 
-  private queuePost(tick: number, post: Post) {
+  private queuePost(tick: number, kind: PostKind, source: number, seq: number, bytes: Uint8Array) {
     let list = this.posts.get(tick);
-    if (!list) this.posts.set(tick, (list = []));
+    if (!list) this.posts.set(tick, (list = this.freeLists.pop() ?? []));
+    const post = this.freePosts.pop();
+    if (!post) {
+      list.push({ kind, source, seq, bytes });
+      return;
+    }
+    post.kind = kind;
+    post.source = source;
+    post.seq = seq;
+    post.bytes = bytes;
     list.push(post);
   }
 
@@ -813,10 +931,9 @@ export class ChunkHost {
    */
   private post(kind: PostKind, source: number, to: number | null, bytes: Uint8Array) {
     const tick = this.running + this.lead;
-    const seq = this.seqs.get(source) ?? 0;
-    this.seqs.set(source, seq + 1);
+    const seq = this.seqs.next(source);
     const host = to === null ? null : this.chunks.has(to) ? this.selfIndex : this.route.get(to);
-    if (to === null || host === this.selfIndex) this.queuePost(tick, { kind, source, seq, bytes });
+    if (to === null || host === this.selfIndex) this.queuePost(tick, kind, source, seq, bytes);
     if (to !== null && host === this.selfIndex) return;
     // Written once into the host's writer, then copied into each link's batch (sendBytes): no message buffer of its own.
     const message = encodePostInto(this.postWriter.reset(), tick, kind, source, seq, bytes);
@@ -837,7 +954,7 @@ export class ChunkHost {
     const list = this.posts.get(tick);
     if (!list) return;
     this.posts.delete(tick);
-    list.sort(bySourceThenSeq);
+    sortPosts(list, this.sortScratch);
     for (let i = 0; i < list.length; i++) {
       const post = list[i];
       if (post.kind === PostKind.Module) {
@@ -848,6 +965,13 @@ export class ChunkHost {
       const message = decodeMessage(post.bytes) as Extract<Message, { op: Op.Transfer }>;
       this.land(message);
     }
+    // Applied: the posts and their list go back to be filled again (what they held is the receivers').
+    for (let i = 0; i < list.length; i++) {
+      list[i].bytes = NO_BYTES;
+      this.freePosts.push(list[i]);
+    }
+    empty(list);
+    this.freeLists.push(list);
   }
 
   /** A posted hand-off lands in its chunk; what it can't take goes back, posted like any hand-off. */
@@ -1086,6 +1210,9 @@ export class ChunkHost {
 
   /** Runs one tick; returns false (doing nothing) while the campaign clock holds this host. */
   tick(): boolean {
+    // Read campaign limits and peer completions before deciding whether lockstep holds this tick.
+    for (let i = 0; i < this.connections.length; i++) this.connections[i].transport.poll?.();
+    for (let i = 0; i < this.peerLinks.length; i++) this.peerLinks[i].poll?.();
     if (!this.canTick()) return false;
     const profiler = this.profiler;
     const start = performance.now();
@@ -1099,7 +1226,7 @@ export class ChunkHost {
     const lockstep = this.lead > 0;
     if (lockstep) {
       this.running = tick;
-      if (this.seqs.size) this.seqs.clear();
+      this.seqs.reset();
       const stamped = this.stamped.get(tick);
       if (stamped) {
         this.stamped.delete(tick);

@@ -272,3 +272,105 @@ describe("port batching", () => {
     receiver.close?.();
   });
 });
+
+describe("port ring", () => {
+  const settle = async () => {
+    for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  /** A sender's posts, by kind (ring setup, doorbell, space, out-of-band buffer, other). */
+  const watchPosts = (port: MessagePort) => {
+    const posts: string[] = [];
+    const post = port.postMessage.bind(port);
+    port.postMessage = ((data: any, transfer?: Transferable[]) => {
+      posts.push(data?.yageRing ? "ring" : data === 1 ? "bell" : data === 2 ? "space" : data instanceof ArrayBuffer ? `buffer ${new Uint8Array(data)[0]}` : "other");
+      return post(data, transfer as Transferable[]);
+    }) as typeof port.postMessage;
+    return posts;
+  };
+  const filled = (length: number, value: number) => new Uint8Array(length).fill(value);
+  const summary = (bytes: Uint8Array) => `${bytes.byteLength}x${bytes[0]}${bytes.every((b) => b === bytes[0]) ? "" : "!"}`;
+
+  it("delivers in order through the ring, wrapping and out of band, woken by doorbells when nobody polls", async () => {
+    const channel = new MessageChannel();
+    const posts = watchPosts(channel.port1);
+    const sender = portTransport(channel.port1 as any, undefined, { batch: true, ring: true });
+    const receiver = portTransport(channel.port2 as any);
+    const got: string[] = [];
+    receiver.onMessageAt?.((buffer, offset, length) => got.push(summary(buffer.subarray(offset, offset + length))));
+    const want: string[] = [];
+    // Tasks of mid-sized messages: ~2.6 MB through a 1 MB ring wraps it twice and more.
+    for (let task = 0; task < 26; task++) {
+      for (let k = 0; k < 4; k++) {
+        const length = 20_000 + task * 37 + k * 1001;
+        sender.send(filled(length, (task * 4 + k) & 255));
+        want.push(`${length}x${(task * 4 + k) & 255}`);
+      }
+      if (task === 10) {
+        sender.send(filled(700_000, 77)); // past half the ring: its own buffer, in its place
+        want.push("700000x77");
+      }
+      await settle();
+    }
+    expect(got).toEqual(want);
+    expect(posts[0]).toBe("ring");
+    expect(posts.filter((p) => p === "buffer 253").length).toBe(1);
+    expect(posts.some((p) => p === "bell")).toBe(true);
+    sender.close?.();
+    receiver.close?.();
+  });
+
+  it("posts nothing to a receiver that polls", async () => {
+    const channel = new MessageChannel();
+    const posts = watchPosts(channel.port1);
+    const sender = portTransport(channel.port1 as any, undefined, { batch: true, ring: true });
+    const receiver = portTransport(channel.port2 as any);
+    const got: number[] = [];
+    receiver.onMessageAt?.((buffer, offset) => got.push(buffer[offset]));
+    sender.send(new Uint8Array([1]));
+    await settle();
+    expect(got).toEqual([1]);
+    // A frame loop: the sender sends, the receiver polls, again and again.
+    for (let frame = 2; frame < 40; frame++) {
+      sender.send(new Uint8Array([frame]));
+      await Promise.resolve();
+      receiver.poll?.();
+    }
+    const before = posts.length;
+    for (let frame = 40; frame < 80; frame++) {
+      sender.send(new Uint8Array([frame]));
+      await Promise.resolve();
+      receiver.poll?.();
+    }
+    await settle();
+    expect(posts.length).toBe(before);
+    expect(got).toEqual(Array.from({ length: 79 }, (_, i) => i + 1));
+    // The receiver stops polling: a doorbell wakes it after a few quiet tasks.
+    for (let n = 80; n < 100; n++) {
+      sender.send(new Uint8Array([n]));
+      await settle();
+    }
+    expect(got.length).toBe(99);
+    expect(posts.slice(before)).toContain("bell");
+    sender.close?.();
+    receiver.close?.();
+  });
+
+  it("holds what the full ring can't take and sends it once the receiver has read", async () => {
+    const channel = new MessageChannel();
+    const posts = watchPosts(channel.port1);
+    const sender = portTransport(channel.port1 as any, undefined, { batch: true, ring: true });
+    const receiver = portTransport(channel.port2 as any);
+    const got: string[] = [];
+    receiver.onMessage((bytes) => got.push(summary(bytes)));
+    // One task: three of 400 KB can't all be in a 1 MB ring.
+    sender.send(filled(400_000, 1));
+    sender.send(filled(400_000, 2));
+    sender.send(filled(400_000, 3));
+    sender.send(new Uint8Array([4]));
+    await settle();
+    expect(got).toEqual(["400000x1", "400000x2", "400000x3", "1x4"]);
+    expect(posts.filter((p) => p.startsWith("buffer")).length).toBe(0);
+    sender.close?.();
+    receiver.close?.();
+  });
+});

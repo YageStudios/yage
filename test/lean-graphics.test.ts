@@ -50,3 +50,137 @@ test("lean graphics batch the same colours, UV count, styles and vertices as Pix
   lean.destroy();
   stock.destroy();
 });
+
+test("convex quad shortcut matches Pixi for both windings, transforms, strokes and general fallbacks", () => {
+  const shapes = [
+    [0, 0, 4, 0, 4, 4, 0, 4],
+    [0, 4, 4, 4, 4, 0, 0, 0],
+    [0, 0, 4, 0, 1, 1, 0, 4], // concave
+    [0, 0, 1, 0, 4, 0, 0, 4], // collinear
+    [0, 0, 4, 4, 0, 4, 4, 0], // crossing
+    [0, 0, 4, 0, 0, 4],
+  ];
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  for (let i = 0; i < 100; i++) for (const shape of shapes) for (const hole of [false, true]) {
+    for (const g of [lean, stock]) {
+      g.clear();
+      g.setMatrix(new PIXI.Matrix().rotate(i * .17).scale(.7, i % 2 ? -.9 : 1.3).translate(.13, -.71));
+      g.lineStyle({ width: .7, color: 0x123456, alpha: .31 });
+      g.beginFill(0xffa010, .67).drawPolygon(shape);
+      if (hole) g.beginHole().drawCircle(1, 1, .1).endHole();
+      g.endFill();
+      g.finishPoly(); g.geometry.updateBatches();
+    }
+    expect(lean.geometry.points).toEqual(stock.geometry.points);
+    expect(lean.geometry.indices).toEqual(stock.geometry.indices);
+    expect(lean.geometry.colors).toEqual(stock.geometry.colors);
+    expect(lean.geometry.graphicsData.map(d => d.points)).toEqual(stock.geometry.graphicsData.map(d => d.points));
+  }
+  lean.destroy(); stock.destroy();
+});
+
+test("textured UVs stay exact for full textures, atlas regions and affine matrices", () => {
+  const base = PIXI.BaseTexture.fromBuffer(new Uint8Array(64 * 32 * 4), 64, 32);
+  const full = new PIXI.Texture(base), atlas = new PIXI.Texture(base, new PIXI.Rectangle(8, 4, 16, 12));
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  for (const texture of [full, atlas, PIXI.Texture.WHITE]) for (const matrix of [null, new PIXI.Matrix(1.3, -.7, .2, .9, -.13, 42.7)]) {
+    for (const g of [lean, stock]) {
+      g.clear();
+      // More than one shape covers nonzero vertex/UV offsets and atlas wrapping at negative UVs.
+      g.beginTextureFill({ texture, matrix: matrix ?? undefined, color: 0x918273, alpha: .43 }).drawRect(-123.1, -48.2, 91.7, 52.3).drawCircle(81.3, 19.1, 12.7).endFill();
+      g.finishPoly(); g.geometry.updateBatches();
+    }
+    expect(lean.geometry.points).toEqual(stock.geometry.points);
+    expect(lean.geometry.indices).toEqual(stock.geometry.indices);
+    if (texture !== PIXI.Texture.WHITE || matrix) expect(lean.geometry.uvs).toEqual(stock.geometry.uvs);
+  }
+  lean.destroy(); stock.destroy(); full.destroy(); atlas.destroy(); base.destroy();
+});
+
+test("numeric texture fill setup preserves styles, path boundaries and caller options", () => {
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  const texture = PIXI.Texture.WHITE, matrix = new PIXI.Matrix(1.2, .3, -.4, .9, .1, -.2);
+  const variants = [undefined, {}, { color: "#123456", alpha: .4 }, { texture, color: 0x123456, alpha: .7 }, { texture, matrix, color: 0x123456, alpha: .7 }, { texture, matrix, color: 0, alpha: 0 }, { texture, matrix, color: 0, alpha: -1 }];
+  for (const options of variants) {
+    const before = options ? { ...options } : undefined;
+    for (const g of [lean, stock]) {
+      g.clear();
+      g.beginFill(0x112233, .5).moveTo(1, 2).lineTo(3, 4).lineTo(7, 1);
+      g.beginTextureFill(options).lineTo(11, 7).lineTo(6, 9).endFill();
+      g.beginTextureFill(options).drawRect(1.1, 2.2, 3.3, 4.4).endFill();
+      g.finishPoly(); g.geometry.updateBatches();
+    }
+    expect(lean.geometry.points).toEqual(stock.geometry.points);
+    expect(lean.geometry.indices).toEqual(stock.geometry.indices);
+    expect(lean.geometry.colors).toEqual(stock.geometry.colors);
+    expect(lean.geometry.graphicsData.map(d => d.fillStyle)).toEqual(stock.geometry.graphicsData.map(d => d.fillStyle));
+    expect(options).toEqual(before);
+    expect(matrix).toEqual(new PIXI.Matrix(1.2, .3, -.4, .9, .1, -.2));
+  }
+  lean.destroy(); stock.destroy();
+});
+
+test("quad shortcut preserves Pixi's rounding decisions at large world coordinates", () => {
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  for (const center of [0, 2e7, 1e12]) for (const radius of [1e-4, .1, 10, 1000]) for (const direction of [-1, 1]) for (let i = 0; i < 40; i++) {
+    const points: number[] = [];
+    for (let corner = 0; corner < 4; corner++) {
+      const angle = i * .17 + corner * direction * Math.PI / 2;
+      points.push(center + Math.cos(angle) * radius, center + Math.sin(angle) * radius);
+    }
+    for (const g of [lean, stock]) {
+      g.clear().beginFill(0x918273, .43).drawPolygon(points).endFill();
+      g.finishPoly(); g.geometry.updateBatches();
+    }
+    expect(lean.geometry.points).toEqual(stock.geometry.points);
+    expect(lean.geometry.indices, `${center}/${radius}/${i}`).toEqual(stock.geometry.indices);
+  }
+  lean.destroy(); stock.destroy();
+});
+
+test("round shape fans and packed attributes match Pixi across changing dense geometry", () => {
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  let previous: unknown;
+  let capacity = 0;
+  for (const count of [40, 3, 80, 0, 140, 4]) for (const hole of [false, true]) {
+    for (const g of [lean, stock]) {
+      g.clear();
+      g.setMatrix(new PIXI.Matrix(1.2, -.3, .4, .7, -.2, 19.1));
+      for (let i = 0; i < count; i++) {
+        g.beginFill((i * 1234567) & 0xffffff, .43);
+        if (i % 3 === 0) g.drawCircle(i + .17, i - .31, 12.3);
+        else if (i % 3 === 1) g.drawEllipse(i + .13, i - .27, 17.1, 9.7);
+        else g.drawRoundedRect(i + .11, i - .29, 37.3, 18.7, i % 4 ? 3.1 : 0);
+        if (hole) g.beginHole().drawCircle(i + .17, i - .31, 1.1).endHole();
+        g.endFill();
+      }
+      g.finishPoly(); g.geometry.updateBatches();
+    }
+    expect(lean.geometry.points).toEqual(stock.geometry.points);
+    expect(lean.geometry.indices).toEqual(stock.geometry.indices);
+    expect(lean.geometry.colors).toEqual(stock.geometry.colors);
+    if (!count) continue;
+    const actual: unknown = lean.geometry._buffer.data;
+    const original: unknown = stock.geometry._buffer.data;
+    if (!(actual instanceof Float32Array) || !(original instanceof ArrayBuffer)) throw new Error("Expected direct packed geometry");
+    // LeanGeometry intentionally samples (0,0) for white untransformed fills.
+    const originalFloats = new Float32Array(original);
+    for (let i = 0; i < originalFloats.length; i += 6) { originalFloats[i + 2] = 0; originalFloats[i + 3] = 0; }
+    const usedBytes = lean.geometry.points.length * 12;
+    expect(new Uint8Array(actual.buffer, actual.byteOffset, usedBytes)).toEqual(new Uint8Array(original));
+    if (usedBytes <= capacity) expect(actual).toBe(previous);
+    previous = actual; capacity = actual.byteLength;
+  }
+  lean.destroy(); stock.destroy();
+});
+
+test("drawingMatrix exposes the command transform independently of display position and clears with geometry", () => {
+  const g = new LeanGraphics(), matrix = new PIXI.Matrix().translate(-27000000, -22000000);
+  try {
+    expect(g.drawingMatrix).toBeNull();
+    g.position.set(27000000, 22000000); g.setMatrix(matrix);
+    expect(g.drawingMatrix).toBe(matrix);
+    expect(g.position.x).toBe(27000000);
+    g.clear(); expect(g.drawingMatrix).toBeNull();
+  } finally { g.destroy(); }
+});

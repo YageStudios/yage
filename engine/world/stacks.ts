@@ -42,7 +42,14 @@ export const stackSystems = (world: World, name: string): readonly SystemImpl<an
   if (!byName) stacks.set(world, (byName = new Map()));
   let list = byName.get(name);
   if (list) return list;
-  list = world.systems
+  list = buildStack(world, name);
+  byName.set(name, list);
+  return list;
+};
+
+// The filter captures name: keeping it in the cache lookup allocates a closure context even on hits.
+const buildStack = (world: World, name: string): SystemImpl<any>[] => {
+  const list = world.systems
     .filter((system) => classOf(system).stack === name)
     .map((system, index) => ({ system, index }))
     .sort((a, b) => {
@@ -55,7 +62,6 @@ export const stackSystems = (world: World, name: string): readonly SystemImpl<an
     if (classOf(system).depth >= 0)
       throw new Error(`yage stacks: ${classOf(system).name} is in stack "${name}" but has depth ${classOf(system).depth}; stack systems need depth -1 so the main step skips them`);
   }
-  byName.set(name, list);
   return list;
 };
 

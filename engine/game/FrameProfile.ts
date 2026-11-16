@@ -106,19 +106,19 @@ export interface FrameProfile {
 }
 
 const RECENT = 600;
+const TOTAL = 0, MAX = 1, WINDOW_TOTAL = 2, WINDOW_MAX = 3, FRAME = 4;
+// The open window's numbers (see Stat.ms).
+const W_START = 0, W_FRAMES = 1, W_TOTAL = 2, W_MAX = 3, W_LONG = 4, W_LONG_MS = 5;
 const FRAMES = 3600;
 
 type Stat = {
   name: string;
   kind: "step" | "draw";
   calls: number;
-  total: number;
-  max: number;
   recent: Float32Array;
   cursor: number;
-  windowTotal: number;
-  windowMax: number;
-  frameMs: number;
+  /** TOTAL, MAX, WINDOW_TOTAL, WINDOW_MAX and FRAME ms: a double in an object field is a fresh heap number on every write. */
+  ms: Float64Array;
   /** Already in this frame's `ran`. */
   seen: boolean;
 };
@@ -154,13 +154,17 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
   let stopped = false;
   let worst: WorstFrame[] = [];
   let windows: FrameWindow[] = [];
-  let win = { start: started, frames: 0, total: 0, max: 0, longTasks: 0, longTaskMs: 0, meta: {} as FrameMeta };
+  const win = new Float64Array(6);
+  win[W_START] = started;
+  let winMeta: FrameMeta = {};
+  /** topSystems' scratch, refilled per window. */
+  const ranked: Stat[] = [];
 
   const statOf = (system: SystemImpl<any>, kind: "step" | "draw") => {
     const name = system.constructor.name;
     let stat = stats.get(name);
     if (!stat) {
-      stat = { name, kind, calls: 0, total: 0, max: 0, recent: new Float32Array(RECENT), cursor: 0, windowTotal: 0, windowMax: 0, frameMs: 0, seen: false };
+      stat = { name, kind, calls: 0, ms: new Float64Array(5), recent: new Float32Array(RECENT), cursor: 0, seen: false };
       stats.set(name, stat);
     }
     return stat;
@@ -181,7 +185,7 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
           stat.seen = true;
           ran.push(stat);
         }
-        stat.frameMs += now() - t;
+        stat.ms[FRAME] += now() - t;
       }
     } as typeof system.runAll;
   };
@@ -207,8 +211,8 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
     if (typeof PerformanceObserver !== "undefined" && PerformanceObserver.supportedEntryTypes?.includes("longtask")) {
       observer = new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) {
-          win.longTasks++;
-          win.longTaskMs += entry.duration;
+          win[W_LONG]++;
+          win[W_LONG_MS] += entry.duration;
         }
       });
       observer.observe({ type: "longtask" });
@@ -217,11 +221,28 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
     observer = undefined;
   }
 
-  const topSystems = <T>(pick: (s: Stat) => number, make: (s: Stat) => T) =>
-    [...stats.values()].filter((s) => pick(s) > 0).sort((a, b) => pick(b) - pick(a)).slice(0, top).map(make);
+  /** The window's costliest systems (by window total, ties in first-seen order), without sorting copies. */
+  const topSystems = () => {
+    empty(ranked);
+    for (const s of stats.values()) {
+      const total = s.ms[WINDOW_TOTAL];
+      if (!(total > 0)) continue;
+      let i = ranked.length;
+      while (i > 0 && ranked[i - 1].ms[WINDOW_TOTAL] < total) i--;
+      if (i >= top) continue;
+      // Shift the tail down by hand: splice returns an array.
+      if (ranked.length < top) ranked.push(s);
+      for (let j = ranked.length - 1; j > i; j--) ranked[j] = ranked[j - 1];
+      ranked[i] = s;
+    }
+    const out: [string, number, number][] = [];
+    for (let i = 0; i < ranked.length; i++) out.push([ranked[i].name, ranked[i].ms[WINDOW_TOTAL], ranked[i].ms[WINDOW_MAX]]);
+    empty(ranked);
+    return out;
+  };
 
   const windowOf = (at: number): FrameWindow => {
-    const seconds = Math.max(1e-3, (at - win.start) / 1000);
+    const seconds = Math.max(1e-3, (at - win[W_START]) / 1000);
     let gauges: Record<string, number> = {};
     try {
       gauges = options.gauges?.() ?? {};
@@ -230,23 +251,24 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
     }
     return {
       at: at - started,
-      frames: win.frames,
-      fps: win.frames / seconds,
-      mean: win.frames ? win.total / win.frames : 0,
-      max: win.max,
-      longTasks: win.longTasks,
-      longTaskMs: win.longTaskMs,
-      meta: metaOf(win.meta),
+      frames: win[W_FRAMES],
+      fps: win[W_FRAMES] / seconds,
+      mean: win[W_FRAMES] ? win[W_TOTAL] / win[W_FRAMES] : 0,
+      max: win[W_MAX],
+      longTasks: win[W_LONG],
+      longTaskMs: win[W_LONG_MS],
+      meta: metaOf(winMeta),
       gauges,
-      systems: topSystems((s) => s.windowTotal, (s) => [s.name, s.windowTotal, s.windowMax] as [string, number, number]),
+      systems: topSystems(),
     };
   };
 
   const closeWindow = (at: number) => {
     windows.push(windowOf(at));
     if (windows.length > windowsKeep) windows.shift();
-    for (const s of stats.values()) s.windowTotal = s.windowMax = 0;
-    win = { start: at, frames: 0, total: 0, max: 0, longTasks: 0, longTaskMs: 0, meta: win.meta };
+    for (const s of stats.values()) s.ms[WINDOW_TOTAL] = s.ms[WINDOW_MAX] = 0;
+    win.fill(0);
+    win[W_START] = at;
   };
 
   wrapAll();
@@ -264,45 +286,46 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
       const t = now();
       const ms = t - clock[0];
       frameRing[frames++ % FRAMES] = ms;
-      win.frames++;
-      win.total += ms;
-      if (ms > win.max) win.max = ms;
-      if (meta) win.meta = meta;
+      win[W_FRAMES]++;
+      win[W_TOTAL] += ms;
+      if (ms > win[W_MAX]) win[W_MAX] = ms;
+      if (meta) winMeta = meta;
       for (let i = 0; i < ran.length; i++) {
-        const s = ran[i];
+        const s = ran[i], n = s.ms, f = n[FRAME];
         s.calls++;
-        s.total += s.frameMs;
-        if (s.frameMs > s.max) s.max = s.frameMs;
-        s.recent[s.cursor++ % RECENT] = s.frameMs;
-        s.windowTotal += s.frameMs;
-        if (s.frameMs > s.windowMax) s.windowMax = s.frameMs;
+        n[TOTAL] += f;
+        if (f > n[MAX]) n[MAX] = f;
+        s.recent[s.cursor++ % RECENT] = f;
+        n[WINDOW_TOTAL] += f;
+        if (f > n[WINDOW_MAX]) n[WINDOW_MAX] = f;
       }
       if (worst.length < worstKeep || ms > worst[worst.length - 1].ms) {
-        const systems = ran.slice().sort((a, b) => b.frameMs - a.frameMs).slice(0, top).map((s) => [s.name, s.frameMs] as [string, number]);
+        const systems = ran.slice().sort((a, b) => b.ms[FRAME] - a.ms[FRAME]).slice(0, top).map((s) => [s.name, s.ms[FRAME]] as [string, number]);
         worst.push({ at: clock[0] - started, ms, meta: meta ? metaOf(meta) : {}, systems });
         worst.sort((a, b) => b.ms - a.ms);
         if (worst.length > worstKeep) worst.length = worstKeep;
       }
       for (let i = 0; i < ran.length; i++) {
-        ran[i].frameMs = 0;
+        ran[i].ms[FRAME] = 0;
         ran[i].seen = false;
       }
       empty(ran);
-      if (t - win.start >= windowMs) closeWindow(t);
+      if (t - win[W_START] >= windowMs) closeWindow(t);
     },
     report() {
       const all = [...stats.values()].filter((s) => s.calls > 0);
-      const sum = all.reduce((n, s) => n + s.total, 0) || 1;
+      const sum = all.reduce((n, s) => n + s.ms[TOTAL], 0) || 1;
       return {
         elapsed: now() - started,
         frames,
         frame: spread(frameRing, frames),
         interval: spread(intervalRing, intervals),
         systems: all
-          .sort((a, b) => b.total - a.total)
+          .sort((a, b) => b.ms[TOTAL] - a.ms[TOTAL])
           .map((s) => {
             const recent = spread(s.recent, s.cursor);
-            return { name: s.name, kind: s.kind, calls: s.calls, total: s.total, share: s.total / sum, mean: s.total / s.calls, p95: recent.p95, max: s.max };
+            const total = s.ms[TOTAL];
+            return { name: s.name, kind: s.kind, calls: s.calls, total, share: total / sum, mean: total / s.calls, p95: recent.p95, max: s.ms[MAX] };
           }),
         worst: worst.map((w) => ({ ...w, systems: w.systems.map((s) => [...s] as [string, number]) })),
         windows: windows.slice(),
@@ -317,9 +340,12 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
       clock[1] = -1;
       worst = [];
       windows = [];
-      win = { start: started, frames: 0, total: 0, max: 0, longTasks: 0, longTaskMs: 0, meta: {} };
+      win.fill(0);
+      win[W_START] = started;
+      winMeta = {};
       for (const s of stats.values()) {
-        s.calls = s.total = s.max = s.cursor = s.windowTotal = s.windowMax = s.frameMs = 0;
+        s.calls = s.cursor = 0;
+        s.ms.fill(0);
         s.seen = false;
         s.recent.fill(0);
       }

@@ -253,6 +253,15 @@ export class ChunkPool {
     return handle.index;
   }
 
+  /**
+   * Reads every host's arrived messages now (ChunkTransport.poll): call it once a frame, before the
+   * frame reads the pool, and the hosts post the page nothing (no message event, no garbage).
+   */
+  poll() {
+    const hosts = this.hosts;
+    for (let i = 0; i < hosts.length; i++) hosts[i].transport.poll?.();
+  }
+
   on(events: ChunkPoolEvents) {
     Object.assign(this.events, events);
     return this;

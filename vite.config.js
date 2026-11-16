@@ -16,7 +16,7 @@ export default defineConfig({
     // remove once a fixed minecs release is installed.
     server: { deps: { inline: ["minecs"] } },
     // Node suites have dedicated runners; browser e2e suites use their own config.
-    exclude: ["test/tooling/**", "test/ui-final/**", "test/e2e/**", "node_modules/**", "dist/**"],
+    exclude: ["test/tooling/**", "test/ui-final/**", "test/e2e/**", "**/*.gc.test.ts", "node_modules/**", "dist/**", ".claude/**", "tmp/**"],
   },
   resolve: {
     conditions: ["yage-source", "module", "browser", "development|production"],
