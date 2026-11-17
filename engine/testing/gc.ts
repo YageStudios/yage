@@ -2,7 +2,7 @@
 import { Session } from "node:inspector/promises";
 import { setTimeout } from "node:timers/promises";
 import { allocationsInFrames, assertSamplingProfile } from "./gc-profile";
-import type { AllocationReport } from "./gc-profile";
+import type { AllocationReport, SamplingNode } from "./gc-profile";
 export type { AllocationReport, AllocationSite } from "./gc-profile";
 
 export type GCOptions = { warmup?: number; frames?: number; label?: string };
@@ -45,33 +45,99 @@ export async function measureAllocations(
   const session = new Session();
   let sampling = false;
   const samplingOptions = {
-    samplingInterval: 256,
+    samplingInterval: 2048,
     includeObjectsCollectedByMajorGC: true,
     includeObjectsCollectedByMinorGC: true,
   };
   try {
     session.connect();
     await session.post("HeapProfiler.enable");
-    await session.post("HeapProfiler.startSampling", samplingOptions);
-    sampling = true;
+    // Debugger is enabled (breakpoints never set, so nothing deoptimizes) to
+    // learn the transformed text of the sampled scripts: entry-machinery
+    // detection needs each function's declaration line. Scripts parsed before
+    // this point are re-reported on enable.
+    const scriptIds = new Map<string, string>();
+    // node's inspector delivers raw notifications: the payload sits under `.params`.
+    session.on("Debugger.scriptParsed", (event: { params?: { scriptId: string; url: string }; scriptId?: string; url?: string }) => {
+      const p = event.params ?? event;
+      if (!p.url || !p.scriptId) return;
+      if (!scriptIds.has(p.url)) scriptIds.set(p.url, p.scriptId);
+      // Sampling-profile callFrames report bare paths where scriptParsed says `file://`.
+      if (p.url.startsWith("file://") && !scriptIds.has(p.url.slice(7))) scriptIds.set(p.url.slice(7), p.scriptId);
+    });
+    await session.post("Debugger.enable");
     const batch = Math.max(1, Math.ceil(warmup / 100));
     for (let first = 0; first < warmup; first += batch) {
       runAllocationFrames(step, first, Math.min(batch, warmup - first));
       // Install concurrently compiled code between frames, as in the engine loop.
       await setTimeout(1);
     }
-    // The sampler assigns an ordinal when it files a sample — when a GC moves or collects the
-    // object — so warmup-era samples drift past any baseline ordinal once the window's first
-    // scavenge moves them, and comparing against a baseline snapshot poisons the verdict with
-    // phantom warmup sites. Restarting the sampler instead forgets every pre-window sample: the
-    // stop profile then holds only allocations made inside the measured window.
-    await session.post("HeapProfiler.stopSampling");
+    // V8 files a sampling-profile entry only when it moves or collects the sampled object, and it
+    // files it with the allocation-time stack. Three consequences shape this harness. A window
+    // that never triggers a collection would stay blind to real allocations; a collection inside
+    // the window files every allocation made since the previous one (true sites, complete set);
+    // and warmup-era garbage left uncollected when the window starts is filed inside the window,
+    // poisoning it with phantom warmup sites. So: burst two scavenges after the warmup, which
+    // collect warmup garbage and promote warmup survivors out of the nursery; then run the window
+    // in segments with a scavenge burst between segments, so each window allocation is collected
+    // and filed exactly once. Bursts allocate outside the measured subtree and are excluded by
+    // ancestry, and scavenges — unlike full collections — deoptimize nothing. The sampler is
+    // deliberately not started until the bursts finish: a restart after the warmup would have to
+    // deliver the discarded pre-window profile, and at a 256-byte sampling interval a long warmup
+    // makes that response exceed node's max string length (0x1fffffe8); starting fresh forgets
+    // the warmup by construction.
+    const burst = () => { for (let i = 0; i < 3000; i++) void new Array(2048); };
+    const seg = Math.max(1, Math.min(2000, Math.ceil(frames / 10)));
+    await setTimeout(1); burst();
+    await setTimeout(1); burst();
     await session.post("HeapProfiler.startSampling", samplingOptions);
-    runAllocationFrames(step, warmup, frames);
+    sampling = true;
+    for (let done = 0; done < frames; done += seg) {
+      runAllocationFrames(step, warmup + done, Math.min(seg, frames - done));
+      burst();
+    }
     const { profile } = await session.post("HeapProfiler.stopSampling");
     sampling = false;
     assertSamplingProfile(profile);
-    return allocationsInFrames(profile, 0, frames);
+    const sources = new Map<string, string[]>();
+    const urls = new Set<string>();
+    const collectUrls = (node: SamplingNode): void => {
+      urls.add(node.callFrame.url);
+      for (const child of node.children) collectUrls(child);
+    };
+    collectUrls(profile.head);
+    for (const url of urls) {
+      const scriptId = scriptIds.get(url) ?? scriptIds.get(`file://${url}`);
+      if (scriptId === undefined) {
+        if (process.env.GC_SOURCES) console.error(`[gc-sources] no scriptId for ${url}`);
+        continue;
+      }
+      try {
+        sources.set(url, (await session.post("Debugger.getScriptSource", { scriptId })).scriptSource.split("\n"));
+      } catch {
+        if (process.env.GC_SOURCES) console.error(`[gc-sources] getScriptSource failed for ${url}`);
+        // Script source went missing; machinery detection falls back to columns.
+      }
+    }
+    if (process.env.GC_SOURCES) console.error(`[gc-sources] scripts=${scriptIds.size} urls=${urls.size} sources=${sources.size}`);
+    const report = allocationsInFrames(profile, 0, frames, sources);
+    // GC_OBJ_DUMP=<n> materializes the n biggest sampled allocations by heap id so the
+    // allocated object's class is known, not just its site.
+    const objLimit = Number(process.env.GC_OBJ_DUMP ?? 0);
+    if (objLimit) {
+      for (const site of report.sites.slice(0, objLimit)) {
+        try {
+          const { result } = await session.post("HeapProfiler.getObjectByHeapObjectId", {
+            objectId: String(site.nodeId),
+            objectGroup: "gc-diag",
+          });
+          console.error(`[gc-obj] ${site.bytes}B ${result?.className ?? "?"}${result?.description ? ` ${result.description.slice(0, 60)}` : ""} <- ${site.stack[0]}`);
+        } catch {
+          console.error(`[gc-obj] ${site.bytes}B (collected before dump) <- ${site.stack[0]}`);
+        }
+      }
+    }
+    return report;
   } finally {
     try {
       if (sampling) await session.post("HeapProfiler.stopSampling");

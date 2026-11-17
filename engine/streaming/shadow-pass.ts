@@ -610,8 +610,14 @@ let depthWrite: PIXI.State | null = null;
 let blurProgram: PIXI.Program | null = null;
 let coarseProgram: PIXI.Program | null = null;
 
-const bufferOf = () => {
-  const buffer = PIXI.RenderTexture.create({ width: 1, height: 1, resolution: 1 });
+/**
+ * The tops, casts and shade draw at a fraction of the screen's res: the shade march (its heights
+ * march a px at a time toward the sun) is per-pixel work, and the blur smooths the coarser step.
+ * ?shadowScale=0.5 opts in; 1 keeps the buffers at the screen's own res.
+ */
+const SHADE_SCALE = Math.min(1, Math.max(0.25, typeof location === "undefined" ? 1 : Number(new URLSearchParams(location.search).get("shadowScale")) || 1));
+const bufferOf = (resolution = 1) => {
+  const buffer = PIXI.RenderTexture.create({ width: 1, height: 1, resolution });
   buffer.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
   return buffer;
 };
@@ -638,9 +644,9 @@ export class ShadowPass extends PIXI.Container {
   /** Upright sprites' shadows on the ground, as the screen shows them (ChunkScene adds them, ChunkLayerStyle `cast`). */
   readonly casts = new PIXI.Container();
   private readonly heightBuffer = bufferOf();
-  private readonly topBuffer = bufferOf();
-  private readonly castBuffer = bufferOf();
-  private readonly shadeBuffer = bufferOf();
+  private readonly topBuffer = bufferOf(SHADE_SCALE);
+  private readonly castBuffer = bufferOf(SHADE_SCALE);
+  private readonly shadeBuffer = bufferOf(SHADE_SCALE);
   private readonly coarseBuffer = bufferOf();
   private readonly coarseSize = new Float32Array([1, 1]);
   private readonly coarserBuffer = bufferOf();
@@ -732,14 +738,14 @@ export class ShadowPass extends PIXI.Container {
     else {
       this.drawn.shade++;
       const uniforms = this.quad.shader.uniforms;
-      // The shade a screen px (CSS) a buffer px, then blurred onto the screen.
-      uniforms.uRes = 1;
+      // The shade draws SHADE_SCALE buffer px per screen px (CSS), then blurs onto the screen.
+      uniforms.uRes = SHADE_SCALE;
       uniforms.uSunScale = scale;
       uniforms.uSunReach = Math.min(255, this.reach);
       renderInto(renderer, this.shadeBuffer, CLEAR, this.drawShade);
     }
     const blur = this.blur.shader.uniforms;
-    blur.uRes = renderer.view.width / width;
+    blur.uRes = renderer.view.width / width / SHADE_SCALE;
     blur.uBlur = scale >= 2 ? 2 : 1;
     blur.uDarkness = this.darkness * faded;
     this.blur.render(renderer);

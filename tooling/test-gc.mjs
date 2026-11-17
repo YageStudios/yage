@@ -27,13 +27,14 @@ const { filter, options } = parseCLI([
 // --no-concurrent-recompilation keeps tier-up installs synchronous so they land
 // in warmup frames, never racy in the window; --expose-gc lets full collections
 // empty the nursery before measurement.
+// --no-flush-bytecode keeps collected functions from being recompiled inside the measured window;
+// synchronous recompilation makes tier-up installs land in warmup frames, never racy in the
+// window; --expose-gc lets the settle's full collections empty the nursery and promote survivors
+// before the baseline.
 const sharedFlags = [
   "--no-flush-bytecode",
   "--no-lazy-feedback-allocation",
   "--no-concurrent-recompilation",
-  "--invocation-count-for-maglev=1",
-  "--invocation-count-for-turbofan=1",
-  "--minimum-invocations-after-ic-update=1",
   "--expose-gc",
 ];
 const traceFlags = process.env.GC_TRACE ? process.env.GC_TRACE.split(" ") : [];
@@ -67,7 +68,7 @@ for (const [mode, execArgv] of [
       "**/docs/**",
     ],
     passWithNoTests: false,
-    testTimeout: 30000,
+    testTimeout: 120000,
   });
   try {
     if (

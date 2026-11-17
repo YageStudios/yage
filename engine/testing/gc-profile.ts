@@ -20,7 +20,7 @@ export function assertSamplingProfile(
   }
 }
 
-export type AllocationSite = { bytes: number; stack: string[] };
+export type AllocationSite = { bytes: number; stack: string[]; nodeId: number };
 export type AllocationReport = {
   bytes: number;
   frames: number;
@@ -29,28 +29,38 @@ export type AllocationReport = {
 };
 
 /**
- * Samples filed at a function's declaration position (its own entry column on
- * its first line) are V8 interrupt/budget bookkeeping, not app allocations:
- * the entry stack check fires while the frame is on top, and the sampler files
- * the event against the declaration position. Body sites always sit on later
- * lines or at deeper columns, so they keep their samples.
+ * Samples filed at a function's declaration line are V8 interrupt/budget
+ * bookkeeping, not app allocations: the entry stack check fires while the frame
+ * is on top, and the sampler files the event against the function's start
+ * position. With the transformed source available the rule is exact: a line
+ * ending in `{` holds only the signature (body statements start on later
+ * lines), so any sample on it up to the brace is machinery. Without it (script
+ * source unavailable) fall back to a conservative column bound covering the
+ * declaration shapes' start positions (arrow paren, `function` keyword, method
+ * name); one-liner bodies sit deeper on their line and keep their samples.
  */
 function isEntryMachinery(
   frame: SamplingNode["callFrame"],
-  firstLine: Map<string, number>
+  firstLine: Map<string, number>,
+  sources?: Map<string, string[]>
 ): boolean {
   const name = frame.functionName;
-  if (!name) return false;
+  if (!name || frame.lineNumber < 0) return false;
   const key = `${name}\n${frame.url}`;
   if (firstLine.get(key) !== frame.lineNumber) return false;
-  return frame.columnNumber <= name.length + 8;
+  const lines = sources?.get(frame.url);
+  if (!lines) return frame.columnNumber <= name.length + 12;
+  const text = (lines[frame.lineNumber] ?? "").trimEnd();
+  if (text.endsWith("{")) return frame.columnNumber <= text.lastIndexOf("{");
+  return frame.columnNumber <= name.length + 12;
 }
 
 /** Sample ordinals exclude warmup; ancestry excludes inspector traffic outside the synchronous driver. */
 export function allocationsInFrames(
   profile: SamplingProfile,
   firstOrdinal: number,
-  frames: number
+  frames: number,
+  sources?: Map<string, string[]>
 ): AllocationReport {
   const sizes = new Map<number, number>();
   for (const sample of profile.samples) {
@@ -71,9 +81,14 @@ export function allocationsInFrames(
   collectFirstLines(profile.head);
   const sites: AllocationSite[] = [];
   let entryMachineryBytes = 0;
-  // driverLevel counts frames from runAllocationFrames down; its own frame and
-  // the step arrow's frame (level ≤ 1) carry only the harness's own interrupt
-  // bookkeeping, never app allocations.
+  // GC_RAW_DUMP=<n> prints the largest raw sampled nodes inside the driver,
+  // with their verdicts, for diagnosing filter misses like decl-position sites.
+  const rawLimit = Number(process.env.GC_RAW_DUMP ?? 0);
+  const raw: string[] = [];
+  // driverLevel 0 is runAllocationFrames's own frame: its entry and loop
+  // back-edge interrupt bookkeeping, never app allocations. The step arrow's
+  // frame (level 1) is NOT excluded — allocations written inside the step body
+  // are exactly what the measurements must catch.
   function visit(node: SamplingNode, inside: boolean, driverLevel: number, stack: string[]) {
     const frame = node.callFrame;
     const isDriver = frame.functionName === "runAllocationFrames";
@@ -88,15 +103,29 @@ export function allocationsInFrames(
     const bytes = sizes.get(node.id) ?? 0;
     sizes.delete(node.id);
     if (inside && bytes) {
-      if (level <= 1 || isEntryMachinery(frame, firstLine))
-        entryMachineryBytes += bytes;
-      else sites.push({ bytes, stack: next });
+      const machinery = level === 0 || isEntryMachinery(frame, firstLine, sources);
+      if (machinery) entryMachineryBytes += bytes;
+      else sites.push({ bytes, stack: next, nodeId: node.id });
+      if (rawLimit && raw.length < rawLimit)
+        raw.push(
+          `  ${bytes}B L${level}${machinery ? " machinery" : ""} ${
+            frame.functionName || "(anonymous)"
+          } ${frame.url}:${frame.lineNumber + 1}:${frame.columnNumber} kids=${
+            node.children.length
+          }`
+        );
     }
     for (const child of node.children) visit(child, inside, level, next);
   }
   visit(profile.head, false, -2, []);
   if (sizes.size)
     throw new Error("Allocation samples reference missing profile nodes");
+  if (raw.length) {
+    raw.sort((a, b) => (Number(b.match(/^  (\d+)/)![1]) || 0) - (Number(a.match(/^  (\d+)/)![1]) || 0));
+    console.error(
+      `[gc-raw-dump] entryMachineryBytes=${entryMachineryBytes} sitesBytes=${sites.reduce((s, x) => s + x.bytes, 0)}\n${raw.join("\n")}`
+    );
+  }
   sites.sort((a, b) => b.bytes - a.bytes);
   return {
     bytes: sites.reduce((sum, site) => sum + site.bytes, 0),

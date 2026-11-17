@@ -146,6 +146,10 @@ export type GameModel = World & {
   ) => void;
 };
 
+/** Compiled actives queries by component, so per-frame lookups skip rebuilding the query key (which allocates). */
+const activesQueries = new WeakMap<object, ReturnType<typeof defineQuery>>();
+const EMPTY_ACTIVES = Object.freeze([]) as unknown as number[];
+
 const MAX_ENTITY_DIAGNOSTIC_ROW_LIMIT = 50;
 
 const isMaxEntityError = (error: unknown): boolean => {
@@ -888,9 +892,11 @@ export const GameModel = ({
     getComponentActives: (type: string | typeof Schema) => {
       const component = type instanceof Function ? type : getComponentByType(type);
       if (!component) {
-        return [];
+        return EMPTY_ACTIVES;
       }
-      return defineQuery([component])(world);
+      let query = activesQueries.get(component);
+      if (!query) activesQueries.set(component, (query = defineQuery([component])));
+      return query(world);
     },
     singleEntity: (key: SingleKey) => singleEntity(world, key),
     single: <T extends Schema>(schema: Constructor<T>) => single(world, schema),

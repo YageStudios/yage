@@ -11,6 +11,7 @@ import { installRunnerAdd } from "./runner-add";
 import { installTaggedAlpha } from "./tagged-alpha";
 import { installColorNoGarbage, installPackNoGarbage } from "./color-no-garbage";
 import { installPixiNoGarbage } from "./pixi-no-garbage";
+import { GpuTimer, type GpuTimerReport } from "./gpu-timer";
 
 export interface PixiViewportOptions {
   /** Hold scene drawing behind a loading screen while the model continues preparing. Default: render every frame. */
@@ -44,6 +45,8 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
   private static activeRoomId = "";
   private static drawLogCount = 0;
   private static options: PixiViewportOptions = {};
+  private static gpuTimer?: GpuTimer;
+  private static diagnostics = false;
   private static releasePackedBatchColors?: () => void;
 
   /** Configure the shared Pixi app. Call before the first PixiViewport entity is created. */
@@ -292,9 +295,92 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
         candidate.visible = roomId === PixiViewportSystem.activeRoomId;
       });
       if (PixiViewportSystem.options.renderWhen?.(gameModel) !== false)
-        PixiViewportSystem.pixiApp.renderer.render(PixiViewportSystem.pixiApp.stage);
+        PixiViewportSystem.renderScreen(PixiViewportSystem.pixiApp.stage);
     }
   };
+
+  /** Per-subtree GPU timing: the stage renders exactly once, naturally; the render entry of
+   * each timed subtree is wrapped so a GPU query brackets just its draws, with a batch flush
+   * inside the span to attribute them. No subtree is ever re-rooted, so the scene graph and
+   * its transforms are untouched. */
+  private static wrapped: { child: PIXI.Container; restore: () => void }[] = [];
+
+  static enableRenderDiagnostics(on: boolean) {
+    PixiViewportSystem.diagnostics = on;
+    if (!on) {
+      PixiViewportSystem.unpatchScene();
+      PixiViewportSystem.gpuTimer?.close();
+      PixiViewportSystem.gpuTimer = undefined;
+    }
+  }
+
+  /** The recent render breakdown: one section per wrapped subtree, costliest first. */
+  static renderStats(): GpuTimerReport | undefined {
+    return PixiViewportSystem.gpuTimer?.snapshot();
+  }
+
+  private static unpatchScene() {
+    for (const { restore } of PixiViewportSystem.wrapped) restore();
+    PixiViewportSystem.wrapped.length = 0;
+  }
+
+  private static patchTree(container: PIXI.Container, prefix: string, depth: number) {
+    // A container and its children are never both wrapped: GL runs one query at a time, so a
+    // nested begin would be dropped and the parent's span would end at its first child.
+    for (let i = 0; i < container.children.length; i++) {
+      const child = container.children[i] as PIXI.Container;
+      if (child.destroyed || PixiViewportSystem.wrapped.some((w) => w.child === child)) continue;
+      // pixi 7.1+ carries a display-object label; older typings hide it.
+      const named = child as unknown as { label?: string; name?: string };
+      const label = `${prefix}/${named.label || named.name || `${child.constructor.name}#${i}`}`;
+      const descend = depth > 0 && child.children.length > 0;
+      if (descend) {
+        PixiViewportSystem.patchTree(child, label, depth - 1);
+        continue;
+      }
+      const original = child.render;
+      child.render = (renderer: PIXI.Renderer) => {
+        const gpu = PixiViewportSystem.gpuTimer;
+        if (!gpu) {
+          original.call(child, renderer);
+          return;
+        }
+        gpu.begin(label);
+        original.call(child, renderer);
+        // Push this subtree's queued geometry inside the query's span.
+        renderer.batch.flush();
+        gpu.end();
+      };
+      PixiViewportSystem.wrapped.push({ child, restore: () => { child.render = original; } });
+    }
+  }
+
+  private static renderScreen(stage: PIXI.Container) {
+    const renderer = PixiViewportSystem.pixiApp.renderer;
+    if (PixiViewportSystem.diagnostics && !PixiViewportSystem.gpuTimer) {
+      const gl = (renderer as unknown as { gl?: WebGL2RenderingContext }).gl;
+      PixiViewportSystem.gpuTimer = new GpuTimer(gl);
+    }
+    const timer = PixiViewportSystem.gpuTimer;
+    if (!timer) {
+      renderer.render(stage);
+      return;
+    }
+    const started = performance.now();
+    try {
+      if (!PixiViewportSystem.wrapped.length) PixiViewportSystem.patchTree(stage, "stage", 3);
+      renderer.render(stage);
+    } catch (error) {
+      // The split must never take the game's render down: fall back to one plain pass.
+      console.warn("[yage-pixi] render diagnostics fell back", error);
+      PixiViewportSystem.unpatchScene();
+      PixiViewportSystem.gpuTimer?.close();
+      PixiViewportSystem.gpuTimer = undefined;
+      PixiViewportSystem.diagnostics = false;
+      renderer.render(stage);
+    }
+    timer.cpuSample(performance.now() - started);
+  }
 
   cleanup(gameModel: ReadOnlyGameModel) {
     // Clean up viewport for this room
@@ -307,6 +393,8 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
 
     // Clean up shared resources if this is the last instance
     if (PixiViewportSystem.instanceCount === 0) {
+      PixiViewportSystem.gpuTimer?.close();
+      PixiViewportSystem.gpuTimer = undefined;
       PixiViewportSystem.releasePackedBatchColors?.();
       PixiViewportSystem.releasePackedBatchColors = undefined;
       if (!PixiViewportSystem.options.app) PixiViewportSystem.pixiApp?.destroy(true);

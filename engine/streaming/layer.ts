@@ -1862,7 +1862,7 @@ export type ChunkSceneOptions = {
 
 const NO_SETS: readonly number[] = [];
 
-type ChunkView = {
+export type ChunkView = {
   cx: number;
   cy: number;
   ground: PIXI.Container;
@@ -1907,8 +1907,8 @@ export class ChunkScene {
   /** Their far-off chunks' pictures, with `farBake` (else null), where the static instances stack. */
   readonly far: FarBake | null;
   readonly views = new Map<number, ChunkView>();
-  /** `views`' values in its order, walked each frame without an iterator. */
-  private readonly viewList: ChunkView[] = [];
+  /** `views`' values in its order, kept in step with it, so per-frame walkers need no iterator. */
+  readonly viewList: ChunkView[] = [];
   /** `views` by row, then column (small whole-number keys: a chunk key boxes a number per lookup), for `viewAt`. */
   private readonly viewRows = new Map<number, Map<number, ChunkView>>();
   /** The chunk's view, if it has one (`views.get(chunkKey(cx, cy))`, without the key). */
@@ -1974,6 +1974,24 @@ export class ChunkScene {
     // the sun's shadows over all of it.
     if (options.roofDepth) this.root.addChild(...under, this.overRoot, this.statics.occluders, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.statics.seeThrough, this.castRoot);
     else this.root.addChild(...under, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.overRoot, this.castRoot);
+    // Named for render diagnostics (PixiViewport's subtree report prefers pixi labels): the panel's
+    // package-prebundle mangles class names, so unlabeled layers show up as `_Container2#0` etc.
+    // yage's pixi typings predate display-object labels, so set them structurally.
+    const nameLayer = (layer: PIXI.Container, label: string) => ((layer as unknown as { label?: string }).label = label);
+    nameLayer(this.lightPass, "light");
+    nameLayer(this.farUnderRoot, "far-under");
+    nameLayer(this.groundRoot, "ground");
+    nameLayer(this.decalRoot, "decals");
+    nameLayer(this.farOverRoot, "far-over");
+    nameLayer(this.staticRoot, "statics");
+    nameLayer(this.overRoot, "roofs");
+    nameLayer(this.shadowRoot, "shadows");
+    nameLayer(this.entityRoot, "entities");
+    nameLayer(this.edgeRoot, "edges");
+    nameLayer(this.castRoot, "cast");
+    if (this.far) nameLayer(this.far.root, "far-bake");
+    nameLayer(this.statics.occluders, "occluders");
+    nameLayer(this.statics.seeThrough, "see-through");
   }
 
   setPalette(palette: number[]) {
