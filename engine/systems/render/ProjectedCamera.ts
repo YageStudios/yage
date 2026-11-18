@@ -43,6 +43,25 @@ export class ProjectedCamera extends PIXI.Container {
     }
   }
 
+  /**
+   * Where `object` sits on the screen (its parent space, for a camera under the stage): its world
+   * transform carried through the view of the nearest camera above it, into `out`. An object under
+   * no camera gets its world transform as it is.
+   */
+  static screenTransform(object: PIXI.DisplayObject, out: PIXI.Matrix) {
+    let camera: PIXI.DisplayObject | null = object.parent;
+    while (camera && !(camera instanceof ProjectedCamera)) camera = camera.parent;
+    if (!camera) return out.copyFrom(object.worldTransform);
+    return camera.carry(object.worldTransform, out);
+  }
+
+  /** What render puts into the projection, applied to `world` (a child's world transform). */
+  private carry(world: PIXI.Matrix, out: PIXI.Matrix) {
+    const parent = this.parent?.worldTransform ?? PIXI.Matrix.IDENTITY;
+    this.inverse.copyFrom(parent).invert();
+    return out.copyFrom(parent).append(this.view).append(this.unshift).append(this.inverse).append(world);
+  }
+
   render(renderer: PIXI.Renderer) {
     if (!this.visible || this.worldAlpha <= 0 || !this.renderable) return;
     const projection = renderer.projection;

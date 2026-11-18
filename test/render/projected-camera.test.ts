@@ -210,3 +210,30 @@ it("carries the rebased camera through shadow/light offscreen passes and restore
   expect(r.shader.syncUniformGroup).toHaveBeenCalled();
   stage.destroy({ children: true });
 });
+
+it("screenTransform puts a nested child where the camera draws it, rebased origin included", () => {
+  const { stage, camera } = scene();
+  stage.position.set(17, -31);
+  stage.scale.set(1.2, 0.8);
+  const group = camera.addChild(new PIXI.Container());
+  group.position.set(160000, 352296900);
+  const child = group.addChild(new BatchProbe());
+  child.beginFill(0xffffff).drawRect(0, 0, 10, 10).endFill();
+  child.position.set(40, 20);
+  camera.setView(4, -640000, -352296900 * 4);
+  stage.updateTransform();
+  const r = renderer();
+  camera.render(r);
+  const screen = ProjectedCamera.screenTransform(child, new PIXI.Matrix());
+  const at = screen.apply(new PIXI.Point(0, 0));
+  expect(at.x).toBeCloseTo(child.screen[0], 2);
+  expect(at.y).toBeCloseTo(child.screen[1], 2);
+  // A camera-less object reads its world transform as the screen.
+  const holder = new PIXI.Container();
+  holder.parent = new PIXI.Container();
+  const loose = holder.addChild(new PIXI.Container());
+  loose.position.set(5, 6);
+  holder.updateTransform();
+  expect(ProjectedCamera.screenTransform(loose, new PIXI.Matrix()).tx).toBe(5);
+  stage.destroy({ children: true });
+});
