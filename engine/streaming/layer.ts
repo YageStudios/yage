@@ -2111,9 +2111,13 @@ export class ChunkScene {
     if (layer.shadow) this.shadowRoot.addChild(layer.shadow);
     if (layer.glow) this.shadowRoot.addChild(layer.glow);
     if (layer.cast) this.castRoot.casts.addChild(layer.cast);
+    // The sun marches over what stands still: props are in its heights and tops, the entities (on
+    // the move every frame, so the march would run every frame) only lay their casts.
     // First: a building drawn over a prop's plan stands over it (what's on a roof is part of the roof's heights).
-    if (layer.heights) this.castRoot.heights.addChildAt(layer.heights, 0);
-    this.castRoot.surfaces.addChild(layer.surface);
+    if (kind !== this.entities) {
+      if (layer.heights) this.castRoot.heights.addChildAt(layer.heights, 0);
+      this.castRoot.surfaces.addChild(layer.surface);
+    }
     this.entityRoot.addChild(layer);
     this.edgeRoot.addChild(layer.edges);
     return layer;

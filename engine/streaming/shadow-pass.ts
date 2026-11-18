@@ -221,7 +221,6 @@ void main() {
 const fragment = `
 precision highp float;
 uniform sampler2D uTops;
-uniform sampler2D uCasts;
 uniform vec2 uView;
 uniform float uRes;
 ${SUN_SHADE}
@@ -238,6 +237,7 @@ void main() {
   float rise = top.g + 256.0 * mod(floor(top.b / 16.0), 2.0) + mod(top.b, 16.0) / ${RISE_FRACTION}.0;
   vec2 ground = p + vec2(0.0, rise * uSunScale);
   float shade = 0.0;
+  float open = 0.0;
   if (top.a > 0.5 && top.a < 254.5) {
     // A sprite's texel on its solid (alpha): never shaded by that solid, a px of slack (its height
     // and plan point are each rounded to within half a px).
@@ -253,18 +253,21 @@ void main() {
     // the foot of its shadow.
     if (inside && own.b > 0.5 / 255.0) shade = 1.0;
     bool covered = inside && own.b < 0.5 / 255.0;
-    // Sprites' shadows lie on open ground only, never up a wall or over a roof.
-    if (h < 0.5 && !covered) shade = max(shade, texture2D(uCasts, p / uView).a);
+    // Sprites' shadows lie on open ground only, never up a wall or over a roof: red marks where the
+    // blur may lay them (the casts move every frame; the march over the statics stays as it was).
+    if (h < 0.5 && !covered) open = 1.0;
     if (!covered && shade < 1.0) shade = max(shade, sunShade(ground, h, 0.5, -1.0));
   }
-  gl_FragColor = vec4(0.0, 0.0, 0.0, shade);
+  gl_FragColor = vec4(open, 0.0, 0.0, shade);
 }
 `;
-/** How far (screen px) the shade's box blur reaches each way, at most. */
+/** How far (buffer px) the shade's blur reaches each way, at most. */
 const BLUR = 2;
 /**
- * The shade laid on the screen through a box `uBlur` px each way (`BLUR` at most): a shadow's
- * edge, stepped by the heights' px, softens over a px or two.
+ * The shade through a gaussian `uBlur` buffer px each way (`BLUR` at most; binomial weights),
+ * one axis a pass (`uDir`): across into a scratch buffer, then down into the blurred one, drawn
+ * only when the shade is. A shadow's edge, stepped by the heights' px, softens over a px or two.
+ * Red carries the open ground (the casts' mask) blurred alike.
  */
 const blurFragment = `
 precision highp float;
@@ -272,18 +275,34 @@ uniform sampler2D uShade;
 uniform vec2 uView;
 uniform float uRes;
 uniform float uBlur;
+uniform vec2 uDir;
+void main() {
+  vec2 at = gl_FragCoord.xy / uRes;
+  vec4 c = texture2D(uShade, at / uView);
+  vec4 n1 = texture2D(uShade, (at + uDir / uRes) / uView) + texture2D(uShade, (at - uDir / uRes) / uView);
+  vec4 sum;
+  if (uBlur > 1.5) {
+    vec4 n2 = texture2D(uShade, (at + 2.0 * uDir / uRes) / uView) + texture2D(uShade, (at - 2.0 * uDir / uRes) / uView);
+    sum = (6.0 * c + 4.0 * n1 + n2) / 16.0;
+  } else sum = (2.0 * c + n1) / 4.0;
+  gl_FragColor = vec4(sum.r, 0.0, 0.0, sum.a);
+}
+`;
+/**
+ * The blurred shade laid on the screen every frame, a sample a px (the sprites' casts, which move,
+ * on its open ground): the march and the blur run only when what they're drawn from changes.
+ */
+const layFragment = `
+precision highp float;
+uniform sampler2D uBlurred;
+uniform sampler2D uCasts;
+uniform vec2 uView;
+uniform float uRes;
 uniform float uDarkness;
 void main() {
-  vec2 at = floor(gl_FragCoord.xy / uRes) + 0.5;
-  float sum = 0.0;
-  float n = 0.0;
-  for (int i = -${BLUR}; i <= ${BLUR}; i++)
-    for (int j = -${BLUR}; j <= ${BLUR}; j++) {
-      if (abs(float(i)) > uBlur || abs(float(j)) > uBlur) continue;
-      sum += texture2D(uShade, (at + vec2(float(i), float(j))) / uView).a;
-      n += 1.0;
-    }
-  gl_FragColor = vec4(0.0, 0.0, 0.0, sum / n * uDarkness);
+  vec2 uv = gl_FragCoord.xy / uRes / uView;
+  vec4 b = texture2D(uBlurred, uv);
+  gl_FragColor = vec4(0.0, 0.0, 0.0, max(b.a, b.r * texture2D(uCasts, uv).a) * uDarkness);
 }
 `;
 
@@ -608,16 +627,17 @@ export const printObject = (print: FramePrint, object: PIXI.DisplayObject) => {
 let program: PIXI.Program | null = null;
 let depthWrite: PIXI.State | null = null;
 let blurProgram: PIXI.Program | null = null;
+let layProgram: PIXI.Program | null = null;
 let coarseProgram: PIXI.Program | null = null;
 
 /**
- * The tops, casts and shade draw at a fraction of the screen's res: the shade march (its heights
- * march a px at a time toward the sun) is per-pixel work, and the blur smooths the coarser step.
- * ?shadowScale=0.5 opts in; 1 keeps the buffers at the screen's own res.
+ * The tops, casts and shade draw at a quarter of the screen's (CSS) res: the shade march (its
+ * heights march a px at a time toward the sun) is per-pixel work, the blur smooths the coarser
+ * step and the lay upsamples it filtered. ?shadowScale=0.125 goes coarser; 1 keeps the screen's res.
  */
-const SHADE_SCALE = Math.min(1, Math.max(0.25, typeof location === "undefined" ? 1 : Number(new URLSearchParams(location.search).get("shadowScale")) || 1));
+const SHADE_SCALE = Math.min(1, Math.max(0.125, typeof location === "undefined" ? 0.25 : Number(new URLSearchParams(location.search).get("shadowScale")) || 0.25));
 const bufferOf = (resolution = 1) => {
-  const buffer = PIXI.RenderTexture.create({ width: 1, height: 1, resolution });
+  const buffer = PIXI.RenderTexture.create({ width: Math.ceil(1 / resolution), height: Math.ceil(1 / resolution), resolution });
   buffer.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
   return buffer;
 };
@@ -647,6 +667,16 @@ export class ShadowPass extends PIXI.Container {
   private readonly topBuffer = bufferOf(SHADE_SCALE);
   private readonly castBuffer = bufferOf(SHADE_SCALE);
   private readonly shadeBuffer = bufferOf(SHADE_SCALE);
+  private readonly blurredBuffer = (() => {
+    const buffer = bufferOf(SHADE_SCALE);
+    buffer.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
+    return buffer;
+  })();
+  /** The blur's across pass, read by its down pass. */
+  private readonly acrossBuffer = bufferOf(SHADE_SCALE);
+  private readonly blurDir = new Float32Array([1, 0]);
+  /** The reach the blurred buffer was last drawn with (0: not drawn). */
+  private blurredWith = 0;
   private readonly coarseBuffer = bufferOf();
   private readonly coarseSize = new Float32Array([1, 1]);
   private readonly coarserBuffer = bufferOf();
@@ -660,6 +690,7 @@ export class ShadowPass extends PIXI.Container {
   private readonly shadeScale = new Float64Array(1);
   private readonly quad: PIXI.Mesh<PIXI.Shader>;
   private readonly blur: PIXI.Mesh<PIXI.Shader>;
+  private readonly lay: PIXI.Mesh<PIXI.Shader>;
   private readonly coarse: PIXI.Mesh<PIXI.Shader>;
   /** What each buffer was last drawn from (`FramePrint`): unchanged, it's kept as drawn. */
   private readonly prints = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint(), shade: new FramePrint() };
@@ -678,10 +709,12 @@ export class ShadowPass extends PIXI.Container {
     program ??= PIXI.Program.from(vertex, fragment, "yage-shadow-pass");
     // The whole screen, in clip space.
     const geometry = new PIXI.Geometry().addAttribute("aVertexPosition", [-1, -1, 1, -1, 1, 1, -1, 1], 2, false, GL_FLOAT as PIXI.TYPES).addIndex([0, 1, 2, 0, 2, 3]);
-    const shader = new PIXI.Shader(program, { uSunHeights: this.heightBuffer, uTops: this.topBuffer, uCasts: this.castBuffer, uView: this.view, uRes: 1, uSunCoarse: this.coarseBuffer, uSunCoarseSize: this.coarseSize, uSunCoarser: this.coarserBuffer, uSunCoarserSize: this.coarserSize, uSunFrame: this.frame, uSunScale: 1, uSunReach: this.reach });
+    const shader = new PIXI.Shader(program, { uSunHeights: this.heightBuffer, uTops: this.topBuffer, uView: this.view, uRes: 1, uSunCoarse: this.coarseBuffer, uSunCoarseSize: this.coarseSize, uSunCoarser: this.coarserBuffer, uSunCoarserSize: this.coarserSize, uSunFrame: this.frame, uSunScale: 1, uSunReach: this.reach });
     this.quad = new PIXI.Mesh(geometry, shader);
     blurProgram ??= PIXI.Program.from(vertex, blurFragment, "yage-shadow-blur");
-    this.blur = new PIXI.Mesh(geometry, new PIXI.Shader(blurProgram, { uShade: this.shadeBuffer, uView: this.view, uRes: 1, uBlur: 1, uDarkness: this.darkness }));
+    this.blur = new PIXI.Mesh(geometry, new PIXI.Shader(blurProgram, { uShade: this.shadeBuffer, uView: this.view, uRes: 1, uBlur: 1, uDir: this.blurDir }));
+    layProgram ??= PIXI.Program.from(vertex, layFragment, "yage-shadow-lay");
+    this.lay = new PIXI.Mesh(geometry, new PIXI.Shader(layProgram, { uBlurred: this.blurredBuffer, uCasts: this.castBuffer, uView: this.view, uRes: 1, uDarkness: this.darkness }));
     coarseProgram ??= PIXI.Program.from(vertex, coarseFragment, "yage-shadow-coarse");
     this.coarse = new PIXI.Mesh(geometry, new PIXI.Shader(coarseProgram, { uHeights: this.heightBuffer, uSize: this.heightSize }));
     this.coarser = new PIXI.Mesh(geometry, new PIXI.Shader(coarseProgram, { uHeights: this.coarseBuffer, uSize: this.coarseSize }));
@@ -711,6 +744,8 @@ export class ShadowPass extends PIXI.Container {
     size(this.topBuffer, width, height);
     size(this.castBuffer, width, height);
     size(this.shadeBuffer, width, height);
+    size(this.blurredBuffer, width, height);
+    size(this.acrossBuffer, width, height);
     // A buffer drawn from what it was last frame, through the same camera, is kept as it is.
     const prints = this.prints;
     const cameras = this.cameras;
@@ -718,7 +753,7 @@ export class ShadowPass extends PIXI.Container {
     const heightsSame = this.printed(cameras.heights, prints.heights, renderer, frame, HEIGHTS);
     const topsSame = this.printed(cameras.tops, prints.tops, renderer, frame, TOPS);
     const castsSame = this.printed(cameras.casts, prints.casts, renderer, frame, CASTS);
-    const shadeSame = this.printed(cameras.shade, prints.shade, renderer, frame, SHADE) && heightsSame && topsSame && castsSame;
+    const shadeSame = this.printed(cameras.shade, prints.shade, renderer, frame, SHADE) && heightsSame && topsSame;
     if (heightsSame) this.drawn.kept.heights++;
     else this.drawHeights(renderer, frame);
     if (topsSame) this.drawn.kept.tops++;
@@ -744,11 +779,25 @@ export class ShadowPass extends PIXI.Container {
       uniforms.uSunReach = Math.min(255, this.reach);
       renderInto(renderer, this.shadeBuffer, CLEAR, this.drawShade);
     }
-    const blur = this.blur.shader.uniforms;
-    blur.uRes = renderer.view.width / width / SHADE_SCALE;
-    blur.uBlur = scale >= 2 ? 2 : 1;
-    blur.uDarkness = this.darkness * faded;
-    this.blur.render(renderer);
+    const box = scale >= 2 ? 2 : 1;
+    if (!shadeSame || this.blurredWith !== box) {
+      this.blurredWith = box;
+      const blur = this.blur.shader.uniforms;
+      blur.uRes = SHADE_SCALE;
+      blur.uBlur = box;
+      blur.uShade = this.shadeBuffer;
+      this.blurDir[0] = 1;
+      this.blurDir[1] = 0;
+      renderInto(renderer, this.acrossBuffer, CLEAR, this.drawBlurred);
+      blur.uShade = this.acrossBuffer;
+      this.blurDir[0] = 0;
+      this.blurDir[1] = 1;
+      renderInto(renderer, this.blurredBuffer, CLEAR, this.drawBlurred);
+    }
+    const lay = this.lay.shader.uniforms;
+    lay.uRes = renderer.view.width / width;
+    lay.uDarkness = this.darkness * faded;
+    this.lay.render(renderer);
     renderer.batch.flush();
     this.renderer = null;
   }
@@ -757,6 +806,7 @@ export class ShadowPass extends PIXI.Container {
   private renderer: PIXI.Renderer | null = null;
   private readonly drawCasts = () => this.casts.render(this.renderer!);
   private readonly drawShade = () => this.quad.render(this.renderer!);
+  private readonly drawBlurred = () => this.blur.render(this.renderer!);
   private readonly drawHeightBuffer = () => this.heights.render(this.renderer!);
   private readonly drawCoarse = () => this.coarse.render(this.renderer!);
   private readonly drawCoarser = () => this.coarser.render(this.renderer!);
@@ -866,6 +916,8 @@ export class ShadowPass extends PIXI.Container {
     this.topBuffer.destroy(true);
     this.castBuffer.destroy(true);
     this.shadeBuffer.destroy(true);
+    this.blurredBuffer.destroy(true);
+    this.acrossBuffer.destroy(true);
     this.coarseBuffer.destroy(true);
     this.coarserBuffer.destroy(true);
     this.quad.destroy();
@@ -873,6 +925,7 @@ export class ShadowPass extends PIXI.Container {
     this.coarser.destroy();
 
     this.blur.destroy();
+    this.lay.destroy();
   }
 }
 
