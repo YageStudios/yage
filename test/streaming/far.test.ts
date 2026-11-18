@@ -4,6 +4,7 @@ vi.unmock("pixi.js");
 import * as PIXI from "pixi.js";
 import { describe, expect, it } from "vitest";
 import { FarBake, type FarInstance } from "yage/streaming/far";
+import { nightLit } from "yage/streaming/statics";
 
 HTMLCanvasElement.prototype.getContext = (() => null) as never;
 
@@ -189,21 +190,60 @@ describe("FarBake", () => {
     expect(tight.bytes).toBeLessThanOrEqual(9 * 128 * 128 * 4);
   });
 
-  it("keeps a picture's depth mesh when only the tint makes it again", () => {
+  it("never makes a picture again for the light: it is drawn unlit and takes the tint as it shows", () => {
     const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
+    const wall = house.under.children[0] as PIXI.Sprite;
+    wall.tint = 0x808080;
+    far.setTint(0x808080);
     far.add(house);
     const depth = vi.spyOn(far as unknown as { bakeDepth: () => void }, "bakeDepth");
     const r = renderer();
+    const tints: number[] = [];
+    (house.under.render as ReturnType<typeof vi.fn>).mockImplementation(() => tints.push(wall.tint as number));
     far.update(r, 0.1, view, 0);
-    expect(depth).toHaveBeenCalledTimes(1);
+    expect(tints).toEqual([0xffffff]);
+    expect(wall.tint).toBe(0x808080);
+    const picture = far.root.children.find((c) => c instanceof PIXI.Sprite) as PIXI.Sprite;
+    expect(picture.tint).toBe(0x808080);
     far.setTint(0x404060);
     far.update(r, 0.1, view, 600);
-    expect(r.render.mock.calls.length).toBeGreaterThan(1);
-    expect(depth).toHaveBeenCalledTimes(1);
+    expect(r.render.mock.calls.length).toBe(1);
+    expect(picture.tint).toBe(0x404060);
     far.changed(house);
     far.update(r, 0.1, view, 1200);
     expect(depth).toHaveBeenCalledTimes(2);
+  });
+
+  it("draws night-lit windows into a picture of their own, over black, shown at the glow as it is now", () => {
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
+    const house = instance(50, 50);
+    const window = nightLit(new PIXI.Sprite(PIXI.Texture.EMPTY));
+    window.alpha = 0.3;
+    house.over.addChild(window);
+    const wall = house.under.children[0] as PIXI.Sprite;
+    far.setTint(0x808080);
+    wall.tint = 0x808080;
+    far.add(house);
+    const r = renderer();
+    const seen: [number, boolean, number][] = [];
+    (house.under.render as ReturnType<typeof vi.fn>).mockImplementation(() => seen.push([wall.tint as number, window.visible, window.alpha]));
+    far.setGlow(0.3);
+    far.update(r, 0.1, view, 0);
+    // The picture unlit without the window; then the windows at full over black.
+    expect(seen).toEqual([[0xffffff, false, 0.3], [0, true, 1]]);
+    expect([wall.tint, window.visible, window.alpha]).toEqual([0x808080, true, 0.3]);
+    const [picture, glow] = far.root.children as PIXI.Sprite[];
+    expect(glow.blendMode).toBe(PIXI.BLEND_MODES.ADD);
+    expect(glow.alpha).toBeCloseTo(0.3);
+    far.setGlow(0.9);
+    far.update(r, 0.1, view, 600);
+    expect(r.render.mock.calls.length).toBe(2);
+    expect(glow.alpha).toBeCloseTo(0.9);
+    expect(picture.visible && glow.visible).toBe(true);
+    far.setGlow(0);
+    far.update(r, 0.1, view, 1200);
+    expect(glow.visible).toBe(false);
   });
 
   it("drops the pictures furthest off the view's ring once past the byte budget", () => {

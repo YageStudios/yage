@@ -14,18 +14,21 @@
  * least one a frame. Pictures are made at the screen's density (halving down from `resolution` as the
  * zoom does), all of them within a byte budget, and kept a few seconds after the zoom leaves their range.
  *
- * A chunk's picture is made again when an instance reaching it is added, built or dropped, when the
- * display tree under one changes (a child added or removed anywhere in it), or when the scene's
- * light tint moves on by more than TINT_STEP a channel: after the view's missing pictures, and no
- * sooner than REBAKE_MS after it was last made. Until then a chunk an instance built, changed or
+ * A chunk's picture is made again when an instance reaching it is added, built or dropped, or when the
+ * display tree under one changes (a child added or removed anywhere in it): after the view's missing
+ * pictures, and no sooner than REBAKE_MS after it was last made. Light never makes one again: a
+ * picture is drawn unlit and takes the scene's tint as it shows, and its night-lit windows
+ * (statics.ts nightLit) are a second picture shown at the scene's glow (setGlow) as it is now.
+ * Re-made per chunk as the light moved, pictures beside each other held light from moments apart:
+ * at dusk the buildings stepped brighter or darker a chunk's square at a time. Until then a chunk an instance built, changed or
  * dropped since reaches shows as it is in place of its picture (which would draw the instance as it
  * was, or not at all, under or over its neighbours), as does one while an instance's over part in
  * it is faded (a roof someone is inside): the inside stacks with the walls around it as the scene
- * does. Other in-place changes are not seen (a light's tint, until it moves on enough): from that far they don't show.
+ * does. Other in-place changes are not seen: from that far they don't show.
  */
 import * as PIXI from "pixi.js";
 import { frameUs, withinFrameUs } from "../game/FrameBudget";
-import { depthMesh, SILHOUETTES } from "./statics";
+import { depthMesh, isEmissive, isNightLit, SILHOUETTES, tintTree } from "./statics";
 import type { Rect } from "./vector";
 import { chunkKey, chunkX, chunkY } from "./coord";
 import { ChunkMap } from "./chunk-map";
@@ -60,8 +63,9 @@ type Tile = {
   /** When its picture was made over the instances as they are (it fades in from then); -Infinity, shown at once. */
   fadeFrom: number;
   depth: PIXI.Mesh<PIXI.Shader> | null;
+  /** Its night-lit windows over black (what stands in front of them), added over the picture at the glow; null with none. */
+  glow: PIXI.Sprite | null;
   dirty: boolean;
-  tint: number;
   /** Texture px per world unit it was made at. */
   res: number;
   /** An instance reaching it was added, built, changed or dropped since its depth mesh (made again only then: a tint or resolution alone leaves it). */
@@ -92,8 +96,6 @@ const shownPieces = (item: FarInstance) => {
     }
   return h;
 };
-/** Channels further apart than this make a picture stale. */
-const TINT_STEP = 6;
 /** Milliseconds a stale picture keeps showing before it is made again (pictures yet to be made come first). */
 const REBAKE_MS = 500;
 /** Out of zoom's way: pictures stay on until the zoom passes `below` by this much. */
@@ -111,9 +113,13 @@ const faded = (now: number, from: number, ms: number) => (ms > 0 ? Math.max(0, M
 /** Milliseconds pictures are kept (hidden) after the zoom passes out of their range, so wheeling back and forth over it doesn't make them all again. */
 const WARM_MS = 4000;
 
-const tintFar = (a: number, b: number) => {
-  for (let shift = 0; shift <= 16; shift += 8) if (Math.abs(((a >> shift) & 255) - ((b >> shift) & 255)) > TINT_STEP) return true;
-  return false;
+/** A tree's emissives (what tintTree leaves): the night-lit, and the rest. Not inside them. */
+const findLights = (object: PIXI.DisplayObject, lit: PIXI.DisplayObject[], other: PIXI.DisplayObject[]) => {
+  if (isEmissive(object)) {
+    (isNightLit(object) ? lit : other).push(object);
+    return;
+  }
+  if (object instanceof PIXI.Container) for (const child of object.children) findLights(child, lit, other);
 };
 
 export class FarBake {
@@ -127,9 +133,14 @@ export class FarBake {
   private readonly keys = new Map<FarInstance, number[]>();
   private readonly watched = new WeakSet<PIXI.Container>();
   private tint = 0xffffff;
+  private glowLevel = 0;
   /** Each baked instance's hidden pieces when it was last drawn into a picture (shownPieces). */
   private readonly drawnAs = new WeakMap<FarInstance, number>();
   private readonly wanted: number[] = [];
+  /** bake's scratch: the picture's night-lit windows, its other emissives, and how each showed (a window's alpha; -1 hidden). */
+  private readonly lit: PIXI.DisplayObject[] = [];
+  private readonly other: PIXI.DisplayObject[] = [];
+  private readonly litShown: number[] = [];
 
   constructor(
     private readonly chunkSize: number,
@@ -215,6 +226,11 @@ export class FarBake {
     this.tint = rgb;
   }
 
+  /** How lit the night-lit windows are now (0 … 1): their pictures show at it. */
+  setGlow(level: number) {
+    this.glowLevel = level;
+  }
+
   /** Whether an instance is drawn by its chunk's picture (and so hidden itself). */
   covers(item: FarInstance) {
     if (!this.active) return false;
@@ -243,6 +259,7 @@ export class FarBake {
     if (!tile) return;
     if (tile.sprite) tile.sprite.destroy({ texture: true, baseTexture: true });
     if (tile.prev) tile.prev.destroy({ texture: true, baseTexture: true });
+    if (tile.glow) tile.glow.destroy({ texture: true, baseTexture: true });
     tile.depth?.destroy();
     this.tiles.delete(key);
   }
@@ -353,8 +370,9 @@ export class FarBake {
     off.sort((a, b) => this.distance(b) - this.distance(a));
     for (const key of off) {
       if (bytes <= budget) break;
-      const texture = this.tiles.get(key)!.sprite!.texture;
-      bytes -= texture.width * texture.height * 4;
+      const tile = this.tiles.get(key)!;
+      const texture = tile.sprite!.texture;
+      bytes -= texture.width * texture.height * 4 * (tile.glow ? 2 : 1);
       this.drop(key);
     }
   }
@@ -382,32 +400,40 @@ export class FarBake {
     tile.faded = tile.opening;
     tile.open = tile.faded || tile.changed;
     tile.opening = false;
+    let fade = 1;
     if (tile.sprite) {
       tile.sprite.visible = near && !tile.open;
-      const fade = faded(at[8], tile.fadeFrom, this.fadeMs);
+      fade = faded(at[8], tile.fadeFrom, this.fadeMs);
       tile.sprite.alpha = fade;
+      if (tile.sprite.tint !== this.tint) tile.sprite.tint = this.tint;
       if (fade >= 1 && tile.prev) {
         tile.prev.destroy({ texture: true, baseTexture: true });
         tile.prev = null;
       }
     }
-    if (tile.prev) tile.prev.visible = near && !tile.open;
+    if (tile.prev) {
+      tile.prev.visible = near && !tile.open;
+      if (tile.prev.tint !== this.tint) tile.prev.tint = this.tint;
+    }
+    if (tile.glow) {
+      tile.glow.visible = near && !tile.open && this.glowLevel > 0.02;
+      tile.glow.alpha = this.glowLevel * fade;
+    }
     if (tile.depth) tile.depth.visible = near && !tile.open;
-    if (!tile.dirty && tintFar(tile.tint, this.tint)) tile.dirty = true;
   };
   /** evict's tally over the tiles: the pictures' bytes, and those off the view's ring. */
   private evictBytes = 0;
   private readonly off: number[] = [];
   private readonly measureTile = (tile: Tile, key: number) => {
     if (!tile.sprite) return;
-    this.evictBytes += tile.sprite.texture.width * tile.sprite.texture.height * 4;
+    this.evictBytes += tile.sprite.texture.width * tile.sprite.texture.height * 4 * (tile.glow ? 2 : 1);
     const at = this.at, x = chunkX(key), y = chunkY(key);
     if (x < at[0] - 1 || x > at[1] + 1 || y < at[2] - 1 || y > at[3] + 1) this.off.push(key);
   };
 
   get bytes() {
     let bytes = 0;
-    for (const tile of this.tiles.values()) if (tile.sprite) bytes += tile.sprite.texture.width * tile.sprite.texture.height * 4;
+    for (const tile of this.tiles.values()) if (tile.sprite) bytes += tile.sprite.texture.width * tile.sprite.texture.height * 4 * (tile.glow ? 2 : 1);
     return bytes;
   }
 
@@ -421,7 +447,7 @@ export class FarBake {
     const left = x * size, top = y * size;
     const width = Math.ceil(size * res), height = width;
     let tile = this.tiles.get(key);
-    if (!tile) this.tiles.set(key, (tile = { sprite: null, prev: null, fadeFrom: -Infinity, depth: null, dirty: true, tint: this.tint, res, reshaped: true, baked: new Set(), at: 0, open: false, changed: false, faded: false, opening: false }));
+    if (!tile) this.tiles.set(key, (tile = { sprite: null, prev: null, fadeFrom: -Infinity, depth: null, glow: null, dirty: true, res, reshaped: true, baked: new Set(), at: 0, open: false, changed: false, faded: false, opening: false }));
     // What shows there now: its picture, or (none yet, or hidden while stale) the instances as they are.
     const showing = !!tile.sprite && tile.sprite.visible && !tile.open;
     if (tile.sprite && (tile.sprite.texture.width !== width || tile.sprite.texture.height !== height)) {
@@ -487,9 +513,59 @@ export class FarBake {
       }
       for (const item of ordered) draw(item.over, item);
     };
+    // Unlit (the sprite takes the tint as it shows) and with the night-lit windows out (their own picture).
+    const lit = this.lit, other = this.other;
+    empty(lit);
+    empty(other);
+    for (const item of listed) {
+      findLights(item.under, lit, other);
+      findLights(item.over, lit, other);
+    }
+    const shown = this.litShown;
+    empty(shown);
+    for (const light of lit) shown.push(light.visible ? light.alpha : -1);
+    for (const light of other) shown.push(light.visible ? 1 : -1);
     try {
+      for (const item of listed) {
+        tintTree(item.under, 0xffffff);
+        tintTree(item.over, 0xffffff);
+      }
+      for (const light of lit) light.visible = false;
       renderer.render(picture, { renderTexture, clear: true, transform });
+      if (lit.length) {
+        // The windows at full over black: what stands in front of one hides it, and adds nothing itself.
+        if (!tile.glow || tile.glow.texture.width !== width || tile.glow.texture.height !== height) {
+          tile.glow?.destroy({ texture: true, baseTexture: true });
+          tile.glow = new PIXI.Sprite(PIXI.RenderTexture.create({ width, height, resolution: 1 }));
+          tile.glow.eventMode = "none";
+          tile.glow.blendMode = PIXI.BLEND_MODES.ADD;
+        }
+        this.root.addChildAt(tile.glow, this.root.getChildIndex(tile.sprite) + 1);
+        tile.glow.scale.set(size / width);
+        tile.glow.position.set(left, top);
+        for (const item of listed) {
+          tintTree(item.under, 0);
+          tintTree(item.over, 0);
+        }
+        for (const light of other) light.visible = false;
+        for (const light of lit) (light.visible = true), (light.alpha = 1);
+        renderer.render(picture, { renderTexture: tile.glow.texture as PIXI.RenderTexture, clear: true, transform });
+      } else if (tile.glow) {
+        tile.glow.destroy({ texture: true, baseTexture: true });
+        tile.glow = null;
+      }
     } finally {
+      for (let i = 0; i < lit.length; i++) {
+        lit[i].visible = shown[i] >= 0;
+        if (shown[i] >= 0) lit[i].alpha = shown[i];
+      }
+      for (let i = 0; i < other.length; i++) other[i].visible = shown[lit.length + i] >= 0;
+      for (const item of listed) {
+        tintTree(item.under, this.tint);
+        tintTree(item.over, this.tint);
+      }
+      empty(lit);
+      empty(other);
       picture.destroy();
     }
     // Each instance's occluder once, with the chunk it stands in (its bounds' centre).
@@ -502,8 +578,12 @@ export class FarBake {
     tile.open = tile.faded;
     tile.sprite.visible = !tile.open;
     tile.sprite.alpha = faded(now, tile.fadeFrom, this.fadeMs);
+    tile.sprite.tint = this.tint;
+    if (tile.glow) {
+      tile.glow.visible = !tile.open && this.glowLevel > 0.02;
+      tile.glow.alpha = this.glowLevel * tile.sprite.alpha;
+    }
     if (tile.depth) tile.depth.visible = !tile.open;
-    tile.tint = this.tint;
     tile.res = res;
     tile.at = now;
     // An instance with nothing built yet isn't in the picture: built, it shows as it is until the next.

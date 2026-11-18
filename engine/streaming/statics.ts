@@ -125,6 +125,14 @@ const place = (c: PIXI.Container, s: StaticSpec) => {
 const EMISSIVE = new WeakSet<PIXI.DisplayObject>();
 /** Marks what gives light (a lit window, neon, a lamp's glow): the scene's tint never dims it or what it holds. */
 export const emissive = <T extends PIXI.DisplayObject>(object: T) => (EMISSIVE.add(object), object);
+const NIGHT_LIT = new WeakSet<PIXI.DisplayObject>();
+/**
+ * An emissive the night turns up and down (a lit window): its alpha is the scene's glow
+ * (ChunkScene.setGlow). Far pictures (far.ts) draw it apart, at full, and show it at the glow as it is now.
+ */
+export const nightLit = <T extends PIXI.DisplayObject>(object: T) => (EMISSIVE.add(object), NIGHT_LIT.add(object), object);
+export const isEmissive = (object: PIXI.DisplayObject) => EMISSIVE.has(object);
+export const isNightLit = (object: PIXI.DisplayObject) => NIGHT_LIT.has(object);
 
 /** A Pixi Color's fields tintTree writes (Pixi 7's own: `_value`, `_components`, `_int`). */
 type ColorFields = { _value: unknown; _components: Float32Array; _int: number; toLittleEndianNumber(): number };

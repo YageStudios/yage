@@ -1999,6 +1999,11 @@ export class ChunkScene {
     this.entities.shared.update();
   }
 
+  /** How lit the night-lit windows (statics.ts nightLit) are now, 0 … 1: the far pictures show theirs at it. */
+  setGlow(level: number) {
+    this.statics.far?.setGlow(level);
+  }
+
   /**
    * Multiplies every sprite by `light` (RGB 0–1) and scales drop shadows by `shadow`, and the sun's
    * shadows from static instances and upright sprites by `sun` (the same unless given: at night
