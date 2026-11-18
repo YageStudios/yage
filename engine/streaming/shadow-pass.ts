@@ -223,9 +223,28 @@ precision highp float;
 uniform sampler2D uTops;
 uniform vec2 uView;
 uniform float uRes;
+uniform vec2 uFrac;
+uniform sampler2D uPrev;
+uniform vec2 uPrevSize;
+uniform vec2 uPrevFrac;
+uniform vec2 uShift;
+uniform float uReuse;
 ${SUN_SHADE}
 void main() {
-  vec2 p = vec2(gl_FragCoord.x, uView.y * uRes - gl_FragCoord.y) / uRes;
+  // The buffer's px sit on a grid fixed to the world (\`ShadowPass.grid\`): this px's centre on the
+  // screen, in buffer px, upward.
+  vec2 at = gl_FragCoord.xy - 1.0 + uFrac;
+  if (uReuse > 0.5) {
+    // The same world px in the last shade, kept where its centre was on screen when it was marched
+    // (one off the edge read the G-buffer clamped).
+    vec2 prev = gl_FragCoord.xy + uShift;
+    vec2 was = prev - 1.0 + uPrevFrac;
+    if (was.x >= 0.0 && was.y >= 0.0 && was.x <= uView.x * uRes && was.y <= uView.y * uRes && prev.x < uPrevSize.x && prev.y < uPrevSize.y) {
+      gl_FragColor = texture2D(uPrev, prev / uPrevSize);
+      return;
+    }
+  }
+  vec2 p = vec2(at.x, uView.y * uRes - at.y) / uRes;
   // The G-buffer is upside down, as the screen is (its depth orders as the scene's does).
   vec4 top = floor(texture2D(uTops, vec2(p.x / uView.x, 1.0 - p.y / uView.y)) * 255.0 + 0.5);
   // A face turned from the sun: as its art draws it.
@@ -272,17 +291,16 @@ const BLUR = 2;
 const blurFragment = `
 precision highp float;
 uniform sampler2D uShade;
-uniform vec2 uView;
-uniform float uRes;
+uniform vec2 uSize;
 uniform float uBlur;
 uniform vec2 uDir;
 void main() {
-  vec2 at = gl_FragCoord.xy / uRes;
-  vec4 c = texture2D(uShade, at / uView);
-  vec4 n1 = texture2D(uShade, (at + uDir / uRes) / uView) + texture2D(uShade, (at - uDir / uRes) / uView);
+  vec2 at = gl_FragCoord.xy;
+  vec4 c = texture2D(uShade, at / uSize);
+  vec4 n1 = texture2D(uShade, (at + uDir) / uSize) + texture2D(uShade, (at - uDir) / uSize);
   vec4 sum;
   if (uBlur > 1.5) {
-    vec4 n2 = texture2D(uShade, (at + 2.0 * uDir / uRes) / uView) + texture2D(uShade, (at - 2.0 * uDir / uRes) / uView);
+    vec4 n2 = texture2D(uShade, (at + 2.0 * uDir) / uSize) + texture2D(uShade, (at - 2.0 * uDir) / uSize);
     sum = (6.0 * c + 4.0 * n1 + n2) / 16.0;
   } else sum = (2.0 * c + n1) / 4.0;
   gl_FragColor = vec4(sum.r, 0.0, 0.0, sum.a);
@@ -298,10 +316,14 @@ uniform sampler2D uBlurred;
 uniform sampler2D uCasts;
 uniform vec2 uView;
 uniform float uRes;
+uniform float uScale;
+uniform vec2 uFrac;
+uniform vec2 uSize;
 uniform float uDarkness;
 void main() {
-  vec2 uv = gl_FragCoord.xy / uRes / uView;
-  vec4 b = texture2D(uBlurred, uv);
+  vec2 screen = gl_FragCoord.xy / uRes;
+  vec2 uv = screen / uView;
+  vec4 b = texture2D(uBlurred, (screen * uScale + 1.0 - uFrac) / uSize);
   gl_FragColor = vec4(0.0, 0.0, 0.0, max(b.a, b.r * texture2D(uCasts, uv).a) * uDarkness);
 }
 `;
@@ -431,7 +453,7 @@ const anyShown = (children: readonly PIXI.DisplayObject[]) => {
 };
 
 /** The buffers a frame print is of (ShadowPass.printed). */
-const HEIGHTS = 0, TOPS = 1, CASTS = 2, SHADE = 3;
+const HEIGHTS = 0, TOPS = 1, CASTS = 2;
 /** Clear to nothing (one array, not one a draw). */
 const CLEAR: [number, number, number, number] = [0, 0, 0, 0];
 
@@ -666,14 +688,34 @@ export class ShadowPass extends PIXI.Container {
   private readonly heightBuffer = bufferOf();
   private readonly topBuffer = bufferOf(SHADE_SCALE);
   private readonly castBuffer = bufferOf(SHADE_SCALE);
-  private readonly shadeBuffer = bufferOf(SHADE_SCALE);
+  /**
+   * The shade, this frame's and last's (they swap), its px on a grid fixed to the world (a px past
+   * the screen each way): a pan keeps every px still on screen and marches only the strips it
+   * brings in. Sized in its own px (res 1), as the blur's are.
+   */
+  private readonly shades = [bufferOf(), bufferOf()];
+  private shadeAt = 0;
+  /** Whether `shades[shadeAt]` holds the shade drawn at `grid`. */
+  private shadeValid = false;
+  /** The world grid's whole px (buffer px, upward) the current shade was drawn at, and its fraction this frame. */
+  private readonly grid = new Float64Array(2);
+  private readonly frac = new Float32Array(2);
+  private readonly prevFrac = new Float32Array(2);
+  private readonly prevSize = new Float32Array([1, 1]);
+  private readonly shift = new Float32Array(2);
+  private readonly shadeSize = new Float32Array([1, 1]);
+  /** What the shade's px mean on screen (its scale, the projection's turn and stretch, the screen): changed, none is kept. */
+  private readonly lens = new FramePrint();
+  /** Heights or tops whose camera or contents changed since they were drawn: drawn when a march needs them. */
+  private heightsStale = true;
+  private topsStale = true;
   private readonly blurredBuffer = (() => {
-    const buffer = bufferOf(SHADE_SCALE);
+    const buffer = bufferOf();
     buffer.baseTexture.scaleMode = PIXI.SCALE_MODES.LINEAR;
     return buffer;
   })();
   /** The blur's across pass, read by its down pass. */
-  private readonly acrossBuffer = bufferOf(SHADE_SCALE);
+  private readonly acrossBuffer = bufferOf();
   private readonly blurDir = new Float32Array([1, 0]);
   /** The reach the blurred buffer was last drawn with (0: not drawn). */
   private blurredWith = 0;
@@ -693,11 +735,13 @@ export class ShadowPass extends PIXI.Container {
   private readonly lay: PIXI.Mesh<PIXI.Shader>;
   private readonly coarse: PIXI.Mesh<PIXI.Shader>;
   /** What each buffer was last drawn from (`FramePrint`): unchanged, it's kept as drawn. */
-  private readonly prints = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint(), shade: new FramePrint() };
+  private readonly prints = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint() };
   /** The camera and targets each was last drawn through: moved, nothing is kept, and nothing's printed. */
-  private readonly cameras = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint(), shade: new FramePrint() };
+  private readonly cameras = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint() };
   /** Frames each buffer was drawn and kept (heights, tops, casts, shade), for a profile to read. */
-  readonly drawn = { heights: 0, tops: 0, casts: 0, shade: 0, kept: { heights: 0, tops: 0, casts: 0, shade: 0 } };
+  readonly drawn = { heights: 0, tops: 0, casts: 0, shade: 0, reused: 0, kept: { heights: 0, tops: 0, casts: 0, shade: 0 } };
+  /** Whether the last `printed` found its contents as last frame (whatever the camera did). */
+  private contentSame = false;
   private readonly coarser: PIXI.Mesh<PIXI.Shader>;
 
   /** `roofsUnder`: the roofs draw under the sprites, depth-sorted (ChunkScene's `roofDepth`); else over them. */
@@ -709,12 +753,12 @@ export class ShadowPass extends PIXI.Container {
     program ??= PIXI.Program.from(vertex, fragment, "yage-shadow-pass");
     // The whole screen, in clip space.
     const geometry = new PIXI.Geometry().addAttribute("aVertexPosition", [-1, -1, 1, -1, 1, 1, -1, 1], 2, false, GL_FLOAT as PIXI.TYPES).addIndex([0, 1, 2, 0, 2, 3]);
-    const shader = new PIXI.Shader(program, { uSunHeights: this.heightBuffer, uTops: this.topBuffer, uView: this.view, uRes: 1, uSunCoarse: this.coarseBuffer, uSunCoarseSize: this.coarseSize, uSunCoarser: this.coarserBuffer, uSunCoarserSize: this.coarserSize, uSunFrame: this.frame, uSunScale: 1, uSunReach: this.reach });
+    const shader = new PIXI.Shader(program, { uSunHeights: this.heightBuffer, uTops: this.topBuffer, uView: this.view, uRes: 1, uSunCoarse: this.coarseBuffer, uSunCoarseSize: this.coarseSize, uSunCoarser: this.coarserBuffer, uSunCoarserSize: this.coarserSize, uSunFrame: this.frame, uSunScale: 1, uSunReach: this.reach, uFrac: this.frac, uPrev: this.shades[1], uPrevSize: this.prevSize, uPrevFrac: this.prevFrac, uShift: this.shift, uReuse: 0 });
     this.quad = new PIXI.Mesh(geometry, shader);
     blurProgram ??= PIXI.Program.from(vertex, blurFragment, "yage-shadow-blur");
-    this.blur = new PIXI.Mesh(geometry, new PIXI.Shader(blurProgram, { uShade: this.shadeBuffer, uView: this.view, uRes: 1, uBlur: 1, uDir: this.blurDir }));
+    this.blur = new PIXI.Mesh(geometry, new PIXI.Shader(blurProgram, { uShade: this.shades[0], uSize: this.shadeSize, uBlur: 1, uDir: this.blurDir }));
     layProgram ??= PIXI.Program.from(vertex, layFragment, "yage-shadow-lay");
-    this.lay = new PIXI.Mesh(geometry, new PIXI.Shader(layProgram, { uBlurred: this.blurredBuffer, uCasts: this.castBuffer, uView: this.view, uRes: 1, uDarkness: this.darkness }));
+    this.lay = new PIXI.Mesh(geometry, new PIXI.Shader(layProgram, { uBlurred: this.blurredBuffer, uCasts: this.castBuffer, uView: this.view, uRes: 1, uScale: SHADE_SCALE, uFrac: this.frac, uSize: this.shadeSize, uDarkness: this.darkness }));
     coarseProgram ??= PIXI.Program.from(vertex, coarseFragment, "yage-shadow-coarse");
     this.coarse = new PIXI.Mesh(geometry, new PIXI.Shader(coarseProgram, { uHeights: this.heightBuffer, uSize: this.heightSize }));
     this.coarser = new PIXI.Mesh(geometry, new PIXI.Shader(coarseProgram, { uHeights: this.coarseBuffer, uSize: this.coarseSize }));
@@ -738,27 +782,26 @@ export class ShadowPass extends PIXI.Container {
     const frame = this.frameRect;
     frame.x = -toward;
     frame.y = -toward;
-    frame.width = Math.ceil(width) + toward;
-    frame.height = Math.ceil(height) + toward + below;
+    // A px or two of the shade's grid past the screen's edge marches too.
+    const edge = Math.ceil(2 / SHADE_SCALE);
+    frame.width = Math.ceil(width) + toward + edge;
+    frame.height = Math.ceil(height) + toward + below + edge;
     size(this.heightBuffer, frame.width, frame.height);
     size(this.topBuffer, width, height);
     size(this.castBuffer, width, height);
-    size(this.shadeBuffer, width, height);
-    size(this.blurredBuffer, width, height);
-    size(this.acrossBuffer, width, height);
-    // A buffer drawn from what it was last frame, through the same camera, is kept as it is.
+    const bw = Math.ceil(width * SHADE_SCALE) + 1, bh = Math.ceil(height * SHADE_SCALE) + 1;
+    size(this.blurredBuffer, bw, bh);
+    size(this.acrossBuffer, bw, bh);
+    // Contents printed every frame (their transforms are the world's, the camera's in the
+    // projection): a pan changes the camera, not them.
     const prints = this.prints;
     const cameras = this.cameras;
     this.shadeScale[0] = scale;
-    const heightsSame = this.printed(cameras.heights, prints.heights, renderer, frame, HEIGHTS);
-    const topsSame = this.printed(cameras.tops, prints.tops, renderer, frame, TOPS);
-    const castsSame = this.printed(cameras.casts, prints.casts, renderer, frame, CASTS);
-    const shadeSame = this.printed(cameras.shade, prints.shade, renderer, frame, SHADE) && heightsSame && topsSame;
-    if (heightsSame) this.drawn.kept.heights++;
-    else this.drawHeights(renderer, frame);
-    if (topsSame) this.drawn.kept.tops++;
-    else this.drawTops(renderer, width, height);
-    if (castsSame) this.drawn.kept.casts++;
+    if (!this.printed(cameras.heights, prints.heights, renderer, frame, HEIGHTS)) this.heightsStale = true;
+    const heightsContent = this.contentSame;
+    if (!this.printed(cameras.tops, prints.tops, renderer, frame, TOPS)) this.topsStale = true;
+    const topsContent = this.contentSame;
+    if (this.printed(cameras.casts, prints.casts, renderer, frame, CASTS)) this.drawn.kept.casts++;
     else {
       this.drawn.casts++;
       renderInto(renderer, this.castBuffer, CLEAR, this.drawCasts);
@@ -769,23 +812,58 @@ export class ShadowPass extends PIXI.Container {
     this.frame[1] = frame.y;
     this.frame[2] = frame.width;
     this.frame[3] = frame.height;
+    // Where the world's origin lands, in shade px (upward, as gl_FragCoord): its whole px fix the grid, its fraction is this frame's.
+    const ox = t.tx, oy = t.ty;
+    const gx = ((m.a * ox + m.c * oy + m.tx + 1) / 2) * width * SHADE_SCALE;
+    const gy = ((m.b * ox + m.d * oy + m.ty + 1) / 2) * height * SHADE_SCALE;
+    const ix = Math.floor(gx), iy = Math.floor(gy);
+    this.frac[0] = gx - ix;
+    this.frac[1] = gy - iy;
+    const lensSame = this.printLens(renderer, width, height, scale) && heightsContent && topsContent;
+    const current = this.shades[this.shadeAt];
+    const kept = this.shadeValid && lensSame && current.width === bw && current.height === bh;
+    const shadeSame = kept && ix === this.grid[0] && iy === this.grid[1];
     if (shadeSame) this.drawn.kept.shade++;
     else {
-      this.drawn.shade++;
+      if (this.heightsStale) {
+        this.heightsStale = false;
+        this.drawHeights(renderer, frame);
+      } else this.drawn.kept.heights++;
+      if (this.topsStale) {
+        this.topsStale = false;
+        this.drawTops(renderer, width, height);
+      } else this.drawn.kept.tops++;
+      const next = this.shades[1 - this.shadeAt];
+      size(next, bw, bh);
       const uniforms = this.quad.shader.uniforms;
       // The shade draws SHADE_SCALE buffer px per screen px (CSS), then blurs onto the screen.
       uniforms.uRes = SHADE_SCALE;
       uniforms.uSunScale = scale;
       uniforms.uSunReach = Math.min(255, this.reach);
-      renderInto(renderer, this.shadeBuffer, CLEAR, this.drawShade);
+      uniforms.uReuse = kept ? 1 : 0;
+      uniforms.uPrev = current;
+      this.shift[0] = this.grid[0] - ix;
+      this.shift[1] = this.grid[1] - iy;
+      this.prevSize[0] = current.width;
+      this.prevSize[1] = current.height;
+      if (kept) this.drawn.reused++;
+      else this.drawn.shade++;
+      renderInto(renderer, next, CLEAR, this.drawShade);
+      this.shadeAt = 1 - this.shadeAt;
+      this.shadeValid = true;
+      this.grid[0] = ix;
+      this.grid[1] = iy;
+      this.prevFrac[0] = this.frac[0];
+      this.prevFrac[1] = this.frac[1];
     }
+    this.shadeSize[0] = bw;
+    this.shadeSize[1] = bh;
     const box = scale >= 2 ? 2 : 1;
     if (!shadeSame || this.blurredWith !== box) {
       this.blurredWith = box;
       const blur = this.blur.shader.uniforms;
-      blur.uRes = SHADE_SCALE;
       blur.uBlur = box;
-      blur.uShade = this.shadeBuffer;
+      blur.uShade = this.shades[this.shadeAt];
       this.blurDir[0] = 1;
       this.blurDir[1] = 0;
       renderInto(renderer, this.acrossBuffer, CLEAR, this.drawBlurred);
@@ -842,19 +920,12 @@ export class ShadowPass extends PIXI.Container {
    * the one after with.
    */
   private printed(camera: FramePrint, print: FramePrint, renderer: PIXI.Renderer, frame: PIXI.Rectangle, what: number) {
-    if (!this.printCamera(camera, renderer, frame)) {
-      print.reset();
-      return false;
-    }
+    const still = this.printCamera(camera, renderer, frame);
     print.begin();
     // Which buffer's contributors (by number, not a callback: closures made each frame were garbage).
     if (what === HEIGHTS) printObject(print, this.heights);
     else if (what === CASTS) printObject(print, this.casts);
-    else if (what === SHADE) {
-      print.at[0] = this.shadeScale[0];
-      print.at[1] = Math.min(255, this.reach);
-      print.nums(2);
-    } else {
+    else {
       print.num(this.roofsUnder ? 1 : 0);
       printObject(print, this.tops);
       if (this.roofsUnder) {
@@ -864,6 +935,35 @@ export class ShadowPass extends PIXI.Container {
       }
       printObject(print, this.surfaces);
     }
+    this.contentSame = print.end();
+    return still && this.contentSame;
+  }
+
+  /** Whether the shade's px mean what they did last frame: the target, the screen, the projection's turn and stretch (not its pan), the scale and reach. */
+  private printLens(renderer: PIXI.Renderer, width: number, height: number, scale: number) {
+    const print = this.lens;
+    print.begin();
+    const target = renderer.renderTexture;
+    print.ref(target.current);
+    printRect(print, target.sourceFrame);
+    printRect(print, target.destinationFrame);
+    if (renderer.projection.transform) print.poison();
+    const m = renderer.projection.projectionMatrix, t = this.worldTransform, at = print.at;
+    at[0] = m.a;
+    at[1] = m.b;
+    at[2] = m.c;
+    at[3] = m.d;
+    at[4] = t.a;
+    at[5] = t.b;
+    at[6] = t.c;
+    at[7] = t.d;
+    at[8] = width;
+    at[9] = height;
+    at[10] = renderer.view.width;
+    at[11] = renderer.view.height;
+    at[12] = scale;
+    at[13] = Math.min(255, this.reach);
+    print.nums(14);
     return print.end();
   }
 
@@ -915,7 +1015,8 @@ export class ShadowPass extends PIXI.Container {
     this.heightBuffer.destroy(true);
     this.topBuffer.destroy(true);
     this.castBuffer.destroy(true);
-    this.shadeBuffer.destroy(true);
+    this.shades[0].destroy(true);
+    this.shades[1].destroy(true);
     this.blurredBuffer.destroy(true);
     this.acrossBuffer.destroy(true);
     this.coarseBuffer.destroy(true);
