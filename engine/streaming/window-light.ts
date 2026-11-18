@@ -603,8 +603,10 @@ const under = (light: PIXI.DisplayObject, root: PIXI.Container) => {
  * target's own is carried into the buffer's (a Pixi filter would drop it for what draws after).
  * `frame` (the screen's px, default the screen) is the part of the screen the buffer takes.
  * `flip` draws it upside down, as the screen is: clip y (a sprite's depth) runs as it does there.
+ * `destination` (buffer px, default the frame) is the part of the buffer the draw takes, so a frame
+ * larger than the buffer downsamples into it instead of pointing the viewport past its backing.
  */
-export const renderInto = (renderer: PIXI.Renderer, buffer: PIXI.RenderTexture, clear: [number, number, number, number], draw: () => void, frame?: PIXI.Rectangle, flip = false) => {
+export const renderInto = (renderer: PIXI.Renderer, buffer: PIXI.RenderTexture, clear: [number, number, number, number], draw: () => void, frame?: PIXI.Rectangle, flip = false, destinationFrame?: PIXI.Rectangle) => {
   renderer.batch.flush();
   const target = renderer.renderTexture;
   const projection = renderer.projection;
@@ -616,7 +618,7 @@ export const renderInto = (renderer: PIXI.Renderer, buffer: PIXI.RenderTexture, 
   const camera = scratch.camera.copyFrom(projection.projectionMatrix);
   target.bind(was, source, destination);
   const view = scratch.view.copyFrom(projection.projectionMatrix).invert().append(camera);
-  target.bind(buffer, frame ? place(scratch.frame, source.x + frame.x, source.y + frame.y, frame.width, frame.height) : source);
+  target.bind(buffer, frame ? place(scratch.frame, source.x + frame.x, source.y + frame.y, frame.width, frame.height) : source, destinationFrame);
   projection.projectionMatrix.append(view);
   if (flip) projection.projectionMatrix.prepend(FLIP);
   sync(renderer);
