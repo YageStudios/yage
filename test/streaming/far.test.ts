@@ -25,8 +25,48 @@ const renderer = () => {
 const view = { minX: 0, minY: 0, maxX: 99, maxY: 99 };
 
 describe("FarBake", () => {
+  it("fades a picture in over the instances, which show until it is whole, and fades the pictures out leaving their range", () => {
+    const far = new FarBake(1000, { fade: 200, below: 1, budget: 100, pad: 0, resolution: 1 });
+    const house = instance(500, 500);
+    far.add(house);
+    const r = renderer();
+    const one = { minX: 0, minY: 0, maxX: 999, maxY: 999 };
+    const sprites = () => far.root.children.filter((c): c is PIXI.Sprite => c instanceof PIXI.Sprite);
+    far.update(r, 0.3, one, 0);
+    expect(sprites()[0].alpha).toBe(0);
+    expect(far.covers(house)).toBe(false);
+    far.update(r, 0.3, one, 100);
+    expect(sprites()[0].alpha).toBeCloseTo(0.5);
+    expect(far.covers(house)).toBe(false);
+    far.update(r, 0.3, one, 200);
+    expect(sprites()[0].alpha).toBe(1);
+    expect(far.covers(house)).toBe(true);
+    // Made again at another size: the old picture stays under the new one until it has faded in,
+    // and the instance stays hidden (the old picture has it).
+    far.update(r, 0.05, one, 1200);
+    expect(sprites().map((s) => s.texture.width)).toEqual([500, 63]);
+    expect(sprites()[1].alpha).toBe(0);
+    expect(far.covers(house)).toBe(true);
+    far.update(r, 0.05, one, 1400);
+    expect(sprites().map((s) => s.texture.width)).toEqual([63]);
+    // Out of range: the instance shows at once, the pictures fade out over it.
+    far.update(r, 1.5, one, 1500);
+    expect(far.covers(house)).toBe(false);
+    expect(far.root.visible).toBe(true);
+    expect(far.root.alpha).toBe(1);
+    far.update(r, 1.5, one, 1600);
+    expect(far.root.alpha).toBeCloseTo(0.5);
+    far.update(r, 1.5, one, 1700);
+    expect(far.root.visible).toBe(false);
+    // Back in range while warm: they fade in again before covering.
+    far.update(r, 0.05, one, 2000);
+    expect(far.covers(house)).toBe(false);
+    far.update(r, 0.05, one, 2200);
+    expect(far.covers(house)).toBe(true);
+  });
+
   it("covers the instances its chunk's picture was made with, and only under its zoom", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     far.add(house);
     const r = renderer();
@@ -54,7 +94,7 @@ describe("FarBake", () => {
   });
 
   it("shows an instance added since as it is, until a stale picture's time to be made again", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     far.add(house);
     const r = renderer();
@@ -70,7 +110,7 @@ describe("FarBake", () => {
   });
 
   it("shows an instance built or changed since its picture as it is, not as the picture drew it (or didn't)", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     const shed = instance(60, 60);
     shed.under.removeChildren();
@@ -94,7 +134,7 @@ describe("FarBake", () => {
   });
 
   it("cuts each picture at its chunk, with every instance reaching into it, and hides one only where every picture it reaches has it", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0, resolution: 0.5 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0, resolution: 0.5 });
     // Straddles chunks 0 and 1 (a tall building rising into the row behind, say).
     const tower = instance(98, 50);
     const shed = instance(150, 50);
@@ -126,7 +166,7 @@ describe("FarBake", () => {
   });
 
   it("makes pictures at the screen's density, again when the zoom leaves it behind, and within the byte budget", () => {
-    const far = new FarBake(1000, { below: 1, budget: 100, pad: 0, resolution: 1 });
+    const far = new FarBake(1000, { fade: 0, below: 1, budget: 100, pad: 0, resolution: 1 });
     far.add(instance(500, 500));
     const r = renderer();
     const width = () => (far.root.children.find((c) => c instanceof PIXI.Sprite) as PIXI.Sprite).texture.width;
@@ -142,7 +182,7 @@ describe("FarBake", () => {
     far.update(r, 0.3, one, 1800);
     expect(width()).toBe(500);
     // A budget too small for the view's ring at that density makes it coarser.
-    const tight = new FarBake(1000, { below: 1, budget: 100, pad: 0, resolution: 1, bytes: 9 * 128 * 128 * 4 });
+    const tight = new FarBake(1000, { fade: 0, below: 1, budget: 100, pad: 0, resolution: 1, bytes: 9 * 128 * 128 * 4 });
     tight.add(instance(500, 500));
     tight.update(r, 0.9, one, 0);
     expect((tight.root.children.find((c) => c instanceof PIXI.Sprite) as PIXI.Sprite).texture.width).toBe(125);
@@ -150,7 +190,7 @@ describe("FarBake", () => {
   });
 
   it("keeps a picture's depth mesh when only the tint makes it again", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     far.add(house);
     const depth = vi.spyOn(far as unknown as { bakeDepth: () => void }, "bakeDepth");
@@ -167,7 +207,7 @@ describe("FarBake", () => {
   });
 
   it("drops the pictures furthest off the view's ring once past the byte budget", () => {
-    const far = new FarBake(100, { below: 1, budget: 100, pad: 0, resolution: 0.32, bytes: 9 * 32 * 32 * 4 + 1 });
+    const far = new FarBake(100, { fade: 0, below: 1, budget: 100, pad: 0, resolution: 0.32, bytes: 9 * 32 * 32 * 4 + 1 });
     for (let i = 0; i < 6; i++) far.add(instance(50 + i * 100, 50));
     const r = renderer();
     for (let i = 0; i < 6; i++) far.update(r, 0.3, { minX: i * 100, minY: 0, maxX: i * 100 + 99, maxY: 99 }, i * 10);
@@ -178,7 +218,7 @@ describe("FarBake", () => {
   });
 
   it("shows every chunk a changed instance reaches as it is until their pictures are made again", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const tower = instance(98, 50);
     const shed = instance(150, 50);
     far.add(tower);
@@ -200,7 +240,7 @@ describe("FarBake", () => {
   });
 
   it("makes a picture stale when the tree under an instance changes", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     far.add(house);
     far.changed(house);
@@ -214,7 +254,7 @@ describe("FarBake", () => {
   });
 
   it("leaves a piece hidden in place out of the picture: the instance shows as it is until the picture is made again without it", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     const stall = new PIXI.Container();
     stall.addChild(new PIXI.Sprite(PIXI.Texture.EMPTY));
@@ -238,7 +278,7 @@ describe("FarBake", () => {
   });
 
   it("shows a chunk as it is while a roof in it is faded, and pictures its roofs whole", () => {
-    const far = new FarBake(100, { below: 0.2, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const house = instance(50, 50);
     const shop = instance(20, 20);
     far.add(house);

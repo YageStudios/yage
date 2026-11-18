@@ -46,6 +46,8 @@ export type FarBakeOptions = {
   pad?: number;
   /** Milliseconds a frame may spend making pictures, from the frame's shared budget (default 4). */
   budget?: number;
+  /** Milliseconds a picture fades in over what showed before it, and the pictures fade out leaving their range (default FADE_MS; 0 swaps at once). */
+  fade?: number;
 };
 
 /** What a picture is made of: an instance's parts, as StaticSet holds them. */
@@ -53,6 +55,10 @@ export type FarInstance = { under: PIXI.Container; over: PIXI.Container; occlude
 
 type Tile = {
   sprite: PIXI.Sprite | null;
+  /** The picture it replaces (made at another size), under the new one until that has faded in. */
+  prev: PIXI.Sprite | null;
+  /** When its picture was made over the instances as they are (it fades in from then); -Infinity, shown at once. */
+  fadeFrom: number;
   depth: PIXI.Mesh<PIXI.Shader> | null;
   dirty: boolean;
   tint: number;
@@ -94,6 +100,14 @@ const REBAKE_MS = 500;
 const HYSTERESIS = 1.1;
 /** A picture made at more than this many times the screen's density is made again smaller (one level of zoom out is kept: 2× wouldn't be). */
 const OVER_RES = 4;
+/**
+ * Milliseconds a picture takes to fade in over what showed before it (the instances as they are,
+ * or its last picture at another size). The two never match pixel for pixel (a picture is drawn at
+ * its own density and resampled), so a swap in one frame shows as a pop; a fade doesn't.
+ */
+const FADE_MS = 250;
+/** How far into its fade a picture made at `from` is at `now` (0 … 1). */
+const faded = (now: number, from: number, ms: number) => (ms > 0 ? Math.max(0, Math.min(1, (now - from) / ms)) : 1);
 /** Milliseconds pictures are kept (hidden) after the zoom passes out of their range, so wheeling back and forth over it doesn't make them all again. */
 const WARM_MS = 4000;
 
@@ -218,7 +232,8 @@ export class FarBake {
       const tile = this.tiles.get(key);
       // Faded, the chunks it reaches show as they are (from the next frame), so its inside stacks with its walls.
       if (tile && item.over.alpha < 1) tile.opening = true;
-      if (!tile?.sprite || !tile.sprite.visible || !tile.baked.has(item)) covered = false;
+      // Fading in, it covers only over its last picture: over the instances they show until it is whole.
+      if (!tile?.sprite || !tile.sprite.visible || !tile.baked.has(item) || (tile.sprite.alpha < 1 && !tile.prev)) covered = false;
     }
     return covered;
   }
@@ -227,6 +242,7 @@ export class FarBake {
     const tile = this.tiles.get(key);
     if (!tile) return;
     if (tile.sprite) tile.sprite.destroy({ texture: true, baseTexture: true });
+    if (tile.prev) tile.prev.destroy({ texture: true, baseTexture: true });
     tile.depth?.destroy();
     this.tiles.delete(key);
   }
@@ -241,14 +257,28 @@ export class FarBake {
     if (!on) {
       if (this.active) {
         this.active = false;
-        this.root.visible = false;
         this.offAt = now;
       }
+      // The instances show again from now (covers is off): the pictures fade out over them.
+      const out = faded(now, this.offAt, this.fadeMs);
+      this.root.visible = out < 1;
+      this.root.alpha = 1 - out;
       if (this.tiles.size && now - this.offAt >= WARM_MS) for (const key of [...this.tiles.keys()]) this.drop(key);
       return false;
     }
+    if (!this.active) {
+      // Back in range: the pictures kept warm fade in over the instances (shown until they are whole),
+      // from where the fade out had got to.
+      const from = now - this.fadeMs * (this.root.visible ? this.root.alpha : 0);
+      this.tiles.forEach((tile) => {
+        tile.fadeFrom = from;
+        if (tile.prev) tile.prev.destroy({ texture: true, baseTexture: true });
+        tile.prev = null;
+      });
+    }
     this.active = true;
     this.root.visible = true;
+    this.root.alpha = 1;
     const size = this.chunkSize;
     const x0 = Math.floor(view.minX / size), x1 = Math.floor(view.maxX / size);
     const y0 = Math.floor(view.minY / size), y1 = Math.floor(view.maxY / size);
@@ -257,7 +287,7 @@ export class FarBake {
     const res = (this.res = this.level(renderer, zoom, (x1 - x0 + 3) * (y1 - y0 + 3)));
     // The frame's numbers in fields, for the bound per-tile callbacks (a closure per frame, and a point per tile, were garbage).
     const at = this.at;
-    (at[0] = x0), (at[1] = x1), (at[2] = y0), (at[3] = y1), (at[4] = cx), (at[5] = cy), (at[6] = res), (at[7] = zoom * renderer.resolution);
+    (at[0] = x0), (at[1] = x1), (at[2] = y0), (at[3] = y1), (at[4] = cx), (at[5] = cy), (at[6] = res), (at[7] = zoom * renderer.resolution), (at[8] = now);
     this.tiles.forEach(this.cullTile);
     this.evict();
     const wanted = this.wanted;
@@ -287,6 +317,10 @@ export class FarBake {
       }
     }, "far-bake", 1);
     return true;
+  }
+
+  private get fadeMs() {
+    return this.options.fade ?? FADE_MS;
   }
 
   /** The resolution pictures are made at now. */
@@ -326,7 +360,7 @@ export class FarBake {
   }
 
   /** The frame's view (chunks x0, x1, y0, y1), its centre (cx, cy, in chunks), `res` and the wanted density: update's, for its callbacks. */
-  private readonly at = new Float64Array(8);
+  private readonly at = new Float64Array(9);
   /** Squared distance of chunk `key` from the view's centre (update's). */
   private distance(key: number) {
     const dx = chunkX(key) - this.at[4], dy = chunkY(key) - this.at[5];
@@ -348,7 +382,16 @@ export class FarBake {
     tile.faded = tile.opening;
     tile.open = tile.faded || tile.changed;
     tile.opening = false;
-    if (tile.sprite) tile.sprite.visible = near && !tile.open;
+    if (tile.sprite) {
+      tile.sprite.visible = near && !tile.open;
+      const fade = faded(at[8], tile.fadeFrom, this.fadeMs);
+      tile.sprite.alpha = fade;
+      if (fade >= 1 && tile.prev) {
+        tile.prev.destroy({ texture: true, baseTexture: true });
+        tile.prev = null;
+      }
+    }
+    if (tile.prev) tile.prev.visible = near && !tile.open;
     if (tile.depth) tile.depth.visible = near && !tile.open;
     if (!tile.dirty && tintFar(tile.tint, this.tint)) tile.dirty = true;
   };
@@ -378,11 +421,22 @@ export class FarBake {
     const left = x * size, top = y * size;
     const width = Math.ceil(size * res), height = width;
     let tile = this.tiles.get(key);
-    if (!tile) this.tiles.set(key, (tile = { sprite: null, depth: null, dirty: true, tint: this.tint, res, reshaped: true, baked: new Set(), at: 0, open: false, changed: false, faded: false, opening: false }));
+    if (!tile) this.tiles.set(key, (tile = { sprite: null, prev: null, fadeFrom: -Infinity, depth: null, dirty: true, tint: this.tint, res, reshaped: true, baked: new Set(), at: 0, open: false, changed: false, faded: false, opening: false }));
+    // What shows there now: its picture, or (none yet, or hidden while stale) the instances as they are.
+    const showing = !!tile.sprite && tile.sprite.visible && !tile.open;
     if (tile.sprite && (tile.sprite.texture.width !== width || tile.sprite.texture.height !== height)) {
-      tile.sprite.destroy({ texture: true, baseTexture: true });
+      // Another size: the old picture stays under the new one while it fades in (one at a time: a
+      // fade still running finishes now).
+      if (tile.prev) tile.prev.destroy({ texture: true, baseTexture: true });
+      tile.prev = null;
+      if (showing && tile.sprite.alpha >= 1 && this.fadeMs > 0) {
+        tile.prev = tile.sprite;
+        tile.prev.eventMode = "none";
+      } else tile.sprite.destroy({ texture: true, baseTexture: true });
       tile.sprite = null;
     }
+    // A picture over the instances as they are (or over its last one) fades in; over itself it is a repaint in place.
+    if (!showing || !tile.sprite) tile.fadeFrom = now;
     if (!tile.sprite) {
       const texture = PIXI.RenderTexture.create({ width, height, resolution: 1 });
       tile.sprite = new PIXI.Sprite(texture);
@@ -447,6 +501,7 @@ export class FarBake {
     // Shown from this frame (it is in the view's ring), unless faded.
     tile.open = tile.faded;
     tile.sprite.visible = !tile.open;
+    tile.sprite.alpha = faded(now, tile.fadeFrom, this.fadeMs);
     if (tile.depth) tile.depth.visible = !tile.open;
     tile.tint = this.tint;
     tile.res = res;

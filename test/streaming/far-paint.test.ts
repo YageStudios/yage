@@ -32,7 +32,7 @@ const instance = (name: string, z: number, paint: (name: string, part: PIXI.Cont
 
 describe("FarBake tile paint submissions", () => {
   it("submits one tile while preserving under order and stable over depth order", () => {
-    const far = new FarBake(100, { below: 1, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 1, budget: 100, pad: 0 });
     const order: string[] = [];
     const a = instance("a", 2, name => order.push(name));
     const b = instance("b", 1, name => order.push(name));
@@ -49,7 +49,7 @@ describe("FarBake tile paint submissions", () => {
   });
 
   it("uses standalone local transforms and whole alpha without reparenting live parts", () => {
-    const far = new FarBake(100, { below: 1, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 1, budget: 100, pad: 0 });
     const recorded: { part: PIXI.Container; matrix: number[]; worldAlpha: number; childAlpha: number }[] = [];
     const item = instance("house", 0, (_name, part) => {
       const m = part.worldTransform;
@@ -96,7 +96,7 @@ describe("FarBake tile paint submissions", () => {
   });
 
   it("clears a genuinely unbuilt tile once without drawing any part", () => {
-    const far = new FarBake(100, { below: 1, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 1, budget: 100, pad: 0 });
     const item = { under: new PIXI.Container(), over: new PIXI.Container(), occluder: null, bounds: view };
     item.under.render = vi.fn();
     item.over.render = vi.fn();
@@ -113,7 +113,7 @@ describe("FarBake tile paint submissions", () => {
   });
 
   it.each(["render", "updateTransform"] as const)("restores live part state and disposes the paint root if %s throws", method => {
-    const far = new FarBake(100, { below: 1, budget: 100, pad: 0 });
+    const far = new FarBake(100, { fade: 0, below: 1, budget: 100, pad: 0 });
     const item = instance("house", 0, () => {});
     const parent = new PIXI.Container();
     parent.addChild(item.under);
