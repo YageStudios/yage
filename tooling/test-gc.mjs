@@ -57,7 +57,8 @@ for (const [mode, execArgv] of [
     coverage: { enabled: false },
     fileParallelism: false,
     isolate: true,
-    setupFiles: [],
+    // Only what the project asks for (--setupFiles): its ordinary test setup may allocate or build worlds.
+    setupFiles: options.setupFiles ? [options.setupFiles].flat() : [],
     include: ["**/*.gc.test.ts"],
     exclude: [
       "**/node_modules/**",
