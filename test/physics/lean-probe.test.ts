@@ -1,3 +1,4 @@
+import RAPIER from "@dimforge/rapier2d-deterministic-compat";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import { addFixedBox, createLeanProbe, liveLeanPhysicsWorlds, loadRapier } from "yage/physics/lean";
 
@@ -40,11 +41,29 @@ describe("lean probe", () => {
     const probe = createLeanProbe((state) => addFixedBox(state, 0, 30, 100, 10))!;
     expect(probe.clear(0, 10, 3)).toBe(true);
     expect(probe.clear(0, 17, 3)).toBe(true);
+    expect(probe.clear(0, 17, 4)).toBe(false);
+    expect(probe.clear(0, 17, 3)).toBe(true);
     expect(probe.clear(0, 17.02, 3)).toBe(true);
     expect(probe.clear(0, 18.5, 3)).toBe(false);
     expect(probe.clear(0, 30, 3)).toBe(false);
     expect(probe.clear(200, 30, 3)).toBe(true);
     probe.free();
+  });
+
+  test("reuses the clearance shape until its radius changes and releases it with the probe", () => {
+    const probe = createLeanProbe(() => {})!;
+    const shapes = vi.spyOn(RAPIER.Ball.prototype, "intoRaw");
+    try {
+      probe.clear(0, 0, 2);
+      const first = vi.spyOn(shapes.mock.results[0].value, "free");
+      probe.clear(1, 0, 2);
+      expect(shapes).toHaveBeenCalledTimes(1);
+      probe.clear(1, 0, 3);
+      expect(first).toHaveBeenCalledOnce();
+      const second = vi.spyOn(shapes.mock.results[1].value, "free");
+      probe.free();
+      expect(second).toHaveBeenCalledOnce();
+    } finally { shapes.mockRestore(); }
   });
 
   test("frees its Rapier world", () => {

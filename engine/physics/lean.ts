@@ -1033,8 +1033,6 @@ export type LeanProbe = {
 
 /** LeanProbe.clear's point, handed inWall without a double crossing the call. */
 const CLEAR_AT = new Float64Array(2);
-/** LeanProbe.clear's balls by radius, shared by every probe (a few sizes; their raw shapes kept by inWall). */
-const CLEAR_CORES = new Map<number, RAPIER.Ball>();
 
 export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe | null => {
   if (!loaded) return null;
@@ -1059,6 +1057,14 @@ export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe 
   controller.disableAutostep();
   let ball: RAPIER.Collider | null = null;
   let ballRadius = -1;
+  let clearRadius = -1, clearCore: RAPIER.Ball | undefined;
+  // A caller may vary its radius continuously. Retain one native query shape per probe.
+  const releaseCore = () => {
+    if (clearCore) {
+      rawCores.get(clearCore)?.free();
+      rawCores.delete(clearCore);
+    }
+  };
   return {
     slide(x, y, radius, dx, dy) {
       if (ballRadius !== radius) {
@@ -1073,15 +1079,19 @@ export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe 
     },
     cast: (x, y, radius, dx, dy) => castBall(physics, x, y, radius, dx, dy),
     clear(x, y, radius) {
-      let core = CLEAR_CORES.get(radius);
-      if (!core) CLEAR_CORES.set(radius, (core = new RAPIER.Ball(radius * (1 - SHALLOW))));
+      if (!clearCore || clearRadius !== radius) {
+        releaseCore();
+        clearRadius = radius;
+        clearCore = new RAPIER.Ball(radius * (1 - SHALLOW));
+      }
       queryAt ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
       queryTurn ??= RAPIER.RotationOps.intoRaw(0);
       CLEAR_AT[0] = x;
       CLEAR_AT[1] = y;
-      return !inWall(physics, core, CLEAR_AT);
+      return !inWall(physics, clearCore, CLEAR_AT);
     },
     free() {
+      releaseCore();
       controller.free();
       releaseLeanPhysicsState(state);
     },
