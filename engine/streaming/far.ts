@@ -266,9 +266,10 @@ export class FarBake {
 
   /**
    * Turns the pictures on or off for `zoom`, culls them to `view`, drops those well out of it and
-   * makes the view's missing or stale ones within the budget. Returns whether they are on.
+   * makes the view's missing or stale ones within the budget (`budget` ms, the options' by default).
+   * Returns whether they are on.
    */
-  update(renderer: PIXI.Renderer, zoom: number, view: Rect, now = performance.now()) {
+  update(renderer: PIXI.Renderer, zoom: number, view: Rect, now = performance.now(), budget = this.options.budget ?? 4) {
     const { below } = this.options;
     const on = this.active ? zoom < below * HYSTERESIS : zoom < below;
     if (!on) {
@@ -324,7 +325,7 @@ export class FarBake {
     // Shared with the frame's other deferrable work; with nothing left, a bake waits for the frame's
     // one floor (FrameBudget.frameFloor) rather than always taking a picture's worth.
     this.bakeRenderer = renderer;
-    withinFrameUs(frameUs(this.options.budget ?? 4), this.bakeWithin, "far-bake", 1);
+    withinFrameUs(frameUs(budget), this.bakeWithin, "far-bake", 1);
     this.bakeRenderer = null;
     return true;
   }
