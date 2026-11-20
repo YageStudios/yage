@@ -1131,6 +1131,12 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
   private heldTurn = new Float64Array(8);
   private heldLook = new Uint8Array(8);
   /** A pose call changed what writePoses would write (written at the next interpolate/render/read, once per frame however many calls). */
+  /** Applies presentation to the tick-aligned slot poses before entity overrides. */
+  filterPoses?: (snapshot: Snapshot, data: Float32Array) => void;
+  invalidatePoses() {
+    this.posesDirty = true;
+  }
+
   private posesDirty = false;
   /**
    * The drawn snapshot's first slot per gid looked up (`slotOf`), -1 for none: kept until the pair's
@@ -1615,6 +1621,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       this.lookData[p.slot] = p.look ?? LOOK.Front;
     }
     const snapshot = this.pair.current;
+    if (snapshot) this.filterPoses?.(snapshot, this.poseData);
     // The placed entity is drawn where the page puts it, any storey's lift included: never raised
     // again, nor hidden by its slot's pose (a pose by gid, below, still can).
     if (this.placedGid >= 0 && snapshot) {

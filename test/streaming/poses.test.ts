@@ -96,6 +96,27 @@ describe("ChunkScene poses", () => {
     scene.destroy();
   });
 
+  it("filters the reached pose list against the drawn snapshot and refreshes it on a view change", () => {
+    const scene = new ChunkScene({ chunkSize: 2048, style });
+    scene.push(createSnapshot(0, 0, 1, 2), 0);
+    const layer = scene.view(0, 0).layer!;
+    let shown = false;
+    layer.filterPoses = (snapshot, data) => {
+      if (snapshot.x[1] === 80 && !shown && data[2] === POSE.Raised) data[2] = POSE.Hidden;
+    };
+    const next = createSnapshot(0, 0, 2, 2);
+    next.x[1] = 80;
+    scene.push(next, 50);
+    scene.setPoses(0, 0, [{ slot: 1, pose: POSE.Raised, turn: 1 }], 2);
+    expect(layer.poseArray[2]).toBe(POSE.Stand);
+    layer.interpolate(Infinity);
+    expect(layer.poseArray[2]).toBe(POSE.Hidden);
+    shown = true;
+    layer.invalidatePoses();
+    expect(layer.poseArray[2]).toBe(POSE.Raised);
+    scene.destroy();
+  });
+
   it("the placed entity turns as the page walks it, and a look set from outside shows before the next snapshot", () => {
     const rigged: ChunkLayerStyle = { ...style, rig: { atlas: PIXI.Texture.EMPTY, grid: [1, 1], neck: 0, follow: 3, ranges: [] } };
     const scene = new ChunkScene({ chunkSize: 2048, style: rigged });
