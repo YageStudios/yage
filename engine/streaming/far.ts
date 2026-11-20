@@ -320,21 +320,29 @@ export class FarBake {
     }
     if (!wanted.length) return true;
     // Missing pictures first (their buildings are live vector art, the costly kind), then stale ones.
-    const missing = (key: number) => (this.tiles.get(key)?.sprite ? 1 : 0);
-    wanted.sort((a, b) => missing(a) - missing(b) || this.distance(a) - this.distance(b));
+    wanted.sort(this.byWant);
     // Shared with the frame's other deferrable work; with nothing left, a bake waits for the frame's
     // one floor (FrameBudget.frameFloor) rather than always taking a picture's worth.
-    withinFrameUs(frameUs(this.options.budget ?? 4), (allowedUs) => {
-      if (allowedUs <= 0) return;
-      const allowed = allowedUs / 1000;
-      const started = performance.now();
-      for (const key of wanted) {
-        if (key !== wanted[0] && performance.now() - started >= allowed) break;
-        this.bake(renderer, key, now);
-      }
-    }, "far-bake", 1);
+    this.bakeRenderer = renderer;
+    withinFrameUs(frameUs(this.options.budget ?? 4), this.bakeWithin, "far-bake", 1);
+    this.bakeRenderer = null;
     return true;
   }
+
+  /** The bake's comparator and budgeted step, bound once (a closure a frame with pictures pending was garbage). */
+  private readonly byWant = (a: number, b: number) => this.missing(a) - this.missing(b) || this.distance(a) - this.distance(b);
+  private missing(key: number) { return this.tiles.get(key)?.sprite ? 1 : 0; }
+  private bakeRenderer: PIXI.Renderer | null = null;
+  private readonly bakeWithin = (allowedUs: number) => {
+    const renderer = this.bakeRenderer;
+    if (allowedUs <= 0 || !renderer) return;
+    const allowed = allowedUs / 1000, wanted = this.wanted, now = this.at[8];
+    const started = performance.now();
+    for (let i = 0; i < wanted.length; i++) {
+      if (i > 0 && performance.now() - started >= allowed) break;
+      this.bake(renderer, wanted[i], now);
+    }
+  };
 
   private get fadeMs() {
     return this.options.fade ?? FADE_MS;
@@ -367,7 +375,7 @@ export class FarBake {
     this.tiles.forEach(this.measureTile);
     let bytes = this.evictBytes;
     if (bytes <= budget) return;
-    off.sort((a, b) => this.distance(b) - this.distance(a));
+    off.sort(this.byFar);
     for (const key of off) {
       if (bytes <= budget) break;
       const tile = this.tiles.get(key)!;
@@ -379,6 +387,7 @@ export class FarBake {
 
   /** The frame's view (chunks x0, x1, y0, y1), its centre (cx, cy, in chunks), `res` and the wanted density: update's, for its callbacks. */
   private readonly at = new Float64Array(9);
+  private readonly byFar = (a: number, b: number) => this.distance(b) - this.distance(a);
   /** Squared distance of chunk `key` from the view's centre (update's). */
   private distance(key: number) {
     const dx = chunkX(key) - this.at[4], dy = chunkY(key) - this.at[5];
