@@ -26,6 +26,25 @@ const renderer = () => {
 const view = { minX: 0, minY: 0, maxX: 99, maxY: 99 };
 
 describe("FarBake", () => {
+  it("uses the pan budget for one frame and resumes the configured budget on the next", () => {
+    const far = new FarBake(100, { below: 1, budget: 4, pad: 0 });
+    for (let i = 0; i < 8; i++) far.add(instance(i * 100 + 50, 50));
+    const bounds = { minX: 0, minY: 0, maxX: 799, maxY: 99 };
+    const r = renderer();
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      r.render.mockImplementation(() => { now += 1; });
+      far.update(r, 0.3, bounds, now, 1);
+      expect(r.render).toHaveBeenCalledTimes(1);
+      far.update(r, 0.3, bounds, now);
+      expect(r.render).toHaveBeenCalledTimes(5);
+    } finally {
+      clock.mockRestore();
+      far.clear();
+    }
+  });
+
   it("fades a picture in over the instances, which show until it is whole, and fades the pictures out leaving their range", () => {
     const far = new FarBake(1000, { fade: 200, below: 1, budget: 100, pad: 0, resolution: 1 });
     const house = instance(500, 500);
