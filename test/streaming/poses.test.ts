@@ -66,6 +66,24 @@ describe("ChunkScene poses", () => {
     scene.destroy();
   });
 
+  it("raises a storey's people by the scene's lift, never the placed entity the page already lifts or hides", () => {
+    const scene = new ChunkScene({ chunkSize: 2048, style });
+    const snap = createSnapshot(0, 0, 1, 3);
+    snap.gid.set([10, 11, 12]);
+    scene.push(snap, 0);
+    const layer = scene.view(0, 0).layer!;
+    scene.setStorey(0, -34);
+    const shared = (scene as unknown as { entities: { shared: PIXI.UniformGroup } }).entities.shared;
+    expect([...(shared.uniforms.uStorey as Float32Array)]).toEqual([0, -34]);
+    scene.setPoses(0, 0, [{ slot: 0, pose: POSE.Raised, turn: 1 }, { slot: 2, pose: POSE.Raised, turn: 2 }]);
+    expect([...layer.poseArray]).toEqual([9, 1, 0, 0, 9, 2]);
+    scene.place(12, 5, 5);
+    expect([...layer.poseArray]).toEqual([9, 1, 0, 0, 0, 0]);
+    scene.setPoses(0, 0, [{ slot: 1, pose: POSE.Hidden, turn: 0 }, { slot: 2, pose: POSE.Hidden, turn: 0 }]);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 0, 0]);
+    scene.destroy();
+  });
+
   it("holds poses taken on a tick the drawn snapshot has not reached until it does", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style });
     scene.push(createSnapshot(0, 0, 1, 2), 0);

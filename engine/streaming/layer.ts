@@ -110,7 +110,11 @@ const FORGET_ASKS = 1024;
 /** A chunk layer drawing an entity, and the entity's first slot in its snapshot (`ChunkScene.owners`). */
 export type ChunkOwner = { key: number; cx: number; cy: number; layer: ChunkLayer; slot: number };
 
-export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8 } as const;
+/**
+ * Raised: standing on a floor above the ground, drawn (with its shadow and depth) `turn` storeys up by the
+ * scene's per-storey lift (`ChunkScene.setStorey`): the floor a building's upper storey is shown on.
+ */
+export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9 } as const;
 export type PoseKind = (typeof POSE)[keyof typeof POSE];
 /**
  * Which way a rigged sprite's head looks (ChunkLayerStyle `rig`), on screen: at the viewer (its standing
@@ -167,9 +171,12 @@ uniform vec3 uScales[${MAX_SCALES}];
 uniform vec4 uRigs[${MAX_RIGS}];
 uniform vec2 uRigGrid;
 uniform float uRigNeck;
+uniform vec2 uStorey;
 
 vec2 footOf() {
-  return mix(vec2(aPrevX, aPrevY), vec2(aCurX, aCurY), uAlpha[0]) / uPositionScale;
+  vec2 foot = mix(vec2(aPrevX, aPrevY), vec2(aCurX, aCurY), uAlpha[0]) / uPositionScale;
+  float kind = floor(aPose.x + 0.5);
+  return kind > 8.5 && kind < 9.5 ? foot + uStorey * aPose.y : foot;
 }
 // Its sprite's height against the layer's (ChunkLayerStyle \`scales\`, [from, to) ranges, the last match wins).
 float scaleOf() {
@@ -283,6 +290,7 @@ float depthOf() {
 vec2 posedOf(vec2 corner, vec2 size) {
   vec2 p = corner * size;
   float kind = floor(aPose.x + 0.5);
+  if (kind > 8.5) return p;
   if (kind > 7.5) {
     vec2 m = vec2(0.0, -KNEEL_CUT * size.y);
     vec2 q;
@@ -894,6 +902,15 @@ export function scaleUniforms(scales: readonly SpriteScale[] = []) {
 }
 
 /** One style's GPU programs and shared uniforms. */
+/** A uniform group's storey lift to (x, y), uploaded only when it changes. */
+const liftGroup = (group: PIXI.UniformGroup | null | undefined, x: number, y: number) => {
+  const lift = group?.uniforms.uStorey as Float32Array | undefined;
+  if (!group || !lift || (lift[0] === Math.fround(x) && lift[1] === Math.fround(y))) return;
+  lift[0] = x;
+  lift[1] = y;
+  group.update();
+};
+
 class LayerKind {
   readonly program: PIXI.Program;
   readonly surfaceProgram: PIXI.Program;
@@ -924,6 +941,7 @@ class LayerKind {
     this.surfaceProgram = PIXI.Program.from(vertex, surfaceFragment, "yage-chunk-surface");
     this.shared = new PIXI.UniformGroup({
       uPositionScale: POSITION_SCALE,
+      uStorey: new Float32Array(2),
       uSize: new Float32Array(style.size),
       uMinPixels: style.minPixels ?? 2,
       uScales: scales,
@@ -940,6 +958,7 @@ class LayerKind {
       const alpha = style.shadow.alpha ?? 0.3;
       this.shadowShared = new PIXI.UniformGroup({
         uPositionScale: POSITION_SCALE,
+        uStorey: new Float32Array(2),
         uSize: new Float32Array(style.size),
         uMinPixels: style.minPixels ?? 2,
         uScales: scales,
@@ -974,6 +993,7 @@ class LayerKind {
       this.glowProgram = PIXI.Program.from(glowVertex, glowFragment, "yage-chunk-glow");
       this.glowShared = new PIXI.UniformGroup({
         uPositionScale: POSITION_SCALE,
+        uStorey: new Float32Array(2),
         uSize: new Float32Array(style.size),
         uMinPixels: style.minPixels ?? 2,
         uScales: scales,
@@ -1028,6 +1048,13 @@ class LayerKind {
     this.glowShared.uniforms.uGlowTime = t;
     this.glowShared.uniforms.uTime = t;
     this.glowShared.update();
+  }
+
+  /** The lift (world units) a storey up draws a Raised sprite (POSE.Raised) by. */
+  setStorey(x: number, y: number) {
+    liftGroup(this.shared, x, y);
+    liftGroup(this.shadowShared, x, y);
+    liftGroup(this.glowShared, x, y);
   }
 
   setLight(light: [number, number, number], shadow: number) {
@@ -1588,6 +1615,13 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       this.lookData[p.slot] = p.look ?? LOOK.Front;
     }
     const snapshot = this.pair.current;
+    // The placed entity is drawn where the page puts it, any storey's lift included: never raised
+    // again, nor hidden by its slot's pose (a pose by gid, below, still can).
+    if (this.placedGid >= 0 && snapshot) {
+      const slot = this.slotOf(this.placedGid);
+      const kind = slot >= 0 && slot < count ? this.poseData[slot * 2] : -1;
+      if (kind === POSE.Raised || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
+    }
     if (this.held.count && snapshot) {
       const held = this.held;
       for (let row = 0; row < held.count; row++) {
@@ -2004,6 +2038,17 @@ export class ChunkScene {
     this.statics.far?.setGlow(level);
   }
 
+  private storeyX = 0;
+  private storeyY = 0;
+  /** The lift (world units) a storey up draws a Raised sprite by (POSE.Raised), for every kind. */
+  setStorey(x: number, y: number) {
+    this.storeyX = x;
+    this.storeyY = y;
+    this.entities.setStorey(x, y);
+    const kinds = this.propKinds;
+    for (let i = 0; i < kinds.length; i++) kinds[i]?.setStorey(x, y);
+  }
+
   /**
    * Multiplies every sprite by `light` (RGB 0–1) and scales drop shadows by `shadow`, and the sun's
    * shadows from static instances and upright sprites by `sun` (the same unless given: at night
@@ -2162,6 +2207,7 @@ export class ChunkScene {
     const index = vacant < 0 ? this.propKinds.length : vacant;
     const kind = new LayerKind(style);
     kind.setLight(this.propLight, this.propShadow);
+    kind.setStorey(this.storeyX, this.storeyY);
     this.propKinds[index] = kind;
     return index;
   }
