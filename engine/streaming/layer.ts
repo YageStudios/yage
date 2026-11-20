@@ -173,8 +173,13 @@ uniform vec2 uRigGrid;
 uniform float uRigNeck;
 uniform vec2 uStorey;
 
+// Where it stands on the ground, a storey's lift left out: its depth (lower on screen is nearer), so one
+// raised up a building is ordered by where the building stands, not hidden by the roofs behind it.
+vec2 groundOf() {
+  return mix(vec2(aPrevX, aPrevY), vec2(aCurX, aCurY), uAlpha[0]) / uPositionScale;
+}
 vec2 footOf() {
-  vec2 foot = mix(vec2(aPrevX, aPrevY), vec2(aCurX, aCurY), uAlpha[0]) / uPositionScale;
+  vec2 foot = groundOf();
   float kind = floor(aPose.x + 0.5);
   return kind > 8.5 && kind < 9.5 ? foot + uStorey * aPose.y : foot;
 }
@@ -372,7 +377,7 @@ void main() {
   // How far up the screen from its feet (world px), and how high that stands.
   vUp = vec2(-posed.y, -posed.y / grow);
   vec3 clip = m * vec3(foot + posed, 1.0);
-  vec3 clipFoot = m * vec3(foot, 1.0);
+  vec3 clipFoot = m * vec3(groundOf(), 1.0);
   // Lower on screen is nearer, in every chunk alike.
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5 + depthOf(), -0.999, 0.999), 1.0);
   vUv = uvOf(corner, uGrid);
@@ -477,7 +482,8 @@ uniform vec2 uShadowOffset;
 varying vec2 vLocal;
 
 void main() {
-  if (aTint > ${EMPTY_SLOT - 0.5} || (aPose.x > 0.5 && aPose.x < 1.5) || (aPose.x > 3.5 && aPose.x < 4.5)) {
+  // Lying, fallen and hidden (POSE.Hidden: on another floor) people cast no blob.
+  if (aTint > ${EMPTY_SLOT - 0.5} || (aPose.x > 0.5 && aPose.x < 1.5) || (aPose.x > 3.5 && aPose.x < 4.5) || (aPose.x > 6.5 && aPose.x < 7.5)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vLocal = vec2(9.0);
     return;
@@ -489,7 +495,7 @@ void main() {
   mat3 m = projectionMatrix * translationMatrix;
   vec3 clip = m * vec3(foot + (vLocal * 0.5 * uShadowSize + uShadowOffset) * (grow * scaleOf()), 1.0);
   // The feet's depth: only tested with depth-sorted roofs (a roof hides the shadows behind it).
-  vec3 clipFoot = m * vec3(foot, 1.0);
+  vec3 clipFoot = m * vec3(groundOf(), 1.0);
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5, -0.999, 0.999), 1.0);
 }
 `;
@@ -633,7 +639,8 @@ void main() {
       shape = uGlowShape[i];
     }
   }
-  if (aTint > ${EMPTY_SLOT - 0.5} || shape.x <= 0.0) {
+  // A hidden one (POSE.Hidden: on another floor) glows nowhere.
+  if (aTint > ${EMPTY_SLOT - 0.5} || shape.x <= 0.0 || (aPose.x > 6.5 && aPose.x < 7.5)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vUv = vReach = vec2(0.0);
     vCell = vGlow = vec4(0.0);
@@ -694,7 +701,7 @@ void main() {
   }
   vec2 corner = aPiece > 0.5 ? vec2(0.0) : aCorner * (1.0 + 2.0 * margin) + vec2(0.0, -margin.y);
   vec3 clip = m * vec3(foot + posedOf(corner, size), 1.0);
-  vec3 clipFoot = m * vec3(foot, 1.0);
+  vec3 clipFoot = m * vec3(groundOf(), 1.0);
   gl_Position = vec4(clip.xy, clamp(clipFoot.y * 0.5, -0.999, 0.999), 1.0);
   float column = floor(mod(aSprite + 0.5, uGrid.x));
   vec2 cell = vec2(column, floor((aSprite + 0.5) / uGrid.x));
@@ -1149,6 +1156,8 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
   private readonly slots = { snapshot: null as Snapshot | null, version: -1, gids: new Float64Array(INDEX_AFTER), at: new Int32Array(INDEX_AFTER), n: 0, found: new U32Index(128), foundAt: new Int32Array(128), all: false };
   private placedX = 0;
   private placedY = 0;
+  /** The storey the placed entity stands on (`place`): raised by the scene's lift that many floors. */
+  private placedStorey = 0;
   /** False: the placed entity is drawn by another layer (its copy here is hidden). */
   private placedShown = true;
   /** The placed entity's look in the last snapshot here that had it, and that snapshot's tick: drawn on for a few ticks after it leaves (a hand-off's gap). */
@@ -1622,12 +1631,19 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     }
     const snapshot = this.pair.current;
     if (snapshot) this.filterPoses?.(snapshot, this.poseData);
-    // The placed entity is drawn where the page puts it, any storey's lift included: never raised
-    // again, nor hidden by its slot's pose (a pose by gid, below, still can).
+    // The placed entity is drawn where the page puts it, on the storey the page says (`place`): not
+    // raised nor hidden by its slot's pose (a pose by gid, below, still can). Raised by its storey, its
+    // depth stays its ground's, as every raised person's (footOf, groundOf).
     if (this.placedGid >= 0 && snapshot) {
-      const slot = this.slotOf(this.placedGid);
-      const kind = slot >= 0 && slot < count ? this.poseData[slot * 2] : -1;
-      if (kind === POSE.Raised || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
+      let slot = this.slotOf(this.placedGid);
+      if (slot < 0 && this.geometry.instanceCount > snapshot.count) slot = snapshot.count;
+      if (slot >= 0 && slot < count) {
+        const kind = this.poseData[slot * 2];
+        if (this.placedStorey > 0) {
+          this.poseData[slot * 2] = POSE.Raised;
+          this.poseData[slot * 2 + 1] = this.placedStorey;
+        } else if (kind === POSE.Raised || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
+      }
     }
     if (this.held.count && snapshot) {
       const held = this.held;
@@ -1648,6 +1664,16 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
         this.lookData[slot] = this.posedLook;
       }
     }
+    // Held or posed by gid a floor up, the placed entity stays on its floor: one pose per slot, so a
+    // tilt, a roll or a kneel there gives way to the raise (hidden still hides it).
+    if (this.placedStorey > 0 && this.placedGid >= 0 && snapshot) {
+      let slot = this.slotOf(this.placedGid);
+      if (slot < 0 && this.geometry.instanceCount > snapshot.count) slot = snapshot.count;
+      if (slot >= 0 && slot < count && this.poseData[slot * 2] !== POSE.Hidden) {
+        this.poseData[slot * 2] = POSE.Raised;
+        this.poseData[slot * 2 + 1] = this.placedStorey;
+      }
+    }
     if (this.poseView.buffer !== this.poseData.buffer || this.poseView.length !== count * 2) this.poseView = this.poseData.subarray(0, count * 2);
     if (this.lookView.buffer !== this.lookData.buffer || this.lookView.length !== count) this.lookView = this.lookData.subarray(0, count);
     this.poseBuffer.update(this.poseView);
@@ -1664,10 +1690,16 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
    * the snapshots themselves are untouched. Kept across snapshots, found again by gid in each; gone
    * from one (handed to the next chunk, not there yet) it is drawn on as last seen for CARRY_TICKS.
    * `shown` false hides it here instead (another layer draws it: `ChunkScene.place`).
+   * `storey` above 0 stands it that many floors up (POSE.Raised by the scene's `setStorey` lift): drawn
+   * lifted, its depth its ground's, as a raised person's.
    */
-  place(gid: number, x = 0, y = 0, shown = true) {
+  place(gid: number, x = 0, y = 0, shown = true, storey = 0) {
     if (gid < 0 && this.placedGid < 0) return;
     if (gid !== this.placedGid) this.carryTick = -Infinity;
+    if (storey !== this.placedStorey) {
+      this.placedStorey = storey;
+      this.posesDirty = true;
+    }
     const px = Math.round(x * POSITION_SCALE), py = Math.round(y * POSITION_SCALE);
     const moved = px !== this.placedX || py !== this.placedY;
     this.placedGid = gid;
@@ -2047,6 +2079,13 @@ export class ChunkScene {
 
   private storeyX = 0;
   private storeyY = 0;
+  /** One storey's lift (world units, `setStorey`): what is drawn with a Raised sprite (a held gun, a mask) goes up by it times the pose's storey, its depth staying its ground's. */
+  get storeyLiftX() {
+    return this.storeyX;
+  }
+  get storeyLiftY() {
+    return this.storeyY;
+  }
   /** The lift (world units) a storey up draws a Raised sprite by (POSE.Raised), for every kind. */
   setStorey(x: number, y: number) {
     this.storeyX = x;
@@ -2386,9 +2425,10 @@ export class ChunkScene {
    * Draws entity `gid` at world (x, y) in one chunk's layer, hiding it in the rest (see
    * `ChunkLayer.place`); -1 lets it go. The layer is the one that drew it last while its snapshot
    * still has it, else any whose snapshot has it: so it neither doubles nor drops out while it is
-   * handed between chunks whose layers play out a little apart.
+   * handed between chunks whose layers play out a little apart. `storey` above 0 stands it that many
+   * floors up (see `ChunkLayer.place`).
    */
-  place(gid: number, x = 0, y = 0) {
+  place(gid: number, x = 0, y = 0, storey = 0) {
     this.findOwners(gid);
     // The chunk drawing it, by its coordinates (a view made again for the same chunk is the same chunk).
     let has = this.placedHas, pcx = this.placedCx, pcy = this.placedCy;
@@ -2412,7 +2452,7 @@ export class ChunkScene {
       const layer = view.layer;
       if (!layer) continue;
       if (gid < 0) layer.place(-1);
-      else if (has && view.cx === pcx && view.cy === pcy) layer.place(gid, x - view.cx * size, y - view.cy * size);
+      else if (has && view.cx === pcx && view.cy === pcy) layer.place(gid, x - view.cx * size, y - view.cy * size, true, storey);
       else if (this.ownerAt(view) >= 0) layer.place(gid, 0, 0, false);
       else layer.place(-1);
     }

@@ -66,7 +66,7 @@ describe("ChunkScene poses", () => {
     scene.destroy();
   });
 
-  it("raises a storey's people by the scene's lift, never the placed entity the page already lifts or hides", () => {
+  it("raises a storey's people by the scene's lift, the placed entity only on the storey the page places it on", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style });
     const snap = createSnapshot(0, 0, 1, 3);
     snap.gid.set([10, 11, 12]);
@@ -80,6 +80,22 @@ describe("ChunkScene poses", () => {
     scene.place(12, 5, 5);
     expect([...layer.poseArray]).toEqual([9, 1, 0, 0, 0, 0]);
     scene.setPoses(0, 0, [{ slot: 1, pose: POSE.Hidden, turn: 0 }, { slot: 2, pose: POSE.Hidden, turn: 0 }]);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 0, 0]);
+    // Placed on a storey: raised by the scene's lift (its depth stays its ground's), whatever its slot's pose.
+    scene.place(12, 5, 5, 2);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 9, 2]);
+    scene.place(12, 6, 5, 2);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 9, 2]);
+    // Held or posed by gid up there (a blow's tilt, a roll): still on its floor; hidden still hides it.
+    scene.holdPose(12, POSE.Hunch, 0.3);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 9, 2]);
+    scene.poseEntity(12, POSE.Roll, 1);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 9, 2]);
+    scene.poseEntity(-1);
+    scene.holdPose(12, POSE.Hidden);
+    expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 7, 0]);
+    scene.releasePose(12);
+    scene.place(12, 6, 5);
     expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 0, 0]);
     scene.destroy();
   });
