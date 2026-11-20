@@ -1026,8 +1026,15 @@ export type LeanProbe = {
   slide(x: number, y: number, radius: number, dx: number, dy: number): { x: number; y: number };
   /** castBall in the probe's walls. */
   cast(x: number, y: number, radius: number, dx: number, dy: number): number;
+  /** Whether a ball of `radius` at (x, y) is clear of the probe's walls (touching one, or just into it, is clear: inWall's core). */
+  clear(x: number, y: number, radius: number): boolean;
   free(): void;
 };
+
+/** LeanProbe.clear's point, handed inWall without a double crossing the call. */
+const CLEAR_AT = new Float64Array(2);
+/** LeanProbe.clear's balls by radius, shared by every probe (a few sizes; their raw shapes kept by inWall). */
+const CLEAR_CORES = new Map<number, RAPIER.Ball>();
 
 export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe | null => {
   if (!loaded) return null;
@@ -1065,6 +1072,15 @@ export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe 
       return { x: moved.x, y: moved.y };
     },
     cast: (x, y, radius, dx, dy) => castBall(physics, x, y, radius, dx, dy),
+    clear(x, y, radius) {
+      let core = CLEAR_CORES.get(radius);
+      if (!core) CLEAR_CORES.set(radius, (core = new RAPIER.Ball(radius * (1 - SHALLOW))));
+      queryAt ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
+      queryTurn ??= RAPIER.RotationOps.intoRaw(0);
+      CLEAR_AT[0] = x;
+      CLEAR_AT[1] = y;
+      return !inWall(physics, core, CLEAR_AT);
+    },
     free() {
       controller.free();
       releaseLeanPhysicsState(state);

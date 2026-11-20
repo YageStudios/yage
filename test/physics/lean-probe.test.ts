@@ -35,6 +35,18 @@ describe("lean probe", () => {
     probe.free();
   });
 
+  test("clear: a ball off a wall or grazing it is clear, one sunk into it is not", () => {
+    // A wall whose top face is y = 20.
+    const probe = createLeanProbe((state) => addFixedBox(state, 0, 30, 100, 10))!;
+    expect(probe.clear(0, 10, 3)).toBe(true);
+    expect(probe.clear(0, 17, 3)).toBe(true);
+    expect(probe.clear(0, 17.02, 3)).toBe(true);
+    expect(probe.clear(0, 18.5, 3)).toBe(false);
+    expect(probe.clear(0, 30, 3)).toBe(false);
+    expect(probe.clear(200, 30, 3)).toBe(true);
+    probe.free();
+  });
+
   test("frees its Rapier world", () => {
     const before = liveLeanPhysicsWorlds();
     createLeanProbe(() => {})!.free();
