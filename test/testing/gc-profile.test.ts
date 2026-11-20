@@ -24,10 +24,12 @@ function node(
   };
 }
 it("counts only measured driver descendants, keeps all stacks and uses sample weights rather than tree estimates", () => {
+  const body = node(4, "system");
+  body.callFrame.lineNumber = 7;
   const profile = {
     head: node(1, "root", [
       node(2, "inspector"),
-      node(3, "runAllocationFrames", [node(4, "system"), node(5, "")]),
+      node(3, "runAllocationFrames", [node(6, "system"), body, node(5, "")]),
     ]),
     samples: [
       { nodeId: 4, size: 500, ordinal: 1 },
@@ -36,18 +38,20 @@ it("counts only measured driver descendants, keeps all stacks and uses sample we
       { nodeId: 4, size: 20, ordinal: 4 },
       { nodeId: 4, size: 30, ordinal: 5 },
       { nodeId: 5, size: 5, ordinal: 6 },
+      { nodeId: 6, size: 12, ordinal: 7 },
     ],
   };
   const result = allocationsInFrames(profile, 1, 100);
-  expect(result.bytes).toBe(65);
+  expect(result.bytes).toBe(55);
+  expect(result.entryMachineryBytes).toBe(22);
   expect(result.frames).toBe(100);
-  expect(result.sites.map((site) => site.bytes)).toEqual([50, 10, 5]);
+  expect(result.sites.map((site) => site.bytes)).toEqual([50, 5]);
   expect(result.sites[0].stack).toEqual([
     "root fixture.ts:5",
     "runAllocationFrames fixture.ts:5",
-    "system fixture.ts:5",
+    "system fixture.ts:8",
   ]);
-  expect(result.sites[2].stack.at(-1)).toBe("(anonymous) fixture.ts:5");
+  expect(result.sites[1].stack.at(-1)).toBe("(anonymous) fixture.ts:5");
 });
 it("accepts an empty profile and rejects lost sample nodes", () => {
   expect(
