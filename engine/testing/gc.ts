@@ -45,7 +45,9 @@ export async function measureAllocations(
   const session = new Session();
   let sampling = false;
   const samplingOptions = {
-    samplingInterval: 2048,
+    // GC_INTERVAL=<bytes> samples more densely when hunting a rare allocation (32 finds one-off
+    // bursts that 2048 catches only now and then).
+    samplingInterval: Number(process.env.GC_INTERVAL ?? 2048),
     includeObjectsCollectedByMajorGC: true,
     includeObjectsCollectedByMinorGC: true,
   };
