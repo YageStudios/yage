@@ -71,12 +71,20 @@ const stages = new Map<string, Stage>();
 let overruns = 0;
 let floorsGiven = 0;
 
-/** The intervals in order, for the median: the ones not yet measured sort last as Infinity (a typed sort allocates nothing). */
+/**
+ * The measured intervals in order, for the median, sorted in place by insertion: TypedArray sort
+ * copies the array (a 2 KB sample every 30 frames under the GC harness), and 240 nearly ordered
+ * intervals every 30 frames are cheap to insert.
+ */
 const sorted = new Float64Array(INTERVALS);
 const median = () => {
   const n = Math.min(intervalCount, INTERVALS);
-  for (let i = 0; i < INTERVALS; i++) sorted[i] = i < n ? intervals[i] : Infinity;
-  sorted.sort();
+  for (let i = 0; i < n; i++) {
+    const v = intervals[i];
+    let k = i;
+    while (k > 0 && sorted[k - 1] > v) (sorted[k] = sorted[k - 1]), k--;
+    sorted[k] = v;
+  }
   return sorted[n >> 1];
 };
 type Stage = { frame: number; total: number; frames: number; max: number };
