@@ -42,16 +42,17 @@ it("counts only measured driver descendants, keeps all stacks and uses sample we
     ],
   };
   const result = allocationsInFrames(profile, 1, 100);
-  expect(result.bytes).toBe(55);
-  expect(result.entryMachineryBytes).toBe(22);
+  // The driver's own 10 bytes are its bookkeeping; a system's samples count wherever V8 files
+  // them, its declaration line (node 6) included.
+  expect(result.bytes).toBe(67);
   expect(result.frames).toBe(100);
-  expect(result.sites.map((site) => site.bytes)).toEqual([50, 5]);
+  expect(result.sites.map((site) => site.bytes)).toEqual([50, 12, 5]);
   expect(result.sites[0].stack).toEqual([
     "root fixture.ts:5",
     "runAllocationFrames fixture.ts:5",
     "system fixture.ts:8",
   ]);
-  expect(result.sites[1].stack.at(-1)).toBe("(anonymous) fixture.ts:5");
+  expect(result.sites[2].stack.at(-1)).toBe("(anonymous) fixture.ts:5");
 });
 it("accepts an empty profile and rejects lost sample nodes", () => {
   expect(

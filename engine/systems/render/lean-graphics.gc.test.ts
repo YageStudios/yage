@@ -10,6 +10,8 @@ beforeAll(() => {
 });
 
 // Existing immediate drawing still allocates; this gate prevents its measured reduction regressing.
+// Measured with every sample counted (≈41 KB/frame default tier, ≈44 KB mid-tier): the ceiling
+// had been set while samples on a function's declaration line were dropped as bookkeeping.
 test("animated textured quads stay within their tessellation allocation ceiling", async () => {
   const g = new LeanGraphics(), matrix = new PIXI.Matrix();
   const fill = { texture: PIXI.Texture.WHITE, matrix, color: 0x917263, alpha: .43 };
@@ -31,7 +33,7 @@ test("animated textured quads stay within their tessellation allocation ceiling"
   try {
     const report = await measureAllocations(step, { warmup: 500, frames: 1000 });
     console.log("textured quads bytes/frame", report.bytes / report.frames);
-    expect(report.bytes / report.frames).toBeLessThanOrEqual(42_000);
+    expect(report.bytes / report.frames).toBeLessThanOrEqual(47_000);
     expect(g.geometry.graphicsData).toHaveLength(32);
     expect(g.geometry.points).toHaveLength(256);
     expect(g.geometry.indices).toHaveLength(192);
