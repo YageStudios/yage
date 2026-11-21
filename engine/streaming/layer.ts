@@ -113,8 +113,17 @@ export type ChunkOwner = { key: number; cx: number; cy: number; layer: ChunkLaye
 /**
  * Raised: standing on a floor above the ground, drawn (with its shadow and depth) `turn` storeys up by the
  * scene's per-storey lift (`ChunkScene.setStorey`): the floor a building's upper storey is shown on.
+ * RaisedLie: lying (as Lie, tucked in) on a floor above the ground: `turn`'s whole part the storey, its
+ * fraction the lying angle in turns (`raisedLieTurn`).
  */
-export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9 } as const;
+export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10 } as const;
+/** A RaisedLie pose's turn: lying at `angle` (radians, as Lie's turn) `storey` floors up. */
+export const raisedLieTurn = (storey: number, angle: number) => {
+  const t = angle / (2 * Math.PI);
+  return storey + Math.min(0.999, t - Math.floor(t));
+};
+/** The storey a pose stands or lies on (Raised, RaisedLie), else 0. */
+export const poseStorey = (pose: number, turn: number) => (pose === POSE.Raised ? turn : pose === POSE.RaisedLie ? Math.floor(turn) : 0);
 export type PoseKind = (typeof POSE)[keyof typeof POSE];
 /**
  * Which way a rigged sprite's head looks (ChunkLayerStyle `rig`), on screen: at the viewer (its standing
@@ -181,7 +190,11 @@ vec2 groundOf() {
 vec2 footOf() {
   vec2 foot = groundOf();
   float kind = floor(aPose.x + 0.5);
-  return kind > 8.5 && kind < 9.5 ? foot + uStorey * aPose.y : foot;
+  return kind > 9.5 && kind < 10.5 ? foot + uStorey * floor(aPose.y) : kind > 8.5 && kind < 9.5 ? foot + uStorey * aPose.y : foot;
+}
+// Lying (Lie, or RaisedLie up a floor): tucked in, no blob.
+bool lyingOf() {
+  return (aPose.x > 0.5 && aPose.x < 1.5) || (aPose.x > 9.5 && aPose.x < 10.5);
 }
 // Its sprite's height against the layer's (ChunkLayerStyle \`scales\`, [from, to) ranges, the last match wins).
 float scaleOf() {
@@ -295,6 +308,13 @@ float depthOf() {
 vec2 posedOf(vec2 corner, vec2 size) {
   vec2 p = corner * size;
   float kind = floor(aPose.x + 0.5);
+  if (kind > 9.5) {
+    vec2 c = p + vec2(0.0, 0.5 * size.y);
+    float a = fract(aPose.y) * 6.28318530718;
+    float s = sin(a);
+    float k = cos(a);
+    return vec2(k * c.x - s * c.y, s * c.x + k * c.y);
+  }
   if (kind > 8.5) return p;
   if (kind > 7.5) {
     vec2 m = vec2(0.0, -KNEEL_CUT * size.y);
@@ -357,7 +377,7 @@ varying float vRig;
 
 void main() {
   // A sleeper is tucked in: the bed covers it below the chest (see the fragment shader).
-  vTucked = aPose.x > 0.5 && aPose.x < 1.5 ? aCorner.y + 1.0 : -1.0;
+  vTucked = lyingOf() ? aCorner.y + 1.0 : -1.0;
   vSalt = saltOf();
   if (aTint > ${EMPTY_SLOT - 0.5}) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -483,7 +503,7 @@ varying vec2 vLocal;
 
 void main() {
   // Lying, fallen and hidden (POSE.Hidden: on another floor) people cast no blob.
-  if (aTint > ${EMPTY_SLOT - 0.5} || (aPose.x > 0.5 && aPose.x < 1.5) || (aPose.x > 3.5 && aPose.x < 4.5) || (aPose.x > 6.5 && aPose.x < 7.5)) {
+  if (aTint > ${EMPTY_SLOT - 0.5} || lyingOf() || (aPose.x > 3.5 && aPose.x < 4.5) || (aPose.x > 6.5 && aPose.x < 7.5)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vLocal = vec2(9.0);
     return;
@@ -1642,7 +1662,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
         if (this.placedStorey > 0) {
           this.poseData[slot * 2] = POSE.Raised;
           this.poseData[slot * 2 + 1] = this.placedStorey;
-        } else if (kind === POSE.Raised || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
+        } else if (kind === POSE.Raised || kind === POSE.RaisedLie || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
       }
     }
     if (this.held.count && snapshot) {

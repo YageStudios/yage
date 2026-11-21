@@ -3,7 +3,7 @@ import { vi } from "vitest";
 vi.unmock("pixi.js");
 import * as PIXI from "pixi.js";
 import { describe, expect, it } from "vitest";
-import { ChunkScene, LOOK, POSE, type ChunkLayerStyle } from "yage/streaming/layer";
+import { ChunkScene, LOOK, POSE, poseStorey, raisedLieTurn, type ChunkLayerStyle } from "yage/streaming/layer";
 import { createSnapshot } from "yage/streaming/protocol";
 
 HTMLCanvasElement.prototype.getContext = (() => null) as never;
@@ -63,6 +63,28 @@ describe("ChunkScene poses", () => {
     scene.poseEntity(-1);
     scene.setPoses(0, 0, []);
     expect([...layer.lookArray]).toEqual([0, 0, 0]);
+    scene.destroy();
+  });
+
+  it("lays a sleeper a storey up (RaisedLie): its storey the turn's whole part, its angle the fraction; placed off a floor, it comes down", () => {
+    const turn = raisedLieTurn(3, -Math.PI / 2);
+    expect(Math.floor(turn)).toBe(3);
+    expect(turn - 3).toBeCloseTo(0.75, 6);
+    expect(poseStorey(POSE.RaisedLie, turn)).toBe(3);
+    expect(poseStorey(POSE.Raised, 2)).toBe(2);
+    expect(poseStorey(POSE.Lie, 1.5)).toBe(0);
+    // A whole turn round stays below the next storey.
+    expect(Math.floor(raisedLieTurn(1, Math.PI * 2 - 1e-9))).toBe(1);
+    const scene = new ChunkScene({ chunkSize: 2048, style });
+    const snap = createSnapshot(0, 0, 1, 2);
+    snap.gid.set([10, 11]);
+    scene.push(snap, 0);
+    const layer = scene.view(0, 0).layer!;
+    scene.setPoses(0, 0, [{ slot: 0, pose: POSE.RaisedLie, turn }, { slot: 1, pose: POSE.RaisedLie, turn }]);
+    expect([...layer.poseArray]).toEqual([10, Math.fround(turn), 10, Math.fround(turn)]);
+    // The page's placed entity on the ground: not lying up a floor.
+    scene.place(11, 5, 5);
+    expect([...layer.poseArray]).toEqual([10, Math.fround(turn), 0, 0]);
     scene.destroy();
   });
 
