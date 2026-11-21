@@ -88,6 +88,21 @@ describe("ChunkScene poses", () => {
     scene.destroy();
   });
 
+  it("sits someone a storey up (RaisedSit): its storey the turn's size, facing left below 0; placed off a floor, it comes down", () => {
+    expect(poseStorey(POSE.RaisedSit, 2)).toBe(2);
+    expect(poseStorey(POSE.RaisedSit, -3)).toBe(3);
+    const scene = new ChunkScene({ chunkSize: 2048, style });
+    const snap = createSnapshot(0, 0, 1, 2);
+    snap.gid.set([10, 11]);
+    scene.push(snap, 0);
+    const layer = scene.view(0, 0).layer!;
+    scene.setPoses(0, 0, [{ slot: 0, pose: POSE.RaisedSit, turn: -2 }, { slot: 1, pose: POSE.RaisedSit, turn: 1 }]);
+    expect([...layer.poseArray]).toEqual([11, -2, 11, 1]);
+    scene.place(11, 5, 5);
+    expect([...layer.poseArray]).toEqual([11, -2, 0, 0]);
+    scene.destroy();
+  });
+
   it("raises a storey's people by the scene's lift, the placed entity only on the storey the page places it on", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style });
     const snap = createSnapshot(0, 0, 1, 3);

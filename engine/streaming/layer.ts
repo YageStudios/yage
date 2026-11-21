@@ -115,15 +115,17 @@ export type ChunkOwner = { key: number; cx: number; cy: number; layer: ChunkLaye
  * scene's per-storey lift (`ChunkScene.setStorey`): the floor a building's upper storey is shown on.
  * RaisedLie: lying (as Lie, tucked in) on a floor above the ground: `turn`'s whole part the storey, its
  * fraction the lying angle in turns (`raisedLieTurn`).
+ * RaisedSit: sitting (as Sit) on a floor above the ground: `turn` the storey, negative facing left (as SitLeft).
  */
-export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10 } as const;
+export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10, RaisedSit: 11 } as const;
 /** A RaisedLie pose's turn: lying at `angle` (radians, as Lie's turn) `storey` floors up. */
 export const raisedLieTurn = (storey: number, angle: number) => {
   const t = angle / (2 * Math.PI);
   return storey + Math.min(0.999, t - Math.floor(t));
 };
-/** The storey a pose stands or lies on (Raised, RaisedLie), else 0. */
-export const poseStorey = (pose: number, turn: number) => (pose === POSE.Raised ? turn : pose === POSE.RaisedLie ? Math.floor(turn) : 0);
+/** The storey a pose stands, lies or sits on (Raised, RaisedLie, RaisedSit), else 0. */
+export const poseStorey = (pose: number, turn: number) =>
+  pose === POSE.Raised ? turn : pose === POSE.RaisedLie ? Math.floor(turn) : pose === POSE.RaisedSit ? Math.abs(turn) : 0;
 export type PoseKind = (typeof POSE)[keyof typeof POSE];
 /**
  * Which way a rigged sprite's head looks (ChunkLayerStyle `rig`), on screen: at the viewer (its standing
@@ -190,7 +192,7 @@ vec2 groundOf() {
 vec2 footOf() {
   vec2 foot = groundOf();
   float kind = floor(aPose.x + 0.5);
-  return kind > 9.5 && kind < 10.5 ? foot + uStorey * floor(aPose.y) : kind > 8.5 && kind < 9.5 ? foot + uStorey * aPose.y : foot;
+  return kind > 10.5 ? foot + uStorey * abs(aPose.y) : kind > 9.5 ? foot + uStorey * floor(aPose.y) : kind > 8.5 ? foot + uStorey * aPose.y : foot;
 }
 // Lying (Lie, or RaisedLie up a floor): tucked in, no blob.
 bool lyingOf() {
@@ -300,7 +302,7 @@ float depthOf() {
 }
 // A pose (see ChunkLayer.setPoses) moves the sprite's corners about its feet: lying, the quad
 // turns by aPose.y about its middle, which lands on the feet (a sleeper centred on the bed);
-// sitting, it is shortened onto the seat, mirrored when it faces left; fallen, it turns like a
+// sitting (RaisedSit too, a storey up), it is shortened onto the seat, mirrored when it faces left; fallen, it turns like a
 // sleeper but nothing covers it; hunched, it tilts rigidly about its feet by aPose.y radians;
 // rolling, it turns by aPose.y about its middle, which stays where it stands; hidden, it is a point;
 // kneeling, it is cut in two (see KNEEL_GLSL), the bottom mirrored to lie behind, a rigged head hung
@@ -308,6 +310,11 @@ float depthOf() {
 vec2 posedOf(vec2 corner, vec2 size) {
   vec2 p = corner * size;
   float kind = floor(aPose.x + 0.5);
+  if (kind > 10.5) {
+    p.y = p.y * ${SIT_HEIGHT.toFixed(2)} + ${SIT_DROP.toFixed(2)} * size.y;
+    if (aPose.y < 0.0) p.x = -p.x;
+    return p;
+  }
   if (kind > 9.5) {
     vec2 c = p + vec2(0.0, 0.5 * size.y);
     float a = fract(aPose.y) * 6.28318530718;
@@ -1662,7 +1669,7 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
         if (this.placedStorey > 0) {
           this.poseData[slot * 2] = POSE.Raised;
           this.poseData[slot * 2 + 1] = this.placedStorey;
-        } else if (kind === POSE.Raised || kind === POSE.RaisedLie || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
+        } else if (kind === POSE.Raised || kind === POSE.RaisedLie || kind === POSE.RaisedSit || kind === POSE.Hidden) this.poseData[slot * 2] = this.poseData[slot * 2 + 1] = 0;
       }
     }
     if (this.held.count && snapshot) {
