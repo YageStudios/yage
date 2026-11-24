@@ -623,3 +623,96 @@ it("hides people behind a solid static only where its sprites draw, at the depth
   expect(scene.statics.items.get("wall")!.occluder!.geometry.getAttribute("aUv")).toBeUndefined();
   scene.destroy();
 });
+
+it("routes per-edge GPU cutouts through SeeThrough with uniform uploads, z-order, and no stale state while keeping roofed true", () => {
+  const scene = new ChunkScene({ chunkSize: 100, style, roofDepth: true });
+  const makeBuilding = (id: string, x: number, y: number, angle: number, z: number): StaticSpec => ({
+    id,
+    x,
+    y,
+    angle,
+    w: 100,
+    h: 80,
+    rise: 30,
+    z,
+    build: () => {
+      const over = new PIXI.Sprite(PIXI.Texture.EMPTY);
+      over.width = 100;
+      over.height = 80;
+      return { over };
+    },
+  });
+  scene.setStatics(0, 0, [
+    makeBuilding("front", 0, 40, 0.4, 200),
+    makeBuilding("back", 0, 0, 0.4, 100),
+  ]);
+  scene.update(everywhere);
+  const front = scene.statics.items.get("front")!;
+  const back = scene.statics.items.get("back")!;
+  expect(front.over.alpha).toBe(1);
+  expect(front.occluder!.visible).toBe(true);
+  expect(scene.statics.roofed(20, 60)).toBe(true);
+
+  // Activate per-edge cutout on both buildings without changing whole-building over.alpha.
+  scene.statics.setCutout(front, 0.72, 0, 0.72, 0, 44, 44, 54, 35);
+  scene.statics.setCutout(back, 0, 0, 0.6, 0, 44, 44, 54, 35);
+  expect(front.over.alpha).toBe(1);
+  expect(scene.statics.hasCutout(front)).toBe(true);
+  expect(front.occluder!.visible).toBe(false);
+  expect(scene.statics.seeThrough.faded.has(front)).toBe(true);
+  // Exterior-only cutout keeps the interior roofed.
+  expect(scene.statics.roofed(20, 60)).toBe(true);
+  // Cull preserves the active cutout routing.
+  scene.update(everywhere);
+  expect(front.occluder!.visible).toBe(false);
+  expect(scene.statics.seeThrough.faded.has(front)).toBe(true);
+
+  vi.spyOn(front.over, "render").mockImplementation(() => {});
+  vi.spyOn(back.over, "render").mockImplementation(() => {});
+  const rendered: PIXI.Mesh[] = [];
+  vi.spyOn(PIXI.Mesh.prototype, "render").mockImplementation(function (this: PIXI.Mesh) { rendered.push(this); });
+  const projectionMatrix = new PIXI.Matrix(0.01, 0, 0, -0.01, -1, 1);
+  const renderer = {
+    resolution: 1,
+    projection: { projectionMatrix },
+    batch: { flush: vi.fn() },
+    globalUniforms: { update: vi.fn() },
+    renderTexture: {
+      current: null,
+      sourceFrame: new PIXI.Rectangle(0, 0, 200, 200),
+      destinationFrame: new PIXI.Rectangle(0, 0, 200, 200),
+      bind: vi.fn(),
+      clear: vi.fn(),
+    },
+  };
+  try {
+    scene.statics.seeThrough.render(renderer as unknown as PIXI.Renderer);
+    expect(rendered).toHaveLength(2);
+    // Back (lower zIndex) draws before front (higher zIndex).
+    expect(rendered[0].position.y).toBe(0);
+    expect(rendered[1].position.y).toBe(40);
+    const frontUniforms = rendered[1].shader.uniforms;
+    expect(Array.from(frontUniforms.uCutoutEdges as Float32Array).map((n) => Number(n.toFixed(2)))).toEqual([0.72, 0, 0.72, 0]);
+    expect(Array.from(frontUniforms.uCutoutBands as Float32Array)).toEqual([44, 44, 54, 35]);
+    expect(frontUniforms.uCutoutRise).toBe(30);
+
+    // Clearing cutout while over.alpha drops <= 0.6 zeroes uCutoutEdges so no stale cutout leaks.
+    front.over.alpha = 0.5;
+    scene.statics.clearCutout(front);
+    expect(scene.statics.hasCutout(front)).toBe(false);
+    expect(scene.statics.seeThrough.faded.has(front)).toBe(true);
+    rendered.length = 0;
+    scene.statics.seeThrough.render(renderer as unknown as PIXI.Renderer);
+    const clearedUniforms = rendered[1].shader.uniforms;
+    expect(Array.from(clearedUniforms.uCutoutEdges as Float32Array)).toEqual([0, 0, 0, 0]);
+
+    // Restoring over.alpha = 1 returns the building to its opaque occluder and frees see-through resources.
+    front.over.alpha = 1;
+    scene.update(everywhere);
+    expect(front.occluder!.visible).toBe(true);
+    expect(scene.statics.seeThrough.faded.has(front)).toBe(false);
+  } finally {
+    scene.destroy();
+    vi.restoreAllMocks();
+  }
+});

@@ -399,60 +399,138 @@ export const seeThroughSlabs = (w: number, h: number, angle: number, around: Rec
   return slabs;
 };
 
+/** Minimum per-edge cutout weight treated as active (below this, the instance returns to its opaque depth occluder). */
+export const CUTOUT_EPS = 0.004;
+
 const seeThroughVertex = `
 attribute vec2 aVertexPosition;
 attribute vec2 aNear;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
+uniform mediump vec4 uCutoutBox;
+uniform float uCutoutRise;
 varying vec2 vUv;
+varying vec2 vLocal;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
   vec3 clip = projectionMatrix * seen;
   vec3 near = projectionMatrix * translationMatrix * vec3(aNear, 1.0);
   vUv = (seen.xy - uFrame.xy) * uFrame.zw;
+  vec2 shifted = vec2(aVertexPosition.x, aVertexPosition.y + uCutoutRise);
+  vLocal = vec2(
+    shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
+    -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
+  );
   gl_Position = vec4(clip.xy, clamp(near.y * 0.5, -0.999, 0.999), 1.0);
 }
 `;
 const seeThroughFragment = `
 precision mediump float;
 varying vec2 vUv;
+varying vec2 vLocal;
 uniform sampler2D uPicture;
 uniform vec2 uMax;
+uniform vec4 uCutoutEdges;
+uniform vec4 uCutoutBands;
+uniform mediump vec4 uCutoutBox;
 
 void main() {
   if (vUv.x < 0.0 || vUv.y < 0.0 || vUv.x > uMax.x || vUv.y > uMax.y) discard;
-  gl_FragColor = texture2D(uPicture, vUv);
+  vec4 color = texture2D(uPicture, vUv);
+  float fL = uCutoutEdges.x > 0.0 ? uCutoutEdges.x * (1.0 - smoothstep(0.0, max(uCutoutBands.x, 1.0), vLocal.x)) : 0.0;
+  float fR = uCutoutEdges.y > 0.0 ? uCutoutEdges.y * (1.0 - smoothstep(0.0, max(uCutoutBands.y, 1.0), uCutoutBox.x - vLocal.x)) : 0.0;
+  float fT = uCutoutEdges.z > 0.0 ? uCutoutEdges.z * (1.0 - smoothstep(0.0, max(uCutoutBands.z, 1.0), vLocal.y)) : 0.0;
+  float fB = uCutoutEdges.w > 0.0 ? uCutoutEdges.w * (1.0 - smoothstep(0.0, max(uCutoutBands.w, 1.0), uCutoutBox.y - vLocal.y)) : 0.0;
+  float fade = 1.0 - (1.0 - fL) * (1.0 - fR) * (1.0 - fT) * (1.0 - fB);
+  gl_FragColor = color * (1.0 - fade);
 }
 `;
 let seeThroughProgram: PIXI.Program | null = null;
+const byOverZIndex = (a: StaticInstance, b: StaticInstance) => a.over.zIndex - b.over.zIndex;
 
 /**
- * Draws the see-through (faded) instances' over parts after the sprites: each taken as it draws
- * into a picture of its own, laid back over the scene on its `seeThroughSlabs` with the depth of
- * its near edge (depth-tested, not written), so the sprites in front of it keep it off them.
+ * Draws the see-through (faded or edge-cutout) instances' over parts after the sprites: each taken
+ * as it draws into a picture of its own, laid back over the scene on its `seeThroughSlabs` with
+ * the depth of its near edge (depth-tested, not written), so the sprites in front of it keep it
+ * off them. When an instance has an edge cutout, the fragment shader fades only the requested
+ * full-length local edges with a smooth inward taper while leaving unaffected pixels opaque.
  */
 class SeeThrough extends PIXI.Container {
   readonly faded = new Set<StaticInstance>();
   /** Half a sprite's width (`StaticSet`'s `reach`). */
   reach = 0;
   private readonly drawn = new Map<StaticInstance, { picture: PIXI.RenderTexture; mesh: PIXI.Mesh<PIXI.Shader> }>();
+  /** Per-instance edge cutouts: [left, right, top, bottom, bandL, bandR, bandT, bandB]. */
+  private readonly cutouts = new Map<StaticInstance, Float32Array>();
+  /** Reusable draw-order buffer when more than one see-through instance is active. */
+  private readonly order: StaticInstance[] = [];
 
   /** Whether the instance draws here (and not with the other over parts): faded and shown. */
   set(item: StaticInstance, faded: boolean) {
     (item.over as { renderable: boolean }).renderable = !faded;
     if (faded) this.faded.add(item);
-    else this.drop(item);
+    else this.dropDrawn(item);
   }
 
-  drop(item: StaticInstance) {
+  /** Sets per-edge GPU cutout weights (0..1) and local taper band widths for `item`; returns whether active. */
+  setCutout(
+    item: StaticInstance,
+    left: number,
+    right: number,
+    top: number,
+    bottom: number,
+    bandL: number,
+    bandR: number,
+    bandT: number,
+    bandB: number,
+  ) {
+    const l = left > 1 ? 1 : left < 0 ? 0 : left;
+    const r = right > 1 ? 1 : right < 0 ? 0 : right;
+    const t = top > 1 ? 1 : top < 0 ? 0 : top;
+    const b = bottom > 1 ? 1 : bottom < 0 ? 0 : bottom;
+    if (l <= CUTOUT_EPS && r <= CUTOUT_EPS && t <= CUTOUT_EPS && b <= CUTOUT_EPS) {
+      this.cutouts.delete(item);
+      return false;
+    }
+    let data = this.cutouts.get(item);
+    if (!data) this.cutouts.set(item, (data = new Float32Array(8)));
+    data[0] = l;
+    data[1] = r;
+    data[2] = t;
+    data[3] = b;
+    data[4] = bandL;
+    data[5] = bandR;
+    data[6] = bandT;
+    data[7] = bandB;
+    return true;
+  }
+
+  clearCutout(item: StaticInstance) {
+    return this.cutouts.delete(item);
+  }
+
+  hasCutout(item: StaticInstance) {
+    return this.cutouts.has(item);
+  }
+
+  cutoutOf(item: StaticInstance): Readonly<Float32Array> | undefined {
+    return this.cutouts.get(item);
+  }
+
+  private dropDrawn(item: StaticInstance) {
     this.faded.delete(item);
     const drawn = this.drawn.get(item);
     if (!drawn) return;
     this.drawn.delete(item);
     drawn.picture.destroy(true);
     drawn.mesh.destroy();
+  }
+
+  drop(item: StaticInstance) {
+    this.cutouts.delete(item);
+    this.dropDrawn(item);
   }
 
   override render(renderer: PIXI.Renderer) {
@@ -466,7 +544,14 @@ class SeeThrough extends PIXI.Container {
     const corner = (x: number, y: number) => projection.applyInverse({ x, y });
     const [a, b] = [corner(-1, -1), corner(1, 1)];
     const shown = { minX: Math.min(a.x, b.x), maxX: Math.max(a.x, b.x), minY: Math.min(a.y, b.y), maxY: Math.max(a.y, b.y) };
-    for (const item of this.faded) {
+    let list: Iterable<StaticInstance> = this.faded;
+    if (this.faded.size > 1) {
+      empty(this.order);
+      for (const item of this.faded) this.order.push(item);
+      this.order.sort(byOverZIndex);
+      list = this.order;
+    }
+    for (const item of list) {
       const over = item.over;
       if (over.destroyed || !over.visible || over.worldAlpha <= 0.004) continue;
       const bounds = over.getBounds(true);
@@ -527,12 +612,41 @@ class SeeThrough extends PIXI.Container {
       geometry.getIndex().update(positions.length / 2 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices));
       const uniforms = mesh.shader.uniforms;
       const [u, v] = [w / picture.width, h / picture.height];
-      uniforms.uFrame = new Float32Array([minX, minY, u / (maxX - minX), v / (maxY - minY)]);
-      uniforms.uMax = new Float32Array([u, v]);
+      const uFrame = uniforms.uFrame as Float32Array;
+      uFrame[0] = minX;
+      uFrame[1] = minY;
+      uFrame[2] = u / (maxX - minX);
+      uFrame[3] = v / (maxY - minY);
+      const uMax = uniforms.uMax as Float32Array;
+      uMax[0] = u;
+      uMax[1] = v;
+      const uEdges = uniforms.uCutoutEdges as Float32Array;
+      const uBands = uniforms.uCutoutBands as Float32Array;
+      const uBox = uniforms.uCutoutBox as Float32Array;
+      const cutout = this.cutouts.get(item);
+      if (cutout) {
+        uEdges[0] = cutout[0];
+        uEdges[1] = cutout[1];
+        uEdges[2] = cutout[2];
+        uEdges[3] = cutout[3];
+        uBands[0] = cutout[4];
+        uBands[1] = cutout[5];
+        uBands[2] = cutout[6];
+        uBands[3] = cutout[7];
+      } else {
+        uEdges[0] = uEdges[1] = uEdges[2] = uEdges[3] = 0;
+        uBands[0] = uBands[1] = uBands[2] = uBands[3] = 1;
+      }
+      uBox[0] = item.spec.w;
+      uBox[1] = item.spec.h;
+      uBox[2] = c;
+      uBox[3] = s;
+      uniforms.uCutoutRise = item.spec.rise ?? 0;
       mesh.position.set(item.spec.x, item.spec.y);
       mesh.transform.updateTransform(over.parent.transform);
       mesh.render(renderer);
     }
+    if (this.order.length) empty(this.order);
   }
 
   /** The instance's picture (at least w × h px) and the mesh that lays it. */
@@ -552,7 +666,19 @@ class SeeThrough extends PIXI.Container {
     state.depthTest = true;
     state.depthMask = false;
     state.blend = true;
-    const mesh = new PIXI.Mesh(geometry, new PIXI.Shader(seeThroughProgram, { uPicture: picture, uFrame: new Float32Array(4), uMax: new Float32Array(2) }), state);
+    const mesh = new PIXI.Mesh(
+      geometry,
+      new PIXI.Shader(seeThroughProgram, {
+        uPicture: picture,
+        uFrame: new Float32Array(4),
+        uMax: new Float32Array(2),
+        uCutoutEdges: new Float32Array(4),
+        uCutoutBands: new Float32Array([1, 1, 1, 1]),
+        uCutoutBox: new Float32Array(4),
+        uCutoutRise: 0,
+      }),
+      state,
+    );
     drawn = { picture, mesh };
     this.drawn.set(item, drawn);
     return drawn;
@@ -1153,6 +1279,44 @@ export class StaticSet {
     return hits;
   }
 
+  /** Sets a per-edge GPU cutout on `item` without lowering its whole-building `over.alpha`. */
+  setCutout(
+    item: StaticInstance,
+    left: number,
+    right: number,
+    top: number,
+    bottom: number,
+    bandL: number,
+    bandR: number,
+    bandT: number,
+    bandB: number,
+  ) {
+    const active = this.seeThrough.setCutout(item, left, right, top, bottom, bandL, bandR, bandT, bandB);
+    if (item.occluder) {
+      const faded = item.over.visible && (item.over.alpha <= 0.6 || active);
+      item.occluder.visible = item.over.visible && !faded;
+      this.seeThrough.set(item, faded);
+    }
+  }
+
+  /** Clears any per-edge GPU cutout on `item`. */
+  clearCutout(item: StaticInstance) {
+    this.seeThrough.clearCutout(item);
+    if (item.occluder) {
+      const faded = item.over.visible && item.over.alpha <= 0.6;
+      item.occluder.visible = item.over.visible && !faded;
+      this.seeThrough.set(item, faded);
+    }
+  }
+
+  hasCutout(item: StaticInstance) {
+    return this.seeThrough.hasCutout(item);
+  }
+
+  cutoutOf(item: StaticInstance): Readonly<Float32Array> | undefined {
+    return this.seeThrough.cutoutOf(item);
+  }
+
   /** Whether a roof hides the world point: a shown, unfaded over part over it. */
   roofed(x: number, y: number) {
     const cell = this.cell(Math.floor(x / CELL), Math.floor(y / CELL));
@@ -1253,9 +1417,9 @@ export class StaticSet {
       item.over.visible = shown && item.over.children.length > 0;
       item.heights.visible = item.heights.children.length > 0 && b.maxX + CAST_REACH >= view.minX && b.minX - CAST_REACH <= view.maxX && b.maxY + CAST_REACH >= view.minY && b.minY - CAST_REACH <= view.maxY;
       item.tops.visible = visible && item.tops.children.length > 0;
-      // A faded roof (someone inside, or in front of someone looked for) shows the people under it, over them.
+      // A faded or edge-cutout roof shows what stands behind it through the see-through pass.
       if (item.occluder) {
-        const faded = item.over.visible && item.over.alpha <= 0.6;
+        const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasCutout(item));
         item.occluder.visible = item.over.visible && !faded;
         this.seeThrough.set(item, faded);
       }
@@ -1347,8 +1511,9 @@ export class StaticSet {
       item.under.visible = true;
       item.over.visible = item.over.children.length > 0;
       if (item.occluder) {
-        item.occluder.visible = item.over.visible;
-        this.seeThrough.set(item, false);
+        const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasCutout(item));
+        item.occluder.visible = item.over.visible && !faded;
+        this.seeThrough.set(item, faded);
       }
       item.heights.visible = item.heights.children.length > 0;
       item.tops.visible = item.tops.children.length > 0;
