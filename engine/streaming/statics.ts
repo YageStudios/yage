@@ -397,11 +397,26 @@ export const occluderMesh = (w: number, h: number, angle: number, rise = 0, reac
 export const seeThroughSlabs = (w: number, h: number, angle: number, around: Rect, reach = 0, openings: readonly Opening[] = []) => {
   const { near, cuts, world, bottom } = nearEdgeOf(w, h, angle, reach, openings);
   const at = cuts(around.minX, around.maxX);
-  const slabs: { corners: Point[]; near: Point[]; baseY: number[] }[] = [];
+  const slabs: { corners: Point[]; near: Point[]; baseY: number[]; left: number; right: number }[] = [];
   for (let i = 0; i + 1 < at.length; i++) {
     const [xa, xb] = [at[i], at[i + 1]];
     const [na, nb] = [{ x: xa, y: near(xa + 1e-6) }, { x: xb, y: near(xb - 1e-6) }];
+    // Depth and doorway splits inside a frontage share the same physical ends.
+    const mid = (xa + xb) / 2;
+    let left = xa, right = xb, farY = Infinity;
+    for (let j = 0; j < world.length; j++) {
+      const a = world[j], b = world[(j + 1) % world.length];
+      const lo = Math.min(a.x, b.x), hi = Math.max(a.x, b.x);
+      if (mid <= lo || mid >= hi) continue;
+      const y = a.y + (mid - a.x) * (b.y - a.y) / (b.x - a.x);
+      if (y < farY) {
+        farY = y;
+        left = lo;
+        right = hi;
+      }
+    }
     slabs.push({
+      left, right,
       corners: [
         { x: xa, y: around.minY },
         { x: xb, y: around.minY },
@@ -423,6 +438,7 @@ const seeThroughVertex = `
 attribute vec2 aVertexPosition;
 attribute vec2 aNear;
 attribute vec4 aWallSpan;
+attribute vec2 aFrontageEnds;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
@@ -431,6 +447,7 @@ varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
 varying vec4 vWallSpan;
+varying vec2 vFrontageEnds;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
@@ -441,6 +458,7 @@ void main() {
   vec2 shifted = aVertexPosition;
   vOffset = aVertexPosition;
   vWallSpan = aWallSpan;
+  vFrontageEnds = aFrontageEnds;
   vLocal = vec2(
     shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
     -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
@@ -458,6 +476,7 @@ varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
 varying vec4 vWallSpan;
+varying vec2 vFrontageEnds;
 uniform sampler2D uPicture;
 uniform vec2 uMax;
 uniform vec4 uCutoutEdges;
@@ -475,7 +494,9 @@ void main() {
   float fade = max(max(cut.x, cut.y), max(cut.z, cut.w));
   if (uDrivingCount > 1 && vOffset.y < vWallSpan.y && vOffset.y >= vWallSpan.x) {
     float drivingFade = 0.0;
-    float nearest = 1e20;
+    float endDistance = min(vOffset.x - vFrontageEnds.x, vFrontageEnds.y - vOffset.x);
+    float endFeather = min(0.2 * (vWallSpan.y - vWallSpan.x) * abs(vWallSpan.z), 0.45 * (vFrontageEnds.y - vFrontageEnds.x));
+    float corner = smoothstep(0.0, max(endFeather, 0.001), endDistance);
     float taper = max(uDrivingTaper, 1.0);
     vec4 prev = uDrivingPoints[0];
     for (int i = 1; i < ${DRIVING_MASK_MAX_POINTS}; i++) {
@@ -498,10 +519,7 @@ void main() {
       if (lenSq <= 1e-4) { prev = curr; continue; }
       float alignment = abs(dot(vWallSpan.zw, ab * inversesqrt(lenSq)));
       lateral *= smoothstep(0.55, 0.80, alignment);
-      if (dist < nearest) {
-        nearest = dist;
-        drivingFade = strength * lateral;
-      }
+      drivingFade = max(drivingFade, strength * lateral * corner);
       prev = curr;
     }
     // Leave a stronger silhouette at the footing and lighten the elevated roof over traffic.
@@ -686,6 +704,7 @@ class SeeThrough extends PIXI.Container {
       const positions: number[] = [];
       const near: number[] = [];
       const wallSpans: number[] = [];
+      const frontageEnds: number[] = [];
       const rise = item.spec.rise ?? 0;
       const indices: number[] = [];
       const c = Math.cos(item.spec.angle), s = Math.sin(item.spec.angle);
@@ -693,7 +712,7 @@ class SeeThrough extends PIXI.Container {
       const slabs = item.spec.footprint
         ? footprintSlabs(item.spec.footprint, item.spec.angle, item.spec.rise, this.reach, item.spec.openings).map((slab) => {
           const corners = slab.corners.map(screen);
-          return { corners, near: slab.near.map(screen), baseY: [corners[0].y + rise, corners[1].y + rise] };
+          return { corners, left: slab.left, right: slab.right, near: slab.near.map(screen), baseY: [corners[0].y + rise, corners[1].y + rise] };
         }) : seeThroughSlabs(item.spec.w, item.spec.h, item.spec.angle, around, this.reach, item.spec.openings);
       for (const slab of slabs) {
         const base = positions.length / 2;
@@ -702,6 +721,7 @@ class SeeThrough extends PIXI.Container {
         const length = Math.hypot(spanX, spanY) || 1;
         for (let k = 0; k < 4; k++) {
           const groundY = slab.baseY[k === 0 || k === 3 ? 0 : 1];
+          frontageEnds.push(slab.left, slab.right);
           wallSpans.push(groundY - rise, groundY, spanX / length, spanY / length);
           positions.push(slab.corners[k].x, slab.corners[k].y);
           near.push(slab.near[k].x, slab.near[k].y);
@@ -710,6 +730,7 @@ class SeeThrough extends PIXI.Container {
       }
       const geometry = mesh.geometry;
       geometry.getBuffer("aVertexPosition").update(new Float32Array(positions));
+      geometry.getBuffer("aFrontageEnds").update(new Float32Array(frontageEnds));
       geometry.getBuffer("aWallSpan").update(new Float32Array(wallSpans));
       geometry.getBuffer("aNear").update(new Float32Array(near));
       geometry.getIndex().update(positions.length / 2 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices));
@@ -779,6 +800,7 @@ class SeeThrough extends PIXI.Container {
     const geometry = new PIXI.Geometry()
       .addAttribute("aVertexPosition", new Float32Array(48), 2)
       .addAttribute("aNear", new Float32Array(48), 2)
+      .addAttribute("aFrontageEnds", new Float32Array(48), 2)
       .addAttribute("aWallSpan", new Float32Array(96), 4)
       .addIndex(new Uint16Array(36));
     const state = PIXI.State.for2d();
