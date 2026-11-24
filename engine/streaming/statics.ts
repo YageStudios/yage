@@ -31,6 +31,21 @@ import type { FarBake } from "./far";
 import type { ShadowPass } from "./shadow-pass";
 import { rotatedBounds, type Point, type Rect, type VectorMesh } from "./vector";
 import { footprintContainsAt, footprintCoversAt, footprintIsRectangle, footprintSlabs, type StaticFootprint } from "./polygon-depth";
+import {
+  DRIVING_MASK_DEFAULT_TAPER,
+  DRIVING_MASK_EPS,
+  DRIVING_MASK_MAX_POINTS,
+  DrivingCorridorMask,
+  evaluateDrivingMask,
+} from "./driving-mask";
+
+export {
+  DRIVING_MASK_DEFAULT_TAPER,
+  DRIVING_MASK_EPS,
+  DRIVING_MASK_MAX_POINTS,
+  DrivingCorridorMask,
+  evaluateDrivingMask,
+};
 
 /** A Pixi geometry with `aVertexPosition` plus one attribute per mesh attribute (`uv` → `aUv`). */
 export const meshGeometry = (mesh: VectorMesh) => {
@@ -411,6 +426,7 @@ uniform vec4 uFrame;
 uniform mediump vec4 uCutoutBox;
 varying vec2 vUv;
 varying vec2 vLocal;
+varying vec2 vOffset;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
@@ -419,6 +435,7 @@ void main() {
   vUv = (seen.xy - uFrame.xy) * uFrame.zw;
   // Compare the screen pixel to the ground footprint where the wall actually meets the actor.
   vec2 shifted = aVertexPosition;
+  vOffset = aVertexPosition;
   vLocal = vec2(
     shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
     -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
@@ -427,14 +444,22 @@ void main() {
 }
 `;
 const seeThroughFragment = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 varying vec2 vUv;
 varying vec2 vLocal;
+varying vec2 vOffset;
 uniform sampler2D uPicture;
 uniform vec2 uMax;
 uniform vec4 uCutoutEdges;
 uniform vec4 uCutoutBands;
 uniform mediump vec4 uCutoutBox;
+uniform vec4 uDrivingPoints[${DRIVING_MASK_MAX_POINTS}];
+uniform int uDrivingCount;
+uniform float uDrivingTaper;
 
 void main() {
   if (vUv.x < 0.0 || vUv.y < 0.0 || vUv.x > uMax.x || vUv.y > uMax.y) discard;
@@ -442,6 +467,29 @@ void main() {
   vec4 inward = vec4(vLocal.x, uCutoutBox.x - vLocal.x, vLocal.y, uCutoutBox.y - vLocal.y);
   vec4 cut = uCutoutEdges * (1.0 - smoothstep(vec4(0.0), max(uCutoutBands, vec4(1.0)), inward));
   float fade = max(max(cut.x, cut.y), max(cut.z, cut.w));
+  if (uDrivingCount > 1) {
+    float drivingFade = 0.0;
+    float nearest = 1e20;
+    float taper = max(uDrivingTaper, 1.0);
+    vec4 prev = uDrivingPoints[0];
+    for (int i = 1; i < ${DRIVING_MASK_MAX_POINTS}; i++) {
+      if (i >= uDrivingCount) break;
+      vec4 curr = uDrivingPoints[i];
+      vec2 ab = curr.xy - prev.xy;
+      float lenSq = dot(ab, ab);
+      float t = lenSq > 1e-4 ? clamp(dot(vOffset - prev.xy, ab) / lenSq, 0.0, 1.0) : 0.0;
+      float dist = length(vOffset - (prev.xy + ab * t));
+      float halfRoad = mix(prev.z, curr.z, t);
+      float strength = mix(prev.w, curr.w, t);
+      float lateral = 1.0 - smoothstep(0.0, taper, dist - halfRoad);
+      if (dist < nearest) {
+        nearest = dist;
+        drivingFade = strength * lateral;
+      }
+      prev = curr;
+    }
+    fade = max(fade, drivingFade);
+  }
   gl_FragColor = color * (1.0 - fade);
 }
 `;
@@ -462,6 +510,10 @@ class SeeThrough extends PIXI.Container {
   private readonly drawn = new Map<StaticInstance, { picture: PIXI.RenderTexture; mesh: PIXI.Mesh<PIXI.Shader> }>();
   /** Per-instance edge cutouts: [left, right, top, bottom, bandL, bandR, bandT, bandB]. */
   private readonly cutouts = new Map<StaticInstance, Float32Array>();
+  /** Shared world-space ground-level street corridor mask for driving mode. */
+  readonly drivingMask = new DrivingCorridorMask();
+  /** Instances currently routed through the driving corridor mask. */
+  readonly drivingMasked = new Set<StaticInstance>();
   /** Reusable draw-order buffer when more than one see-through instance is active. */
   private readonly order: StaticInstance[] = [];
 
@@ -517,6 +569,31 @@ class SeeThrough extends PIXI.Container {
     return this.cutouts.get(item);
   }
 
+  setDrivingCorridor(points: ArrayLike<number>, count: number, taper = DRIVING_MASK_DEFAULT_TAPER): boolean {
+    return this.drivingMask.set(points, count, taper);
+  }
+
+  clearDrivingCorridor(): void {
+    this.drivingMask.clear();
+  }
+
+  setDrivingMasked(item: StaticInstance, active: boolean): boolean {
+    if (active && this.drivingMask.count >= 2) {
+      this.drivingMasked.add(item);
+      return true;
+    }
+    this.drivingMasked.delete(item);
+    return false;
+  }
+
+  hasDrivingMask(item: StaticInstance): boolean {
+    return this.drivingMask.count >= 2 && this.drivingMasked.has(item);
+  }
+
+  hasMask(item: StaticInstance): boolean {
+    return this.cutouts.has(item) || this.hasDrivingMask(item);
+  }
+
   private dropDrawn(item: StaticInstance) {
     this.faded.delete(item);
     const drawn = this.drawn.get(item);
@@ -528,6 +605,7 @@ class SeeThrough extends PIXI.Container {
 
   drop(item: StaticInstance) {
     this.cutouts.delete(item);
+    this.drivingMasked.delete(item);
     this.dropDrawn(item);
   }
 
@@ -639,6 +717,22 @@ class SeeThrough extends PIXI.Container {
       uBox[1] = item.spec.h;
       uBox[2] = c;
       uBox[3] = s;
+      if (this.hasDrivingMask(item)) {
+        const uDrivingPoints = uniforms.uDrivingPoints as Float32Array;
+        const b = item.bounds;
+        uniforms.uDrivingCount = this.drivingMask.upload(
+          item.spec.x,
+          item.spec.y,
+          b.minX,
+          b.minY,
+          b.maxX,
+          b.maxY,
+          uDrivingPoints,
+        );
+        uniforms.uDrivingTaper = this.drivingMask.taper;
+      } else {
+        uniforms.uDrivingCount = 0;
+      }
       mesh.position.set(item.spec.x, item.spec.y);
       mesh.transform.updateTransform(over.parent.transform);
       mesh.render(renderer);
@@ -672,6 +766,9 @@ class SeeThrough extends PIXI.Container {
         uCutoutEdges: new Float32Array(4),
         uCutoutBands: new Float32Array([1, 1, 1, 1]),
         uCutoutBox: new Float32Array(4),
+        uDrivingPoints: new Float32Array(DRIVING_MASK_MAX_POINTS * 4),
+        uDrivingCount: 0,
+        uDrivingTaper: DRIVING_MASK_DEFAULT_TAPER,
       }),
       state,
     );
@@ -1287,22 +1384,14 @@ export class StaticSet {
     bandT: number,
     bandB: number,
   ) {
-    const active = this.seeThrough.setCutout(item, left, right, top, bottom, bandL, bandR, bandT, bandB);
-    if (item.occluder) {
-      const faded = item.over.visible && (item.over.alpha <= 0.6 || active);
-      item.occluder.visible = item.over.visible && !faded;
-      this.seeThrough.set(item, faded);
-    }
+    this.seeThrough.setCutout(item, left, right, top, bottom, bandL, bandR, bandT, bandB);
+    this.syncSeeThrough(item);
   }
 
   /** Clears any per-edge GPU cutout on `item`. */
   clearCutout(item: StaticInstance) {
     this.seeThrough.clearCutout(item);
-    if (item.occluder) {
-      const faded = item.over.visible && item.over.alpha <= 0.6;
-      item.occluder.visible = item.over.visible && !faded;
-      this.seeThrough.set(item, faded);
-    }
+    this.syncSeeThrough(item);
   }
 
   hasCutout(item: StaticInstance) {
@@ -1311,6 +1400,39 @@ export class StaticSet {
 
   cutoutOf(item: StaticInstance): Readonly<Float32Array> | undefined {
     return this.seeThrough.cutoutOf(item);
+  }
+
+  /** Updates the world-space ground-level street corridor mask (`[x, y, halfRoad, strength]` per station). */
+  setDrivingMask(points: ArrayLike<number>, count: number, taper = DRIVING_MASK_DEFAULT_TAPER) {
+    const active = this.seeThrough.setDrivingCorridor(points, count, taper);
+    if (!active) this.clearDrivingMask();
+  }
+
+  /** Marks or clears `item` as affected by the active driving street-corridor mask. */
+  setDrivingMasked(item: StaticInstance, active: boolean) {
+    this.seeThrough.setDrivingMasked(item, active);
+    this.syncSeeThrough(item);
+  }
+
+  /** Clears the driving corridor mask and immediately restores every driving-masked instance. */
+  clearDrivingMask() {
+    this.seeThrough.clearDrivingCorridor();
+    if (!this.seeThrough.drivingMasked.size) return;
+    for (const item of this.seeThrough.drivingMasked) {
+      this.seeThrough.drivingMasked.delete(item);
+      this.syncSeeThrough(item);
+    }
+  }
+
+  hasDrivingMask(item: StaticInstance) {
+    return this.seeThrough.hasDrivingMask(item);
+  }
+
+  private syncSeeThrough(item: StaticInstance) {
+    if (!item.occluder) return;
+    const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasMask(item));
+    item.occluder.visible = item.over.visible && !faded;
+    this.seeThrough.set(item, faded);
   }
 
   /** Whether a roof hides the world point: a shown, unfaded over part over it. */
@@ -1413,9 +1535,9 @@ export class StaticSet {
       item.over.visible = shown && item.over.children.length > 0;
       item.heights.visible = item.heights.children.length > 0 && b.maxX + CAST_REACH >= view.minX && b.minX - CAST_REACH <= view.maxX && b.maxY + CAST_REACH >= view.minY && b.minY - CAST_REACH <= view.maxY;
       item.tops.visible = visible && item.tops.children.length > 0;
-      // A faded or edge-cutout roof shows what stands behind it through the see-through pass.
+      // A faded, edge-cutout, or driving-masked roof shows what stands behind it through the see-through pass.
       if (item.occluder) {
-        const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasCutout(item));
+        const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasMask(item));
         item.occluder.visible = item.over.visible && !faded;
         this.seeThrough.set(item, faded);
       }
@@ -1507,7 +1629,7 @@ export class StaticSet {
       item.under.visible = true;
       item.over.visible = item.over.children.length > 0;
       if (item.occluder) {
-        const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasCutout(item));
+        const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasMask(item));
         item.occluder.visible = item.over.visible && !faded;
         this.seeThrough.set(item, faded);
       }
@@ -1527,6 +1649,7 @@ export class StaticSet {
   }
 
   clear() {
+    this.seeThrough.clearDrivingCorridor();
     for (const item of this.items.values()) {
       this.seeThrough.drop(item);
       item.under.destroy({ children: true });
