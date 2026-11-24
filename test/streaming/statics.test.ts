@@ -694,7 +694,6 @@ it("routes per-edge GPU cutouts through SeeThrough with uniform uploads, z-order
     const frontUniforms = rendered[1].shader.uniforms;
     expect(Array.from(frontUniforms.uCutoutEdges as Float32Array).map((n) => Number(n.toFixed(2)))).toEqual([0.72, 0, 0.72, 0]);
     expect(Array.from(frontUniforms.uCutoutBands as Float32Array)).toEqual([44, 44, 54, 35]);
-    expect(frontUniforms.uCutoutRise).toBe(30);
 
     // Clearing cutout while over.alpha drops <= 0.6 zeroes uCutoutEdges so no stale cutout leaks.
     front.over.alpha = 0.5;

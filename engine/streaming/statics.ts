@@ -409,7 +409,6 @@ uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
 uniform mediump vec4 uCutoutBox;
-uniform float uCutoutRise;
 varying vec2 vUv;
 varying vec2 vLocal;
 
@@ -418,7 +417,8 @@ void main() {
   vec3 clip = projectionMatrix * seen;
   vec3 near = projectionMatrix * translationMatrix * vec3(aNear, 1.0);
   vUv = (seen.xy - uFrame.xy) * uFrame.zw;
-  vec2 shifted = vec2(aVertexPosition.x, aVertexPosition.y + uCutoutRise);
+  // Compare the screen pixel to the ground footprint where the wall actually meets the actor.
+  vec2 shifted = aVertexPosition;
   vLocal = vec2(
     shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
     -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
@@ -439,11 +439,9 @@ uniform mediump vec4 uCutoutBox;
 void main() {
   if (vUv.x < 0.0 || vUv.y < 0.0 || vUv.x > uMax.x || vUv.y > uMax.y) discard;
   vec4 color = texture2D(uPicture, vUv);
-  float fL = uCutoutEdges.x > 0.0 ? uCutoutEdges.x * (1.0 - smoothstep(0.0, max(uCutoutBands.x, 1.0), vLocal.x)) : 0.0;
-  float fR = uCutoutEdges.y > 0.0 ? uCutoutEdges.y * (1.0 - smoothstep(0.0, max(uCutoutBands.y, 1.0), uCutoutBox.x - vLocal.x)) : 0.0;
-  float fT = uCutoutEdges.z > 0.0 ? uCutoutEdges.z * (1.0 - smoothstep(0.0, max(uCutoutBands.z, 1.0), vLocal.y)) : 0.0;
-  float fB = uCutoutEdges.w > 0.0 ? uCutoutEdges.w * (1.0 - smoothstep(0.0, max(uCutoutBands.w, 1.0), uCutoutBox.y - vLocal.y)) : 0.0;
-  float fade = 1.0 - (1.0 - fL) * (1.0 - fR) * (1.0 - fT) * (1.0 - fB);
+  vec4 inward = vec4(vLocal.x, uCutoutBox.x - vLocal.x, vLocal.y, uCutoutBox.y - vLocal.y);
+  vec4 cut = uCutoutEdges * (1.0 - smoothstep(vec4(0.0), max(uCutoutBands, vec4(1.0)), inward));
+  float fade = max(max(cut.x, cut.y), max(cut.z, cut.w));
   gl_FragColor = color * (1.0 - fade);
 }
 `;
@@ -641,7 +639,6 @@ class SeeThrough extends PIXI.Container {
       uBox[1] = item.spec.h;
       uBox[2] = c;
       uBox[3] = s;
-      uniforms.uCutoutRise = item.spec.rise ?? 0;
       mesh.position.set(item.spec.x, item.spec.y);
       mesh.transform.updateTransform(over.parent.transform);
       mesh.render(renderer);
@@ -675,7 +672,6 @@ class SeeThrough extends PIXI.Container {
         uCutoutEdges: new Float32Array(4),
         uCutoutBands: new Float32Array([1, 1, 1, 1]),
         uCutoutBox: new Float32Array(4),
-        uCutoutRise: 0,
       }),
       state,
     );
