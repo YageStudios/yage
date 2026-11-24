@@ -422,7 +422,7 @@ export const CUTOUT_EPS = 0.004;
 const seeThroughVertex = `
 attribute vec2 aVertexPosition;
 attribute vec2 aNear;
-attribute vec2 aWallSpan;
+attribute float aWallBase;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
@@ -430,7 +430,7 @@ uniform mediump vec4 uCutoutBox;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
-varying vec2 vWallSpan;
+varying float vWallBase;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
@@ -440,7 +440,7 @@ void main() {
   // Compare the screen pixel to the ground footprint where the wall actually meets the actor.
   vec2 shifted = aVertexPosition;
   vOffset = aVertexPosition;
-  vWallSpan = aWallSpan;
+  vWallBase = aWallBase;
   vLocal = vec2(
     shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
     -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
@@ -457,7 +457,7 @@ precision mediump float;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
-varying vec2 vWallSpan;
+varying float vWallBase;
 uniform sampler2D uPicture;
 uniform sampler2D uStreet;
 uniform vec2 uStreetTexel;
@@ -475,7 +475,7 @@ void main() {
   vec4 inward = vec4(vLocal.x, uCutoutBox.x - vLocal.x, vLocal.y, uCutoutBox.y - vLocal.y);
   vec4 cut = uCutoutEdges * (1.0 - smoothstep(vec4(0.0), max(uCutoutBands, vec4(1.0)), inward));
   float fade = max(max(cut.x, cut.y), max(cut.z, cut.w));
-  if (uDrivingCount > 1 && vOffset.y < vWallSpan.y && vOffset.y >= vWallSpan.x) {
+  if (uDrivingCount > 1 && vOffset.y < vWallBase) {
     float streetFade = 0.0;
     float nearest = 1e20;
     // Every roof samples the same street at the pixel being drawn. The footprint
@@ -485,8 +485,17 @@ void main() {
       if (i >= uDrivingCount) break;
       vec4 curr = uDrivingPoints[i];
       vec2 ab = curr.xy - prev.xy;
-      float t = clamp(dot(vOffset - prev.xy, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
-      float distance = length(vOffset - (prev.xy + ab * t));
+      // A roof above a narrow road can overhang its far curb. Carry that
+      // street sample up to the eave, stopping at the building's actual base.
+      vec2 probe = vOffset;
+      float roadY = clamp(probe.y, min(prev.y, curr.y), max(prev.y, curr.y));
+      if (abs(ab.x) > 0.0001) {
+        float alongX = clamp((probe.x - prev.x) / ab.x, 0.0, 1.0);
+        roadY = prev.y + alongX * ab.y;
+      }
+      probe.y = clamp(roadY, probe.y, vWallBase);
+      float t = clamp(dot(probe - prev.xy, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
+      float distance = length(probe - (prev.xy + ab * t));
       if (distance < nearest) {
         nearest = distance;
         float distanceToCurb = distance - mix(prev.z, curr.z, t);
@@ -626,8 +635,9 @@ class SeeThrough extends PIXI.Container {
     // world to the screen: what of the world shows, and how many pixels a world unit takes.
     const projection = renderer.projection.projectionMatrix;
     const view = renderer.renderTexture.destinationFrame;
-    const sx = (Math.abs(projection.a) * view.width * renderer.resolution) / 2;
-    const sy = (Math.abs(projection.d) * view.height * renderer.resolution) / 2;
+    const resolution = renderer.renderTexture.current?.baseTexture.resolution ?? renderer.resolution;
+    const sx = (Math.abs(projection.a) * view.width * resolution) / 2;
+    const sy = (Math.abs(projection.d) * view.height * resolution) / 2;
     const corner = (x: number, y: number) => projection.applyInverse({ x, y });
     const [a, b] = [corner(-1, -1), corner(1, 1)];
     const shown = { minX: Math.min(a.x, b.x), maxX: Math.max(a.x, b.x), minY: Math.min(a.y, b.y), maxY: Math.max(a.y, b.y) };
@@ -674,12 +684,15 @@ class SeeThrough extends PIXI.Container {
       const over = item.over;
       if (over.destroyed || !over.visible || over.worldAlpha <= 0.004) continue;
       const bounds = over.getBounds(true);
-      const minX = Math.max(bounds.x, shown.minX);
-      const minY = Math.max(bounds.y, shown.minY);
-      const maxX = Math.min(bounds.x + bounds.width, shown.maxX);
-      const maxY = Math.min(bounds.y + bounds.height, shown.maxY);
-      if (maxX <= minX || maxY <= minY) continue;
-      const [w, h] = [Math.ceil((maxX - minX) * sx), Math.ceil((maxY - minY) * sy)];
+      // Keep the capture on the destination pixel grid as the camera pans.
+      const left = Math.max(0, Math.floor((bounds.x - shown.minX) * sx));
+      const top = Math.max(0, Math.floor((bounds.y - shown.minY) * sy));
+      const right = Math.min(Math.round(view.width * resolution), Math.ceil((bounds.right - shown.minX) * sx));
+      const bottom = Math.min(Math.round(view.height * resolution), Math.ceil((bounds.bottom - shown.minY) * sy));
+      const w = right - left, h = bottom - top;
+      if (w <= 0 || h <= 0) continue;
+      const minX = shown.minX + left / sx, maxX = minX + w / sx;
+      const minY = shown.minY + top / sy, maxY = minY + h / sy;
       const { picture, mesh } = this.drawnOf(item, w, h);
       // The over part as it would have drawn, into its picture at the screen's density.
       renderer.batch.flush();
@@ -710,7 +723,7 @@ class SeeThrough extends PIXI.Container {
       };
       const positions: number[] = [];
       const near: number[] = [];
-      const wallSpans: number[] = [];
+      const wallBases: number[] = [];
       const rise = item.spec.rise ?? 0;
       const indices: number[] = [];
       const c = Math.cos(item.spec.angle), s = Math.sin(item.spec.angle);
@@ -724,7 +737,7 @@ class SeeThrough extends PIXI.Container {
         const base = positions.length / 2;
         for (let k = 0; k < 4; k++) {
           const groundY = slab.baseY[k === 0 || k === 3 ? 0 : 1];
-          wallSpans.push(groundY - rise, groundY);
+          wallBases.push(groundY);
           positions.push(slab.corners[k].x, slab.corners[k].y);
           near.push(slab.near[k].x, slab.near[k].y);
         }
@@ -732,7 +745,7 @@ class SeeThrough extends PIXI.Container {
       }
       const geometry = mesh.geometry;
       geometry.getBuffer("aVertexPosition").update(new Float32Array(positions));
-      geometry.getBuffer("aWallSpan").update(new Float32Array(wallSpans));
+      geometry.getBuffer("aWallBase").update(new Float32Array(wallBases));
       geometry.getBuffer("aNear").update(new Float32Array(near));
       geometry.getIndex().update(positions.length / 2 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices));
       const uniforms = mesh.shader.uniforms;
@@ -805,7 +818,7 @@ class SeeThrough extends PIXI.Container {
     const geometry = new PIXI.Geometry()
       .addAttribute("aVertexPosition", new Float32Array(48), 2)
       .addAttribute("aNear", new Float32Array(48), 2)
-      .addAttribute("aWallSpan", new Float32Array(48), 2)
+      .addAttribute("aWallBase", new Float32Array(24), 1)
       .addIndex(new Uint16Array(36));
     const state = PIXI.State.for2d();
     state.depthTest = true;
