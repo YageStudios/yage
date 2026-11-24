@@ -305,7 +305,7 @@ const nearEdgeOf = (w: number, h: number, angle: number, reach: number, openings
     }
     return out;
   };
-  return { world, xs, near, cuts };
+  return { world, xs, near, cuts, bottom };
 };
 
 /**
@@ -395,9 +395,9 @@ export const occluderMesh = (w: number, h: number, angle: number, rise = 0, reac
  * nearest corner's).
  */
 export const seeThroughSlabs = (w: number, h: number, angle: number, around: Rect, reach = 0, openings: readonly Opening[] = []) => {
-  const { near, cuts } = nearEdgeOf(w, h, angle, reach, openings);
+  const { near, cuts, world, bottom } = nearEdgeOf(w, h, angle, reach, openings);
   const at = cuts(around.minX, around.maxX);
-  const slabs: { corners: Point[]; near: Point[] }[] = [];
+  const slabs: { corners: Point[]; near: Point[]; baseY: number[] }[] = [];
   for (let i = 0; i + 1 < at.length; i++) {
     const [xa, xb] = [at[i], at[i + 1]];
     const [na, nb] = [{ x: xa, y: near(xa + 1e-6) }, { x: xb, y: near(xb - 1e-6) }];
@@ -409,6 +409,8 @@ export const seeThroughSlabs = (w: number, h: number, angle: number, around: Rec
         { x: xa, y: around.maxY },
       ],
       near: [na, nb, nb, na],
+      // The far ground edge is the near edge reflected through the footprint centre.
+      baseY: [xa, xb].map(x => world[2].y - bottom(world[2].x - x)),
     });
   }
   return slabs;
@@ -420,6 +422,7 @@ export const CUTOUT_EPS = 0.004;
 const seeThroughVertex = `
 attribute vec2 aVertexPosition;
 attribute vec2 aNear;
+attribute vec2 aWallSpan;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
@@ -427,6 +430,7 @@ uniform mediump vec4 uCutoutBox;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
+varying vec2 vWallSpan;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
@@ -436,6 +440,7 @@ void main() {
   // Compare the screen pixel to the ground footprint where the wall actually meets the actor.
   vec2 shifted = aVertexPosition;
   vOffset = aVertexPosition;
+  vWallSpan = aWallSpan;
   vLocal = vec2(
     shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
     -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
@@ -452,6 +457,7 @@ precision mediump float;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
+varying vec2 vWallSpan;
 uniform sampler2D uPicture;
 uniform vec2 uMax;
 uniform vec4 uCutoutEdges;
@@ -467,7 +473,7 @@ void main() {
   vec4 inward = vec4(vLocal.x, uCutoutBox.x - vLocal.x, vLocal.y, uCutoutBox.y - vLocal.y);
   vec4 cut = uCutoutEdges * (1.0 - smoothstep(vec4(0.0), max(uCutoutBands, vec4(1.0)), inward));
   float fade = max(max(cut.x, cut.y), max(cut.z, cut.w));
-  if (uDrivingCount > 1) {
+  if (uDrivingCount > 1 && vOffset.y < vWallSpan.y && vOffset.y >= vWallSpan.x) {
     float drivingFade = 0.0;
     float nearest = 1e20;
     float taper = max(uDrivingTaper, 1.0);
@@ -477,8 +483,13 @@ void main() {
       vec4 curr = uDrivingPoints[i];
       vec2 ab = curr.xy - prev.xy;
       float lenSq = dot(ab, ab);
-      float t = lenSq > 1e-4 ? clamp(dot(vOffset - prev.xy, ab) / lenSq, 0.0, 1.0) : 0.0;
-      float dist = length(vOffset - (prev.xy + ab * t));
+      // Test the whole projected wall column against the street. Every pixel from
+      // roof to ground gets the same strength, right up to the footprint boundary.
+      float columnT = abs(ab.x) > 0.0001 ? clamp((vOffset.x - prev.x) / ab.x, 0.0, 1.0) : 0.5;
+      float columnY = clamp(prev.y + ab.y * columnT, vWallSpan.x, vWallSpan.y);
+      vec2 column = vec2(vOffset.x, columnY);
+      float t = lenSq > 1e-4 ? clamp(dot(column - prev.xy, ab) / lenSq, 0.0, 1.0) : 0.0;
+      float dist = length(column - (prev.xy + ab * t));
       float halfRoad = mix(prev.z, curr.z, t);
       float strength = mix(prev.w, curr.w, t);
       float lateral = 1.0 - smoothstep(0.0, taper, dist - halfRoad);
@@ -667,16 +678,21 @@ class SeeThrough extends PIXI.Container {
       };
       const positions: number[] = [];
       const near: number[] = [];
+      const wallSpans: number[] = [];
+      const rise = item.spec.rise ?? 0;
       const indices: number[] = [];
       const c = Math.cos(item.spec.angle), s = Math.sin(item.spec.angle);
       const screen = (p: Point) => ({ x: p.x * c - p.y * s, y: p.x * s + p.y * c });
       const slabs = item.spec.footprint
-        ? footprintSlabs(item.spec.footprint, item.spec.angle, item.spec.rise, this.reach, item.spec.openings).map((slab) => ({
-          corners: slab.corners.map(screen), near: slab.near.map(screen),
-        })) : seeThroughSlabs(item.spec.w, item.spec.h, item.spec.angle, around, this.reach, item.spec.openings);
+        ? footprintSlabs(item.spec.footprint, item.spec.angle, item.spec.rise, this.reach, item.spec.openings).map((slab) => {
+          const corners = slab.corners.map(screen);
+          return { corners, near: slab.near.map(screen), baseY: [corners[0].y + rise, corners[1].y + rise] };
+        }) : seeThroughSlabs(item.spec.w, item.spec.h, item.spec.angle, around, this.reach, item.spec.openings);
       for (const slab of slabs) {
         const base = positions.length / 2;
         for (let k = 0; k < 4; k++) {
+          const groundY = slab.baseY[k === 0 || k === 3 ? 0 : 1];
+          wallSpans.push(groundY - rise, groundY);
           positions.push(slab.corners[k].x, slab.corners[k].y);
           near.push(slab.near[k].x, slab.near[k].y);
         }
@@ -684,6 +700,7 @@ class SeeThrough extends PIXI.Container {
       }
       const geometry = mesh.geometry;
       geometry.getBuffer("aVertexPosition").update(new Float32Array(positions));
+      geometry.getBuffer("aWallSpan").update(new Float32Array(wallSpans));
       geometry.getBuffer("aNear").update(new Float32Array(near));
       geometry.getIndex().update(positions.length / 2 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices));
       const uniforms = mesh.shader.uniforms;
@@ -752,6 +769,7 @@ class SeeThrough extends PIXI.Container {
     const geometry = new PIXI.Geometry()
       .addAttribute("aVertexPosition", new Float32Array(48), 2)
       .addAttribute("aNear", new Float32Array(48), 2)
+      .addAttribute("aWallSpan", new Float32Array(48), 2)
       .addIndex(new Uint16Array(36));
     const state = PIXI.State.for2d();
     state.depthTest = true;
