@@ -89,7 +89,7 @@ export const footprintCoversAt = (rings: StaticFootprint, p: Float64Array, i0: n
  * column keeps its own near edge: a courtyard or alley must not inherit the enclosing box's depth.
  * Cuts include where the rising roof bridges a gap, since the silhouette changes topology there.
  */
-export const footprintSlabs = (rings: StaticFootprint, angle: number, rise = 0, reach = 0, openings: readonly Opening[] = []) => {
+export const footprintSlabs = (rings: StaticFootprint, angle: number, rise = 0, reach = 0, openings: readonly Opening[] = []): DepthSlab[] => {
   const c = Math.cos(angle),
     s = Math.sin(angle);
   const rotated = rings.map((ring) => ring.map(({ x, y }) => ({ x: x * c - y * s, y: x * s + y * c })));
@@ -115,7 +115,7 @@ export const footprintSlabs = (rings: StaticFootprint, angle: number, rise = 0, 
   cuts.sort((a, b) => a - b);
   const xs = cuts.filter((x, i) => !i || x - cuts[i - 1] > EPS);
   const local = ({ x, y }: Point): Point => ({ x: x * c + y * s, y: -x * s + y * c });
-  const slabs: (DepthSlab & { left: number; right: number })[] = [];
+  const slabs: DepthSlab[] = [];
   for (let i = 0; i + 1 < xs.length; i++) {
     const x0 = xs[i],
       x1 = xs[i + 1],
@@ -136,7 +136,6 @@ export const footprintSlabs = (rings: StaticFootprint, angle: number, rise = 0, 
       const a = { x: x0, y: near(x0) },
         b = { x: x1, y: near(x1) };
       slabs.push({
-        left: top.x0, right: top.x1,
         corners: [
           { x: x0, y: y(top, x0) - rise },
           { x: x1, y: y(top, x1) - rise },

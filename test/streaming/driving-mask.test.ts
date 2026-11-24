@@ -175,6 +175,9 @@ describe("DrivingCorridorMask and StaticSet driving mask", () => {
       projection: { projectionMatrix },
       batch: { flush: vi.fn() },
       globalUniforms: { update: vi.fn() },
+      context: { webGLVersion: 2 },
+      framebuffer: { current: null, viewport: new PIXI.Rectangle(0, 0, 500, 500), bind: vi.fn() },
+      gl: { drawingBufferWidth: 500, drawingBufferHeight: 500, bindFramebuffer: vi.fn(), blitFramebuffer: vi.fn() },
       renderTexture: {
         current: null,
         sourceFrame: new PIXI.Rectangle(0, 0, 500, 500),
@@ -188,6 +191,8 @@ describe("DrivingCorridorMask and StaticSet driving mask", () => {
       expect(rendered).toHaveLength(2);
       const uA = rendered[0].shader.uniforms;
       const uB = rendered[1].shader.uniforms;
+      expect(renderer.gl.blitFramebuffer).toHaveBeenCalledTimes(1);
+      expect(uA.uStreet).toBe(uB.uStreet);
       expect(uA.uDrivingCount).toBe(2);
       expect(uA.uDrivingTaper).toBe(24);
       expect(Array.from(uA.uCutoutEdges as Float32Array)).toEqual([0, 0, 0, 0]);
@@ -197,6 +202,7 @@ describe("DrivingCorridorMask and StaticSet driving mask", () => {
 
       // Clearing driving mask restores all affected buildings immediately.
       scene.statics.clearDrivingMask();
+      expect(uA.uStreet.destroyed).toBe(true);
       expect(scene.statics.hasDrivingMask(southA)).toBe(false);
       expect(scene.statics.hasDrivingMask(southB)).toBe(false);
       expect(southA.occluder!.visible).toBe(true);

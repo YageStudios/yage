@@ -397,26 +397,11 @@ export const occluderMesh = (w: number, h: number, angle: number, rise = 0, reac
 export const seeThroughSlabs = (w: number, h: number, angle: number, around: Rect, reach = 0, openings: readonly Opening[] = []) => {
   const { near, cuts, world, bottom } = nearEdgeOf(w, h, angle, reach, openings);
   const at = cuts(around.minX, around.maxX);
-  const slabs: { corners: Point[]; near: Point[]; baseY: number[]; left: number; right: number }[] = [];
+  const slabs: { corners: Point[]; near: Point[]; baseY: number[] }[] = [];
   for (let i = 0; i + 1 < at.length; i++) {
     const [xa, xb] = [at[i], at[i + 1]];
     const [na, nb] = [{ x: xa, y: near(xa + 1e-6) }, { x: xb, y: near(xb - 1e-6) }];
-    // Depth and doorway splits inside a frontage share the same physical ends.
-    const mid = (xa + xb) / 2;
-    let left = xa, right = xb, farY = Infinity;
-    for (let j = 0; j < world.length; j++) {
-      const a = world[j], b = world[(j + 1) % world.length];
-      const lo = Math.min(a.x, b.x), hi = Math.max(a.x, b.x);
-      if (mid <= lo || mid >= hi) continue;
-      const y = a.y + (mid - a.x) * (b.y - a.y) / (b.x - a.x);
-      if (y < farY) {
-        farY = y;
-        left = lo;
-        right = hi;
-      }
-    }
     slabs.push({
-      left, right,
       corners: [
         { x: xa, y: around.minY },
         { x: xb, y: around.minY },
@@ -437,8 +422,7 @@ export const CUTOUT_EPS = 0.004;
 const seeThroughVertex = `
 attribute vec2 aVertexPosition;
 attribute vec2 aNear;
-attribute vec4 aWallSpan;
-attribute vec2 aFrontageEnds;
+attribute vec2 aWallSpan;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
@@ -446,8 +430,7 @@ uniform mediump vec4 uCutoutBox;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
-varying vec4 vWallSpan;
-varying vec2 vFrontageEnds;
+varying vec2 vWallSpan;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
@@ -458,7 +441,6 @@ void main() {
   vec2 shifted = aVertexPosition;
   vOffset = aVertexPosition;
   vWallSpan = aWallSpan;
-  vFrontageEnds = aFrontageEnds;
   vLocal = vec2(
     shifted.x * uCutoutBox.z + shifted.y * uCutoutBox.w,
     -shifted.x * uCutoutBox.w + shifted.y * uCutoutBox.z
@@ -475,9 +457,10 @@ precision mediump float;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
-varying vec4 vWallSpan;
-varying vec2 vFrontageEnds;
+varying vec2 vWallSpan;
 uniform sampler2D uPicture;
+uniform sampler2D uStreet;
+uniform vec2 uStreetTexel;
 uniform vec2 uMax;
 uniform vec4 uCutoutEdges;
 uniform vec4 uCutoutBands;
@@ -493,38 +476,27 @@ void main() {
   vec4 cut = uCutoutEdges * (1.0 - smoothstep(vec4(0.0), max(uCutoutBands, vec4(1.0)), inward));
   float fade = max(max(cut.x, cut.y), max(cut.z, cut.w));
   if (uDrivingCount > 1 && vOffset.y < vWallSpan.y && vOffset.y >= vWallSpan.x) {
-    float drivingFade = 0.0;
-    float endDistance = min(vOffset.x - vFrontageEnds.x, vFrontageEnds.y - vOffset.x);
-    float endFeather = min(0.2 * (vWallSpan.y - vWallSpan.x) * abs(vWallSpan.z), 0.45 * (vFrontageEnds.y - vFrontageEnds.x));
-    float corner = smoothstep(0.0, max(endFeather, 0.001), endDistance);
-    float taper = max(uDrivingTaper, 1.0);
+    float streetFade = 0.0;
+    float nearest = 1e20;
+    // Every roof samples the same street at the pixel being drawn. The footprint
+    // bounds only clip that sample to the part of the exterior above its footing.
     vec4 prev = uDrivingPoints[0];
     for (int i = 1; i < ${DRIVING_MASK_MAX_POINTS}; i++) {
       if (i >= uDrivingCount) break;
       vec4 curr = uDrivingPoints[i];
       vec2 ab = curr.xy - prev.xy;
-      float lenSq = dot(ab, ab);
-      // Test the whole projected wall column against the street. Street distance selects the column;
-      // height within that column determines its opacity.
-      float columnT = abs(ab.x) > 0.0001 ? clamp((vOffset.x - prev.x) / ab.x, 0.0, 1.0) : 0.5;
-      float columnY = clamp(prev.y + ab.y * columnT, vWallSpan.x, vWallSpan.y);
-      vec2 column = vec2(vOffset.x, columnY);
-      float t = lenSq > 1e-4 ? clamp(dot(column - prev.xy, ab) / lenSq, 0.0, 1.0) : 0.0;
-      float dist = length(column - (prev.xy + ab * t));
-      float halfRoad = mix(prev.z, curr.z, t);
-      float strength = mix(prev.w, curr.w, t);
-      float lateral = 1.0 - smoothstep(0.0, taper, dist - halfRoad);
-      // A return wall can project across the same road. Only the frontage along
-      // this street contributes a band; a routed bend can select the next frontage.
-      if (lenSq <= 1e-4) { prev = curr; continue; }
-      float alignment = abs(dot(vWallSpan.zw, ab * inversesqrt(lenSq)));
-      lateral *= smoothstep(0.55, 0.80, alignment);
-      drivingFade = max(drivingFade, strength * lateral * corner);
+      float t = clamp(dot(vOffset - prev.xy, ab) / max(dot(ab, ab), 0.0001), 0.0, 1.0);
+      float distance = length(vOffset - (prev.xy + ab * t));
+      if (distance < nearest) {
+        nearest = distance;
+        float distanceToCurb = distance - mix(prev.z, curr.z, t);
+        float lateral = 1.0 - smoothstep(0.0, max(uDrivingTaper, 1.0), distanceToCurb);
+        streetFade = lateral * mix(prev.w, curr.w, t);
+      }
       prev = curr;
     }
-    // Leave a stronger silhouette at the footing and lighten the elevated roof over traffic.
-    float towardBase = smoothstep(vWallSpan.x, vWallSpan.y, vOffset.y);
-    fade = max(fade, drivingFade * mix(1.0, 0.70, towardBase));
+    // All roofs reveal the same underlying street, even where their silhouettes overlap.
+    color = mix(color, texture2D(uStreet, gl_FragCoord.xy * uStreetTexel) * color.a, streetFade);
   }
   gl_FragColor = color * (1.0 - fade);
 }
@@ -550,6 +522,7 @@ class SeeThrough extends PIXI.Container {
   readonly drivingMask = new DrivingCorridorMask();
   /** Instances currently routed through the driving corridor mask. */
   readonly drivingMasked = new Set<StaticInstance>();
+  private street: PIXI.RenderTexture | null = null;
   /** Reusable draw-order buffer when more than one see-through instance is active. */
   private readonly order: StaticInstance[] = [];
 
@@ -611,6 +584,8 @@ class SeeThrough extends PIXI.Container {
 
   clearDrivingCorridor(): void {
     this.drivingMask.clear();
+    this.street?.destroy(true);
+    this.street = null;
   }
 
   setDrivingMasked(item: StaticInstance, active: boolean): boolean {
@@ -663,6 +638,38 @@ class SeeThrough extends PIXI.Container {
       this.order.sort(byOverZIndex);
       list = this.order;
     }
+    if (this.drivingMasked.size && this.drivingMask.count >= 2) {
+      renderer.batch.flush();
+      const gl = renderer.gl;
+      const framebuffer = renderer.framebuffer.current;
+      const width = framebuffer?.width ?? gl.drawingBufferWidth;
+      const height = framebuffer?.height ?? gl.drawingBufferHeight;
+      if (!this.street) {
+        // WebGL 1 cannot copy an RGB default framebuffer into an RGBA texture.
+        const rgbScreen = renderer.context.webGLVersion === 1 && !gl.getContextAttributes()?.alpha;
+        this.street = PIXI.RenderTexture.create({
+          width, height, resolution: 1, scaleMode: PIXI.SCALE_MODES.NEAREST,
+          format: rgbScreen ? PIXI.FORMATS.RGB : PIXI.FORMATS.RGBA,
+        });
+      }
+      if (this.street.width !== width || this.street.height !== height) this.street.resize(width, height);
+      if (renderer.context.webGLVersion === 2) {
+        const viewport = renderer.framebuffer.viewport.clone();
+        const gl2 = gl as WebGL2RenderingContext;
+        const source = framebuffer?.glFramebuffers[renderer.CONTEXT_UID]?.framebuffer ?? null;
+        renderer.framebuffer.bind(this.street.framebuffer);
+        gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, source);
+        gl2.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl2.COLOR_BUFFER_BIT, gl2.NEAREST);
+        renderer.framebuffer.bind(framebuffer, viewport);
+      } else {
+        const viewport = renderer.framebuffer.viewport.clone();
+        renderer.framebuffer.bind(this.street.framebuffer);
+        renderer.framebuffer.bind(framebuffer, viewport);
+        renderer.texture.unbind(this.street.baseTexture);
+        renderer.texture.bind(this.street.baseTexture);
+        gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+      }
+    }
     for (const item of list) {
       const over = item.over;
       if (over.destroyed || !over.visible || over.worldAlpha <= 0.004) continue;
@@ -704,7 +711,6 @@ class SeeThrough extends PIXI.Container {
       const positions: number[] = [];
       const near: number[] = [];
       const wallSpans: number[] = [];
-      const frontageEnds: number[] = [];
       const rise = item.spec.rise ?? 0;
       const indices: number[] = [];
       const c = Math.cos(item.spec.angle), s = Math.sin(item.spec.angle);
@@ -712,17 +718,13 @@ class SeeThrough extends PIXI.Container {
       const slabs = item.spec.footprint
         ? footprintSlabs(item.spec.footprint, item.spec.angle, item.spec.rise, this.reach, item.spec.openings).map((slab) => {
           const corners = slab.corners.map(screen);
-          return { corners, left: slab.left, right: slab.right, near: slab.near.map(screen), baseY: [corners[0].y + rise, corners[1].y + rise] };
+          return { corners, near: slab.near.map(screen), baseY: [corners[0].y + rise, corners[1].y + rise] };
         }) : seeThroughSlabs(item.spec.w, item.spec.h, item.spec.angle, around, this.reach, item.spec.openings);
       for (const slab of slabs) {
         const base = positions.length / 2;
-        const spanX = slab.corners[1].x - slab.corners[0].x;
-        const spanY = slab.baseY[1] - slab.baseY[0];
-        const length = Math.hypot(spanX, spanY) || 1;
         for (let k = 0; k < 4; k++) {
           const groundY = slab.baseY[k === 0 || k === 3 ? 0 : 1];
-          frontageEnds.push(slab.left, slab.right);
-          wallSpans.push(groundY - rise, groundY, spanX / length, spanY / length);
+          wallSpans.push(groundY - rise, groundY);
           positions.push(slab.corners[k].x, slab.corners[k].y);
           near.push(slab.near[k].x, slab.near[k].y);
         }
@@ -730,7 +732,6 @@ class SeeThrough extends PIXI.Container {
       }
       const geometry = mesh.geometry;
       geometry.getBuffer("aVertexPosition").update(new Float32Array(positions));
-      geometry.getBuffer("aFrontageEnds").update(new Float32Array(frontageEnds));
       geometry.getBuffer("aWallSpan").update(new Float32Array(wallSpans));
       geometry.getBuffer("aNear").update(new Float32Array(near));
       geometry.getIndex().update(positions.length / 2 > 65535 ? new Uint32Array(indices) : new Uint16Array(indices));
@@ -765,7 +766,10 @@ class SeeThrough extends PIXI.Container {
       uBox[1] = item.spec.h;
       uBox[2] = c;
       uBox[3] = s;
-      if (this.hasDrivingMask(item)) {
+      if (this.hasDrivingMask(item) && this.street) {
+        uniforms.uStreet = this.street;
+        uniforms.uStreetTexel[0] = 1 / this.street.width;
+        uniforms.uStreetTexel[1] = 1 / this.street.height;
         const uDrivingPoints = uniforms.uDrivingPoints as Float32Array;
         const b = item.bounds;
         uniforms.uDrivingCount = this.drivingMask.upload(
@@ -780,6 +784,7 @@ class SeeThrough extends PIXI.Container {
         uniforms.uDrivingTaper = this.drivingMask.taper;
       } else {
         uniforms.uDrivingCount = 0;
+        uniforms.uStreet = PIXI.Texture.EMPTY;
       }
       mesh.position.set(item.spec.x, item.spec.y);
       mesh.transform.updateTransform(over.parent.transform);
@@ -800,8 +805,7 @@ class SeeThrough extends PIXI.Container {
     const geometry = new PIXI.Geometry()
       .addAttribute("aVertexPosition", new Float32Array(48), 2)
       .addAttribute("aNear", new Float32Array(48), 2)
-      .addAttribute("aFrontageEnds", new Float32Array(48), 2)
-      .addAttribute("aWallSpan", new Float32Array(96), 4)
+      .addAttribute("aWallSpan", new Float32Array(48), 2)
       .addIndex(new Uint16Array(36));
     const state = PIXI.State.for2d();
     state.depthTest = true;
@@ -811,6 +815,8 @@ class SeeThrough extends PIXI.Container {
       geometry,
       new PIXI.Shader(seeThroughProgram, {
         uPicture: picture,
+        uStreet: PIXI.Texture.EMPTY,
+        uStreetTexel: new Float32Array(2),
         uFrame: new Float32Array(4),
         uMax: new Float32Array(2),
         uCutoutEdges: new Float32Array(4),

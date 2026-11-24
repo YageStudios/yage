@@ -438,13 +438,6 @@ describe("ChunkScene static instances", () => {
     expect(Math.max(...turned.flatMap((t) => t.near.map((p) => p.y)))).toBeCloseTo(bottom.y);
   });
 
-  it("uses physical frontage ends across doorway depth splits", () => {
-    const slabs = seeThroughSlabs(80, 40, 0, { minX: 0, maxX: 80, minY: -50, maxY: 40 },
-      0, [{ x: 35, y: 39, half: 5 }]);
-    expect(slabs.map(s => [s.corners[0].x, s.corners[1].x])).toEqual([[0, 30], [30, 40], [40, 80]]);
-    for (const slab of slabs) expect([slab.left, slab.right]).toEqual([0, 80]);
-  });
-
   it("holds a turned near edge back a sprite's half-width, so someone at the foot of a wall stays whole in front of it", () => {
     // Turned 45°: someone just outside the lower-left wall has their feet below its edge, but a wall
     // running down the screen passes below their feet within their width: their far side would drop behind it.
