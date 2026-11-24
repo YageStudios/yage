@@ -97,6 +97,8 @@ export interface FrameProfile {
   begin(): void;
   end(meta?: FrameMeta): void;
   report(): FrameReport;
+  /** The timing and worst-frame rows shown in the live HUD. */
+  timing(): Pick<FrameReport, "frame" | "interval" | "worst">;
   /** The window being filled: its systems so far, for a live readout. */
   live(): FrameWindow;
   /** Forgets everything measured (the wrapping stays). */
@@ -330,6 +332,9 @@ export const profileFrames = (world: World, options: FrameProfileOptions = {}): 
         worst: worst.map((w) => ({ ...w, systems: w.systems.map((s) => [...s] as [string, number]) })),
         windows: windows.slice(),
       };
+    },
+    timing() {
+      return { frame: spread(frameRing, frames), interval: spread(intervalRing, intervals), worst: worst.slice(0, 1) };
     },
     live() {
       return windowOf(now());

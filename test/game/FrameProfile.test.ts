@@ -45,6 +45,7 @@ describe("FrameProfile", () => {
       frame(m, profile);
     }
     const report = profile.report();
+    expect(profile.timing()).toEqual({ frame: report.frame, interval: report.interval, worst: report.worst.slice(0, 1) });
     expect(report.frames).toBe(10);
     expect(report.systems.map((s) => [s.name, s.kind, s.calls])).toEqual([["FpSlow", "draw", 10], ["FpCheap", "step", 10]]);
     expect(report.systems[0].total).toBeCloseTo(49);
