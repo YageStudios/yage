@@ -422,7 +422,7 @@ export const CUTOUT_EPS = 0.004;
 const seeThroughVertex = `
 attribute vec2 aVertexPosition;
 attribute vec2 aNear;
-attribute vec2 aWallSpan;
+attribute vec4 aWallSpan;
 uniform mat3 projectionMatrix;
 uniform mat3 translationMatrix;
 uniform vec4 uFrame;
@@ -430,7 +430,7 @@ uniform mediump vec4 uCutoutBox;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
-varying vec2 vWallSpan;
+varying vec4 vWallSpan;
 
 void main() {
   vec3 seen = translationMatrix * vec3(aVertexPosition, 1.0);
@@ -457,7 +457,7 @@ precision mediump float;
 varying vec2 vUv;
 varying vec2 vLocal;
 varying vec2 vOffset;
-varying vec2 vWallSpan;
+varying vec4 vWallSpan;
 uniform sampler2D uPicture;
 uniform vec2 uMax;
 uniform vec4 uCutoutEdges;
@@ -483,8 +483,8 @@ void main() {
       vec4 curr = uDrivingPoints[i];
       vec2 ab = curr.xy - prev.xy;
       float lenSq = dot(ab, ab);
-      // Test the whole projected wall column against the street. Every pixel from
-      // roof to ground gets the same strength, right up to the footprint boundary.
+      // Test the whole projected wall column against the street. Street distance selects the column;
+      // height within that column determines its opacity.
       float columnT = abs(ab.x) > 0.0001 ? clamp((vOffset.x - prev.x) / ab.x, 0.0, 1.0) : 0.5;
       float columnY = clamp(prev.y + ab.y * columnT, vWallSpan.x, vWallSpan.y);
       vec2 column = vec2(vOffset.x, columnY);
@@ -493,13 +493,20 @@ void main() {
       float halfRoad = mix(prev.z, curr.z, t);
       float strength = mix(prev.w, curr.w, t);
       float lateral = 1.0 - smoothstep(0.0, taper, dist - halfRoad);
+      // A return wall can project across the same road. Only the frontage along
+      // this street contributes a band; a routed bend can select the next frontage.
+      if (lenSq <= 1e-4) { prev = curr; continue; }
+      float alignment = abs(dot(vWallSpan.zw, ab * inversesqrt(lenSq)));
+      lateral *= smoothstep(0.55, 0.80, alignment);
       if (dist < nearest) {
         nearest = dist;
         drivingFade = strength * lateral;
       }
       prev = curr;
     }
-    fade = max(fade, drivingFade);
+    // Leave a stronger silhouette at the footing and lighten the elevated roof over traffic.
+    float towardBase = smoothstep(vWallSpan.x, vWallSpan.y, vOffset.y);
+    fade = max(fade, drivingFade * mix(1.0, 0.70, towardBase));
   }
   gl_FragColor = color * (1.0 - fade);
 }
@@ -690,9 +697,12 @@ class SeeThrough extends PIXI.Container {
         }) : seeThroughSlabs(item.spec.w, item.spec.h, item.spec.angle, around, this.reach, item.spec.openings);
       for (const slab of slabs) {
         const base = positions.length / 2;
+        const spanX = slab.corners[1].x - slab.corners[0].x;
+        const spanY = slab.baseY[1] - slab.baseY[0];
+        const length = Math.hypot(spanX, spanY) || 1;
         for (let k = 0; k < 4; k++) {
           const groundY = slab.baseY[k === 0 || k === 3 ? 0 : 1];
-          wallSpans.push(groundY - rise, groundY);
+          wallSpans.push(groundY - rise, groundY, spanX / length, spanY / length);
           positions.push(slab.corners[k].x, slab.corners[k].y);
           near.push(slab.near[k].x, slab.near[k].y);
         }
@@ -769,7 +779,7 @@ class SeeThrough extends PIXI.Container {
     const geometry = new PIXI.Geometry()
       .addAttribute("aVertexPosition", new Float32Array(48), 2)
       .addAttribute("aNear", new Float32Array(48), 2)
-      .addAttribute("aWallSpan", new Float32Array(48), 2)
+      .addAttribute("aWallSpan", new Float32Array(96), 4)
       .addIndex(new Uint16Array(36));
     const state = PIXI.State.for2d();
     state.depthTest = true;
