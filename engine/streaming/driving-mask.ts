@@ -9,8 +9,8 @@
  * arbitrary orientation and setback.
  */
 
-/** Maximum corridor polyline points uploaded per building draw call (WebGL1 uniform budget safe). */
-export const DRIVING_MASK_MAX_POINTS = 32;
+/** Fits the full driving sight path, including its trailing and leading ramps, in a single draw. */
+export const DRIVING_MASK_MAX_POINTS = 48;
 /** Minimum driving mask strength treated as active. */
 export const DRIVING_MASK_EPS = 0.004;
 /** Default outward taper width (world px) strictly outside the ground-level street edge. */

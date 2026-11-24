@@ -107,6 +107,29 @@ describe("DrivingCorridorMask and StaticSet driving mask", () => {
     expect(mask.upload(400, 500, 400, 400, 520, 560, out)).toBe(0);
   });
 
+  it("retains both ends of a long reverse corridor on a single large parcel", () => {
+    const mask = new DrivingCorridorMask();
+    const count = 160;
+    const points = new Float32Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      points.set([-i * 5, -i * 3, 12, 1 - i / count], i * 4);
+    }
+    expect(mask.set(points, count, 10)).toBe(true);
+    const uploaded = new Float32Array(DRIVING_MASK_MAX_POINTS * 4);
+    const n = mask.upload(10, 20, -1000, -1000, 100, 100, uploaded);
+    expect(n).toBe(DRIVING_MASK_MAX_POINTS);
+    for (const station of [0, n - 1]) {
+      const source = station === 0 ? 0 : (count - 1) * 4;
+      expect(Array.from(uploaded.slice(station * 4, station * 4 + 4))).toEqual([
+        points[source] - 10, points[source + 1] - 20, points[source + 2], points[source + 3],
+      ]);
+    }
+    points.fill(0);
+    expect(mask.set(points, count, 10)).toBe(false);
+    expect(mask.upload(0, 0, -1000, -1000, 100, 100, uploaded)).toBe(0);
+    expect(evaluateDrivingMask(mask, 0, 0)).toBe(0);
+  });
+
   it("routes driving-masked buildings through SeeThrough without house-relative cutout weights and restores unaffected ones", () => {
     const scene = new ChunkScene({ chunkSize: 512, style, roofDepth: true });
     scene.setStatics(0, 0, [
