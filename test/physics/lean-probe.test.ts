@@ -1,6 +1,6 @@
 import RAPIER from "@dimforge/rapier2d-deterministic-compat";
 import { beforeAll, describe, expect, test, vi } from "vitest";
-import { addFixedBox, createLeanProbe, liveLeanPhysicsWorlds, loadRapier } from "yage/physics/lean";
+import { addFixedBox, addFixedShape, createLeanProbe, liveLeanPhysicsWorlds, loadRapier } from "yage/physics/lean";
 
 beforeAll(async () => {
   // test/setup.ts's fake window traps Rapier's wasm mid-step; workers and node have the real globals.
@@ -9,6 +9,14 @@ beforeAll(async () => {
 });
 
 describe("lean probe", () => {
+  test("a circular fixture leaves its bounding corners clear", () => {
+    const probe = createLeanProbe(state => addFixedShape(state, 0, 0, 10, 10, 0, true))!;
+    try {
+      expect(probe.clear(9, 9, 1)).toBe(true);
+      expect(probe.clear(8, 0, 1)).toBe(false);
+    } finally { probe.free(); }
+  });
+
   test("a ball walked into a wall stops at it, and one walked along it is not slowed", () => {
     // A wall along y = 20 (its top face), the ball above it.
     const probe = createLeanProbe((state) => addFixedBox(state, 0, 30, 100, 10))!;

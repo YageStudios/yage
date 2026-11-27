@@ -323,6 +323,10 @@ export const releaseLeanPhysics = (world: World): void => releaseLeanPhysicsStat
 
 /** Adds a fixed box centred at (x, y), turned by `angle` radians. Only while building or armed. */
 export const addFixedBox = (state: LeanPhysics, x: number, y: number, hw: number, hh: number, angle = 0): void => {
+  addFixedShape(state, x, y, hw, hh, angle, false);
+};
+
+export const addFixedShape = (state: LeanPhysics, x: number, y: number, hw: number, hh: number, angle: number, round = false): void => {
   const physics = state.world;
   if (!physics) throw new Error("yage lean physics: addFixedBox needs a live world (armLeanPhysics)");
   if (![x, y, hw, hh, angle].every(Number.isFinite) || hw <= 0 || hh <= 0) {
@@ -334,7 +338,8 @@ export const addFixedBox = (state: LeanPhysics, x: number, y: number, hw: number
     return;
   }
   const body = physics.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x, y).setRotation(angle));
-  physics.createCollider(RAPIER.ColliderDesc.cuboid(hw, hh).setCollisionGroups(FIXED_GROUPS).setFriction(0), body);
+  const collider = round ? RAPIER.ColliderDesc.ball(hw) : RAPIER.ColliderDesc.cuboid(hw, hh);
+  physics.createCollider(collider.setCollisionGroups(FIXED_GROUPS).setFriction(0), body);
   state.fixed++;
 };
 
