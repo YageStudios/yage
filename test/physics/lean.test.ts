@@ -1,3 +1,4 @@
+import RAPIER from "@dimforge/rapier2d-deterministic-compat";
 import { addComponent, addEntity, Component, defaultValue, removeEntity, Schema, SerialMode, serializeWorld, stepWorld, System, type, type World } from "minecs";
 import { beforeAll, describe, expect, test, vi } from "vitest";
 import {
@@ -319,6 +320,29 @@ describe("lean physics", () => {
 describe("lean physics guards", () => {
   /** A wall 4 wide (x 8..12) and tall: a body spawned in it is nearer its left face. */
   const thick = (state: LeanPhysics) => addFixedBox(state, 10, 0, 2, 10);
+
+  test("varied body sizes release native clearance shapes on eviction and disposal", () => {
+    const world = Kind.create(128);
+    const intoRaw = RAPIER.Ball.prototype.intoRaw;
+    const released: number[] = [];
+    const raw = vi.spyOn(RAPIER.Ball.prototype, "intoRaw").mockImplementation(function (this: RAPIER.Ball) {
+      const shape = intoRaw.call(this);
+      // Body collider radii are integers. Clearance radii are 99% of each radius.
+      if (!Number.isInteger(this.radius)) {
+        const radius = this.radius;
+        const free = shape.free.bind(shape);
+        shape.free = () => { released.push(radius); free(); };
+      }
+      return shape;
+    });
+    try {
+      for (let i = 1; i <= 48; i++) spawn(world, i * 120, 0, i * 120, 0, { radius: i });
+      step(world, true, thick);
+      expect(released.length).toBeGreaterThan(0);
+    } finally { Kind.dispose(world); raw.mockRestore(); }
+    expect(released).toHaveLength(48);
+    expect(new Set(released).size).toBe(48);
+  });
 
   test("a body spawned inside a wall is moved to the nearest free spot, logged once, and the step finishes", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

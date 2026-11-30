@@ -206,16 +206,16 @@ export class HTMLInstance {
         };
         // Block native default actions as well as application listeners when any composed ancestor
         // is disabled/inert/player-restricted or another runtime owns a modal.
-        for (const type of inputEvents) {
-            const guard = (event: Event) => {
-                if (!ctx.focus.allows(eventElement(event) ?? host, eventPlayer(event))) {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                }
-            };
-            this.root.addEventListener(type, guard, true);
-            scope.add(() => this.root.removeEventListener(type, guard, true));
-        }
+        const guard = (event: Event) => {
+            if (!ctx.focus.allows(eventElement(event) ?? host, eventPlayer(event))) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }
+        };
+        for (const type of inputEvents) this.root.addEventListener(type, guard, true);
+        scope.add(() => {
+            for (const type of inputEvents) this.root.removeEventListener(type, guard, true);
+        });
         const context: HTMLComponentContext<any, any> = {
             host, root: this.root, document, state: this.state, scope, abortSignal: abort.signal, reducedMotion: ctx.reducedMotion,
             query: <T extends Element>(selector: string): T => {

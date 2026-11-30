@@ -806,6 +806,8 @@ export class RetainedGraphics extends LeanGraphics {
     this.indexCount = needIdx;
   }
 
+  protected ownedShader: PIXI.Shader | undefined;
+
   override _render(renderer: PIXI.Renderer) {
     this.finishPoly();
     if (!this.indexCount) return;
@@ -815,7 +817,7 @@ export class RetainedGraphics extends LeanGraphics {
     this.indexBuffer.update(span(this.indexStore, this.indexCount));
     renderer.batch.flush();
     program ??= PIXI.Program.from(vertex, fragment, "yage-retained-graphics");
-    this.shader ??= new PIXI.Shader(program, { tint: new Float32Array([1, 1, 1, 1]) });
+    this.shader ??= this.ownedShader ??= new PIXI.Shader(program, { tint: new Float32Array([1, 1, 1, 1]) });
     const shader = this.shader;
     shader.uniforms.translationMatrix = this.transform.worldTransform;
     PIXI.Color.shared.setValue((this as unknown as Internals)._tintColor).premultiply(this.worldAlpha).toArray(shader.uniforms.tint);
@@ -837,6 +839,8 @@ export class RetainedGraphics extends LeanGraphics {
   }
 
   override destroy(options?: PIXI.IDestroyOptions | boolean) {
+    this.ownedShader?.destroy();
+    this.ownedShader = undefined;
     this.mesh.destroy();
     super.destroy(options);
   }

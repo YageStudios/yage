@@ -1,5 +1,6 @@
 import * as PIXI from "pixi.js";
 import { beforeAll, expect, test, vi } from "vitest";
+import { GraphicsRedraw } from "../engine/systems/render/graphics-redraw";
 import { LeanGraphics } from "../engine/systems/render/lean-graphics";
 vi.unmock("pixi.js");
 
@@ -85,4 +86,32 @@ test("oversized shapes and command counts remain complete and rebuild conservati
       expect(lean.geometry.batchDirty).toBeGreaterThan(previous); previous = lean.geometry.batchDirty;
     }
   } finally { lean.destroy(); stock.destroy(); }
+});
+
+test("changing polygon lengths reuse redraw storage after both sizes have been seen", () => {
+  const redraw = new GraphicsRedraw();
+  const polygon = new PIXI.Polygon([0, 0, 2, 0, 1, 1]);
+  const fill = new PIXI.FillStyle(), line = new PIXI.LineStyle(), matrix = new PIXI.Matrix();
+  const record = () => {
+    redraw.begin();
+    redraw.record(polygon, fill, line, matrix);
+    return redraw.finish();
+  };
+  expect(record()).toBe(true);
+  polygon.points.push(0, 2);
+  expect(record()).toBe(true);
+  let allocations = 0;
+  const buffers = Float64Array;
+  vi.stubGlobal("Float64Array", class extends buffers {
+    constructor(length: number) { super(length); allocations++; }
+  });
+  try {
+    for (let i = 0; i < 100; i++) {
+      if (i % 2) polygon.points.push(0, 2);
+      else polygon.points.length = 6;
+      expect(record()).toBe(true);
+      expect(record()).toBe(false);
+    }
+  } finally { vi.stubGlobal("Float64Array", buffers); }
+  expect(allocations).toBe(0);
 });

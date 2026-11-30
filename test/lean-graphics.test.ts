@@ -51,6 +51,31 @@ test("lean graphics batch the same colours, UV count, styles and vertices as Pix
   stock.destroy();
 });
 
+test("redrawn shapes preserve independent geometry and positional line styles", () => {
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  for (const x of [0, 0, 2]) {
+    lean.beginRedraw();
+    stock.clear();
+    for (const graphics of [lean, stock]) {
+      graphics.lineStyle(2, 0x234567, .4, .25, true).drawRect(x, 0, 4, 8);
+      graphics.lineStyle(1, 0xff8800).drawRect(12, 2, 3, 6);
+      graphics.lineStyle(0).beginFill(0xabc123).drawCircle(3, 2, x + 1).drawEllipse(x, 5, 7, x + 2).endFill();
+    }
+    lean.endRedraw();
+    lean.geometry.updateBatches();
+    stock.geometry.updateBatches();
+    expect(lean.geometry.points).toEqual(stock.geometry.points);
+    expect(lean.geometry.indices).toEqual(stock.geometry.indices);
+    for (let i = 0; i < 4; i++) {
+      const row = lean.geometry.graphicsData[i], expected = stock.geometry.graphicsData[i];
+      expect(row.shape).toEqual(expected.shape);
+      expect(row.lineStyle).toEqual(expected.lineStyle);
+    }
+  }
+  lean.destroy();
+  stock.destroy();
+});
+
 test("convex quad shortcut matches Pixi for both windings, transforms, strokes and general fallbacks", () => {
   const shapes = [
     [0, 0, 4, 0, 4, 4, 0, 4],
@@ -183,4 +208,48 @@ test("drawingMatrix exposes the command transform independently of display posit
     expect(g.position.x).toBe(27000000);
     g.clear(); expect(g.drawingMatrix).toBeNull();
   } finally { g.destroy(); }
+});
+
+test("retained paths preserve Pixi endpoints across line styles and changing redraws", () => {
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  try {
+    for (const count of [3, 1, 4, 4]) {
+      lean.beginRedraw();
+      stock.clear();
+      for (const g of [lean, stock]) {
+        g.lineStyle(1, 0xffffff).moveTo(0, 0);
+        for (let i = 1; i <= count; i++) {
+          g.lineTo(i * 4, 3).lineStyle(2, 0x113355).lineTo(i * 4, 8);
+          g.moveTo(i * 4 + 1, 10);
+        }
+      }
+      lean.endRedraw();
+      stock.finishPoly();
+      lean.geometry.updateBatches();
+      stock.geometry.updateBatches();
+      expect(lean.geometry.points).toEqual(stock.geometry.points);
+      expect(lean.geometry.indices).toEqual(stock.geometry.indices);
+    }
+  } finally { lean.destroy(); stock.destroy(); }
+});
+
+test("small changing batches reuse the UV buffer and match Pixi's batch-local indices", () => {
+  const lean = new LeanGraphics(), stock = new PIXI.Graphics();
+  const matrix = new PIXI.Matrix(2, 0, 0, 2, 1, 1);
+  const buffers = new Set<Float32Array>();
+  try {
+    for (let frame = 0; frame < 100; frame++) {
+      for (const graphics of [lean, stock]) {
+        graphics.clear();
+        graphics.beginTextureFill({ texture: PIXI.Texture.WHITE, color: 0xff0000, matrix }).drawRect(frame, 2, 8, 3).endFill();
+        graphics.beginTextureFill({ texture: PIXI.Texture.WHITE, color: 0x00ff00, matrix }).drawRect(1, frame, 4, 5).endFill();
+        graphics.geometry.updateBatches();
+      }
+      expect(lean.geometry.batchable).toBe(true);
+      expect(lean.geometry.uvsFloat32).toEqual(stock.geometry.uvsFloat32);
+      expect(lean.geometry.indicesUint16).toEqual(stock.geometry.indicesUint16);
+      buffers.add(lean.geometry.uvsFloat32);
+    }
+    expect(buffers.size).toBe(1);
+  } finally { lean.destroy(); stock.destroy(); }
 });

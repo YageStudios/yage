@@ -23,6 +23,54 @@ export class LeanGeometry extends PIXI.GraphicsGeometry {
   private readonly rows = new GraphicsRows();
 
   private redraw?: GraphicsRedraw;
+  private readonly polygons: PIXI.Polygon[] = [];
+
+  private readonly roundedRects: PIXI.RoundedRectangle[] = [];
+
+  private readonly rectangles: PIXI.Rectangle[] = [];
+
+  private readonly circles: PIXI.Circle[] = [];
+  circleSnapshot(x: number, y: number, radius: number) {
+    const slot = this.redraw?.active ? this.redraw.count : -1;
+    if (slot < 0 || slot >= 1024) return new PIXI.Circle(x, y, radius);
+    const shape = this.circles[slot] ??= new PIXI.Circle();
+    shape.x = x; shape.y = y; shape.radius = radius;
+    return shape;
+  }
+
+  private readonly ellipses: PIXI.Ellipse[] = [];
+  ellipseSnapshot(x: number, y: number, width: number, height: number) {
+    const slot = this.redraw?.active ? this.redraw.count : -1;
+    if (slot < 0 || slot >= 1024) return new PIXI.Ellipse(x, y, width, height);
+    const shape = this.ellipses[slot] ??= new PIXI.Ellipse();
+    shape.x = x; shape.y = y; shape.width = width; shape.height = height;
+    return shape;
+  }
+
+  rectangleSnapshot(x: number, y: number, width: number, height: number) {
+    const slot = this.redraw?.active ? this.redraw.count : -1;
+    if (slot < 0 || slot >= 1024) return new PIXI.Rectangle(x, y, width, height);
+    const rect = this.rectangles[slot] ??= new PIXI.Rectangle();
+    rect.x = x; rect.y = y; rect.width = width; rect.height = height;
+    return rect;
+  }
+
+  roundedRectSnapshot(x: number, y: number, width: number, height: number, radius: number) {
+    const slot = this.redraw?.active ? this.redraw.count : -1;
+    if (slot < 0 || slot >= 1024) return new PIXI.RoundedRectangle(x, y, width, height, radius);
+    const rect = this.roundedRects[slot] ??= new PIXI.RoundedRectangle();
+    rect.x = x; rect.y = y; rect.width = width; rect.height = height; rect.radius = radius;
+    return rect;
+  }
+
+  polygonSnapshot(points: ArrayLike<number>, length: number) {
+    // Every active command owns its points until tessellation, even when callers share scratch storage.
+    const slot = this.redraw?.active ? this.redraw.count : -1;
+    const shape = slot < 0 || slot >= 1024 ? new PIXI.Polygon() : this.polygons[slot] ??= new PIXI.Polygon();
+    for (let i = 0; i < length; i++) shape.points[i] = points[i];
+    shape.points.length = length;
+    return shape;
+  }
 
   beginRedraw() { (this.redraw ??= new GraphicsRedraw()).begin(this.closePointEps); }
 
@@ -63,6 +111,17 @@ export class LeanGeometry extends PIXI.GraphicsGeometry {
 
   private readonly upload = new GraphicsAttributes();
 
+  protected override packBatches() {
+    this.batchDirty++;
+    if (this.uvsFloat32?.length === this.uvs.length) this.uvsFloat32.set(this.uvs);
+    else this.uvsFloat32 = new Float32Array(this.uvs);
+    // Pixi's batch elements address vertices relative to the start of their own batch.
+    for (let i = 0; i < this.batches.length; i++) {
+      const batch = this.batches[i];
+      for (let j = batch.start, end = j + batch.size; j < end; j++) this.indicesUint16[j] -= batch.attribStart;
+    }
+  }
+
   protected override packAttributes() {
     this._buffer.update(this.upload.write(this.points, this.uvs, this.colors, this.textureIds));
     this._indexBuffer.update(this.indicesUint16);
@@ -70,6 +129,28 @@ export class LeanGeometry extends PIXI.GraphicsGeometry {
 
   protected override processFill(data: PIXI.GraphicsData) {
     const p = data.points;
+    if (!data.holes.length && (data.type === PIXI.SHAPES.CIRC || data.type === PIXI.SHAPES.ELIP || data.type === PIXI.SHAPES.RREC)) {
+      if (!p.length) return;
+      const shape = data.shape as PIXI.Circle | PIXI.Ellipse | PIXI.RoundedRectangle;
+      const x = shape.x + (shape instanceof PIXI.RoundedRectangle ? shape.width / 2 : 0);
+      const y = shape.y + (shape instanceof PIXI.RoundedRectangle ? shape.height / 2 : 0);
+      const verts = this.points, indices = this.indices, matrix = data.matrix;
+      const offset = verts.length, center = offset / 2;
+      // Pixi transforms the perimeter before triangulation. Only the fan centre still needs its matrix.
+      verts[offset] = matrix ? matrix.a * x + matrix.c * y + matrix.tx : x;
+      verts[offset + 1] = matrix ? matrix.b * x + matrix.d * y + matrix.ty : y;
+      for (let i = 0; i < p.length; i++) verts[offset + 2 + i] = p[i];
+      let index = indices.length;
+      for (let i = 2; i < p.length; i += 2) {
+        indices[index++] = center + i / 2;
+        indices[index++] = center;
+        indices[index++] = center + i / 2 + 1;
+      }
+      indices[index++] = center + 1;
+      indices[index++] = center;
+      indices[index] = center + p.length / 2;
+      return;
+    }
     // Smoke quads are convex: Pixi/earcut emits this same diagonal without needing a linked list.
     // Other windings, concave, degenerate and holed polygons keep Pixi's general triangulator.
     if (data.type !== PIXI.SHAPES.POLY || p.length !== 8 || data.holes.length) {
@@ -138,6 +219,27 @@ function normalizeColor(this: PIXI.Graphics, options: { color?: PIXI.ColorSource
 
 /** A Graphics redrawn every frame: LeanGeometry, and the colour normalize above. */
 export class LeanGraphics extends PIXI.Graphics {
+  private readonly paths: PIXI.Polygon[] = [];
+  private pathIndex = -1;
+
+  protected override startPoly() {
+    if (this.pathIndex < 0 || this.pathIndex >= 1024 || this._holeMode) return super.startPoly();
+    const previous = this.currentPath;
+    if (previous && previous.points.length <= 2) return;
+    if (previous) this.drawShape(previous);
+    const slot = this.pathIndex++;
+    const next = this.paths[slot] ??= new PIXI.Polygon();
+    next.closeStroke = false;
+    const points = next.points;
+    if (previous) {
+      const end = previous.points.length;
+      points[0] = previous.points[end - 2];
+      points[1] = previous.points[end - 1];
+      points.length = 2;
+    } else points.length = 0;
+    this.currentPath = next;
+  }
+
   /** Draw-command transforms are baked into geometry, independently of child display objects. */
   get drawingMatrix(): PIXI.Matrix | null { return this._matrix; }
 
@@ -145,13 +247,43 @@ export class LeanGraphics extends PIXI.Graphics {
   beginRedraw() {
     if (!(this.geometry instanceof LeanGeometry)) throw new Error("Redraw requires LeanGeometry");
     this.geometry.beginRedraw();
+    this.pathIndex = 0;
     return this.clear();
   }
 
   endRedraw() {
     this.finishPoly();
+    this.pathIndex = -1;
     if (this.geometry instanceof LeanGeometry) this.geometry.endRedraw();
     return this;
+  }
+
+  polygon(points: ArrayLike<number>, length = points.length) {
+    if (!this._holeMode && this.geometry instanceof LeanGeometry)
+      return this.drawShape(this.geometry.polygonSnapshot(points, length));
+    const shape = new PIXI.Polygon();
+    for (let i = 0; i < length; i++) shape.points[i] = points[i];
+    return this.drawShape(shape);
+  }
+
+  override drawCircle(x: number, y: number, radius: number) {
+    if (this._holeMode || !(this.geometry instanceof LeanGeometry)) return super.drawCircle(x, y, radius);
+    return this.drawShape(this.geometry.circleSnapshot(x, y, radius));
+  }
+
+  override drawEllipse(x: number, y: number, width: number, height: number) {
+    if (this._holeMode || !(this.geometry instanceof LeanGeometry)) return super.drawEllipse(x, y, width, height);
+    return this.drawShape(this.geometry.ellipseSnapshot(x, y, width, height));
+  }
+
+  override drawRect(x: number, y: number, width: number, height: number) {
+    if (this._holeMode || !(this.geometry instanceof LeanGeometry)) return super.drawRect(x, y, width, height);
+    return this.drawShape(this.geometry.rectangleSnapshot(x, y, width, height));
+  }
+
+  override drawRoundedRect(x: number, y: number, width: number, height: number, radius = 20) {
+    if (this._holeMode || !(this.geometry instanceof LeanGeometry)) return super.drawRoundedRect(x, y, width, height, radius);
+    return this.drawShape(this.geometry.roundedRectSnapshot(x, y, width, height, radius));
   }
 
   override drawShape(shape: PIXI.IShape) {
@@ -163,13 +295,56 @@ export class LeanGraphics extends PIXI.Graphics {
     return this;
   }
 
+  override lineStyle(options?: PIXI.ILineStyleOptions | number, color: PIXI.ColorSource = 0, alpha?: number, alignment = 0.5, native = false) {
+    if (typeof options !== "number") return super.lineStyle(options);
+    if (!isRgb(color)) return super.lineStyle(options, color, alpha, alignment, native);
+    if (this.currentPath) this.startPoly();
+    const line = this._lineStyle;
+    line.reset();
+    if (options > 0 && (alpha === undefined || alpha > 0)) {
+      line.visible = true;
+      line.width = options;
+      line.color = color;
+      line.alpha = alpha ?? 1;
+      line.alignment = alignment;
+      line.native = native;
+    }
+    return this;
+  }
+
   override lineTextureStyle(options?: PIXI.ILineStyleOptions) {
     if ((options?.width ?? 0) <= 0 && (options?.color === undefined || isRgb(options.color))) {
       if (this.currentPath) this.startPoly();
       this._lineStyle.reset();
       return this;
     }
+    if (options && isRgb(options.color) && typeof options.width === "number" && typeof options.alpha === "number"
+      && !("texture" in options || "matrix" in options || "cap" in options || "join" in options || "miterLimit" in options || "alignment" in options || "native" in options)) {
+      if (this.currentPath) this.startPoly();
+      const line = this._lineStyle;
+      line.reset();
+      if (options.width > 0 && options.alpha > 0) {
+        line.visible = true;
+        line.width = options.width;
+        line.color = options.color;
+        line.alpha = options.alpha;
+      }
+      return this;
+    }
     return super.lineTextureStyle(options);
+  }
+
+  override beginFill(color: PIXI.ColorSource = 0, alpha?: number) {
+    if (!isRgb(color)) return super.beginFill(color, alpha);
+    if (this.currentPath) this.startPoly();
+    const fill = this._fillStyle;
+    fill.reset();
+    if (alpha === undefined || alpha > 0) {
+      fill.visible = true;
+      fill.color = color;
+      fill.alpha = alpha ?? 1;
+    }
+    return this;
   }
 
   override beginTextureFill(options?: PIXI.IFillStyleOptions) {

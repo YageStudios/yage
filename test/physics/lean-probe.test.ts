@@ -10,7 +10,11 @@ beforeAll(async () => {
 
 describe("lean probe", () => {
   test("a circular fixture leaves its bounding corners clear", () => {
-    const probe = createLeanProbe(state => addFixedShape(state, 0, 0, 10, 10, 0, true))!;
+    const probe = createLeanProbe(state => {
+      addFixedShape(state, 0, 0, 10, 10, 0, true);
+      expect(state.world!.colliders.len()).toBe(1);
+      expect(state.world!.bodies.len()).toBe(0);
+    })!;
     try {
       expect(probe.clear(9, 9, 1)).toBe(true);
       expect(probe.clear(8, 0, 1)).toBe(false);
@@ -72,6 +76,23 @@ describe("lean probe", () => {
       probe.free();
       expect(second).toHaveBeenCalledOnce();
     } finally { shapes.mockRestore(); }
+  });
+
+  test("casts with changing radii release native shapes and reuse a repeated radius", () => {
+    const probe = createLeanProbe(() => {})!;
+    const shapes = vi.spyOn(RAPIER.Ball.prototype, "intoRaw");
+    const frees = [];
+    try {
+      for (let i = 0; i < 64; i++) {
+        const radius = 1.25 + i / 100;
+        expect(probe.cast(0, 0, radius, 1, 0)).toBe(1);
+        frees.push(vi.spyOn(shapes.mock.results[i].value, "free"));
+        probe.cast(1, 0, radius, 1, 0);
+      }
+      expect(shapes).toHaveBeenCalledTimes(64);
+      expect(frees.some(free => free.mock.calls.length)).toBe(true);
+    } finally { probe.free(); shapes.mockRestore(); }
+    for (const free of frees) expect(free).toHaveBeenCalledOnce();
   });
 
   test("frees its Rapier world", () => {

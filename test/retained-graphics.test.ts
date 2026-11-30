@@ -170,3 +170,22 @@ test("circleAt and ellipseAt (their numbers in `shape`) draw what drawCircle, dr
     expect(Array.from(t.colors)).toEqual(Array.from(a.colors));
   }
 });
+
+test("a retained layer releases its own shader even after it draws with a borrowed one", () => {
+  const g = new RetainedGraphics();
+  const renderer = {
+    batch: { flush() {} }, shader: { bind() {} },
+    geometry: { bind() {}, draw() {} }, state: { set() {} },
+  } as unknown as PIXI.Renderer;
+  g.beginFill(0xffffff).drawRect(0, 0, 2, 2).endFill();
+  g._render(renderer);
+  const owned = vi.spyOn(g.shader, "destroy");
+  const borrowed = new PIXI.Shader(g.shader.program, { tint: new Float32Array(4) });
+  const dispose = vi.spyOn(borrowed, "destroy");
+  g.shader = borrowed;
+  g._render(renderer);
+  g.destroy();
+  expect(owned).toHaveBeenCalledOnce();
+  expect(dispose).not.toHaveBeenCalled();
+  borrowed.destroy();
+});

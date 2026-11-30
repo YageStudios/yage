@@ -314,6 +314,14 @@ export const releaseLeanPhysicsState = (state: LeanPhysics): void => {
   state.speedAt = null;
   if (physics) {
     live--;
+    if (!live) {
+      for (const ball of balls.values()) ball.free();
+      balls.clear();
+      for (const shape of rawCores.values()) shape.free();
+      rawCores.clear();
+      cores.length = 0;
+      nextCore = 0;
+    }
     physics.free();
   }
 };
@@ -337,16 +345,17 @@ export const addFixedShape = (state: LeanPhysics, x: number, y: number, hw: numb
     }
     return;
   }
-  const body = physics.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(x, y).setRotation(angle));
+  // A collider without a parent is fixed in world space. The terrain never moves.
   const collider = round ? RAPIER.ColliderDesc.ball(hw) : RAPIER.ColliderDesc.cuboid(hw, hh);
-  physics.createCollider(collider.setCollisionGroups(FIXED_GROUPS).setFriction(0), body);
+  physics.createCollider(collider.setTranslation(x, y).setRotation(angle).setCollisionGroups(FIXED_GROUPS).setFriction(0));
   state.fixed++;
 };
 
 // -------------------------------------------------------------------------------------------
 // Casting
 
-/** Raw balls by radius (castBall's shapes; a few radii). */
+/** Casts share native shapes across worlds. Continuously varying radii must not grow the WASM heap. */
+const MAX_CAST_RADII = 16;
 const balls = new Map<number, any>();
 /**
  * The raw query arguments inWall and castBall hand Rapier, made once: World.intersectionWithShape and
@@ -372,7 +381,15 @@ export const castBall = (physics: RAPIER.World, x: number, y: number, radius: nu
   // World.castShape's query through reused raw arguments (it makes and registers three raw vectors, a raw
   // ball and a predicate closure a cast, and a hit's witnesses and normals); only a hit's raw answer is made.
   let ball = balls.get(radius);
-  if (!ball) balls.set(radius, (ball = (new RAPIER.Ball(radius) as any).intoRaw()));
+  if (!ball) {
+    if (balls.size === MAX_CAST_RADII) {
+      const oldest = balls.keys().next().value!;
+      balls.get(oldest).free();
+      balls.delete(oldest);
+    }
+    ball = (new RAPIER.Ball(radius) as any).intoRaw();
+    balls.set(radius, ball);
+  }
   queryAt ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
   queryTurn ??= RAPIER.RotationOps.intoRaw(0);
   queryWay ??= RAPIER.VectorOps.intoRaw({ x: 0, y: 0 });
@@ -548,6 +565,8 @@ const RINGS = 16;
 /** Overlap a body's step resolves on its own (a share of its size): only deeper counts as inside a wall. */
 const SHALLOW = 0.01;
 /** The cores made so far, by size (radius, or half extents for a box with no radius): a few sizes, scanned. */
+const MAX_BODY_CORES = 32;
+let nextCore = 0;
 const cores: { radius: number; hw: number; hh: number; core: RAPIER.Shape }[] = [];
 
 /** The body's shape less the shallow overlap: touching a wall, or just into it, is not inside it. */
@@ -562,7 +581,15 @@ const coreOf = (shape: any, eid: number): RAPIER.Shape => {
   }
   const keep = 1 - SHALLOW;
   const core = ball ? new RAPIER.Ball(radius * keep) : new RAPIER.Cuboid(Math.max(hw, 1e-3) * keep, Math.max(hh, 1e-3) * keep);
-  cores.push({ radius: ball ? radius : 0, hw, hh, core });
+  const entry = { radius: ball ? radius : 0, hw, hh, core };
+  if (cores.length < MAX_BODY_CORES) cores.push(entry);
+  else {
+    const expired = cores[nextCore].core;
+    rawCores.get(expired)?.free();
+    rawCores.delete(expired);
+    cores[nextCore] = entry;
+    nextCore = (nextCore + 1) % MAX_BODY_CORES;
+  }
   return core;
 };
 

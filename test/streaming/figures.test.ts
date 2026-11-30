@@ -21,7 +21,11 @@ it("creates an independent pawn layer with shared style and scene depth attachme
   expect(figure.count).toBe(2);
   scene.push(createSnapshot(2, -1, 3, 1), 0);
   expect(scene.view(2, -1).layer?.count).toBe(1);
+  const releases = figure.companions().map(mesh => vi.spyOn(mesh.shader, "destroy"));
+  const neighbor = vi.spyOn(scene.view(2, -1).layer!.shader, "destroy");
   figure.destroy();
+  for (const release of releases) expect(release).toHaveBeenCalledOnce();
+  expect(neighbor).not.toHaveBeenCalled();
   expect(scene.view(2, -1).layer?.count).toBe(1);
   scene.destroy();
 });

@@ -1,6 +1,6 @@
 import * as PIXI from "pixi.js";
 
-type Row = { values: Float64Array; fill: PIXI.Texture; line: PIXI.Texture; cap: PIXI.LINE_CAP; join: PIXI.LINE_JOIN };
+type Row = { values: Float64Array; length: number; fill: PIXI.Texture; line: PIXI.Texture; cap: PIXI.LINE_CAP; join: PIXI.LINE_JOIN };
 
 /** Exact command comparison for an explicitly bracketed redraw. It retains no caller shapes or
  * matrices: those are often mutated in place. Oversized drawings simply rebuild as usual. */
@@ -54,9 +54,13 @@ export class GraphicsRedraw {
       key[n++] = base.width; key[n++] = base.height; key[n++] = base.uid;
     }
     let row = this.rows[at];
-    if (!row || row.values.length !== n) {
-      row = { values: new Float64Array(n), fill: fill.texture, line: line.texture, cap: line.cap, join: line.join };
+    if (!row || row.values.length < n) {
+      row = { values: new Float64Array(n), length: n, fill: fill.texture, line: line.texture, cap: line.cap, join: line.join };
       this.rows[at] = row; this.changed = true;
+    }
+    if (row.length !== n) {
+      row.length = n;
+      this.changed = true;
     }
     if (row.fill !== fill.texture || row.line !== line.texture || row.cap !== line.cap || row.join !== line.join) this.changed = true;
     row.fill = fill.texture; row.line = line.texture; row.cap = line.cap; row.join = line.join;

@@ -1,7 +1,7 @@
 import * as PIXI from "pixi.js";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FramePrint } from "yage/streaming/frame-print";
-import { printObject, sendsAhead } from "yage/streaming/shadow-pass";
+import { printObject, sendsAhead, ShadowPass } from "yage/streaming/shadow-pass";
 vi.unmock("pixi.js");
 
 beforeAll(() => {
@@ -58,4 +58,14 @@ describe("printObject", () => {
     sent++;
     expect(frames(print, mesh, 2)).toEqual([false, true]);
   });
+});
+
+it("destroying a shadow pass releases all five private shaders", () => {
+  const pass = new ShadowPass();
+  const dispose = vi.spyOn(PIXI.Shader.prototype, "destroy");
+  try {
+    pass.destroy({ children: true });
+    expect(new Set(dispose.mock.instances).size).toBe(5);
+    expect(dispose).toHaveBeenCalledTimes(5);
+  } finally { dispose.mockRestore(); }
 });

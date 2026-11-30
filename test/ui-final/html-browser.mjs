@@ -25,6 +25,28 @@ const cleanup = () => { while (cleanups.length)
 const root = (ui, id = "island") => ui.element(id).shadowRoot;
 const afterMutations = async () => { await Promise.resolve(); await Promise.resolve(); };
 const Counter = defineHTMLComponent({ name: "test/counter", template: '<span id="value"></span><input id="edit" aria-label="Native edit"><button id="add" type="button">Add</button>', setup(ctx) { ctx.bind(() => ctx.state.get().count, value => ctx.query("#value").textContent = String(value)); ctx.listen(ctx.query("#add"), "click", () => ctx.emit("add", ctx.state.peek().count)); } });
+test("HTML input events share one guard per shadow root and release it on disposal", () => {
+    const ui = fixture(), guards = new Map(), removed = new Set();
+    const add = EventTarget.prototype.addEventListener, remove = EventTarget.prototype.removeEventListener;
+    EventTarget.prototype.addEventListener = function(type, handler, options) {
+        if (this instanceof ShadowRoot && options === true) guards.set(type, handler);
+        return add.call(this, type, handler, options);
+    };
+    EventTarget.prototype.removeEventListener = function(type, handler, options) {
+        if (this instanceof ShadowRoot && options === true && guards.get(type) === handler) removed.add(type);
+        return remove.call(this, type, handler, options);
+    };
+    try {
+        ui.mount(Counter({id: "guarded", state: {count: 1}}));
+        assert(guards.has("click") && guards.has("keydown") && guards.has("uif-activate"));
+        equal(new Set(guards.values()).size, 1);
+        ui.dispose();
+        equal(removed.size, guards.size);
+    } finally {
+        EventTarget.prototype.addEventListener = add;
+        EventTarget.prototype.removeEventListener = remove;
+    }
+});
 test("HTML: state changes retain template, native input, caret and independent instances", () => {
     const ui = fixture(), a = signal({ count: 1 }), b = signal({ count: 7 });
     ui.mount(Panel({}, Counter({ id: "one", state: a }), Counter({ id: "two", state: b })));

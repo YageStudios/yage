@@ -1021,12 +1021,11 @@ export class ShadowPass extends PIXI.Container {
     this.acrossBuffer.destroy(true);
     this.coarseBuffer.destroy(true);
     this.coarserBuffer.destroy(true);
-    this.quad.destroy();
-    this.coarse.destroy();
-    this.coarser.destroy();
-
-    this.blur.destroy();
-    this.lay.destroy();
+    for (const mesh of [this.quad, this.coarse, this.coarser, this.blur, this.lay]) {
+      const shader = mesh.shader;
+      mesh.destroy();
+      shader.destroy();
+    }
   }
 }
 

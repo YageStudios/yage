@@ -249,6 +249,12 @@ describe("live desync detection", () => {
 });
 
 describe("adaptive input delay", () => {
+  beforeEach(() => {
+    // RTT assertions exercise exact frame boundaries, so sending and receiving share a clock.
+    vi.spyOn(Date, "now").mockReturnValue(10_000);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
   it("derives the frame offset from one-way latency plus one frame of headroom", () => {
     // ceil(rtt / 2 / 16.667) + 1, clamped to [2, 12]
     expect(frameOffsetForRtt(3)).toBe(2); // LAN: not stuck at the default 8

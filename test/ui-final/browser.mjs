@@ -23,6 +23,43 @@ test("game stylesheets win over the layered UI Final defaults", () => {
   const button = getComputedStyle(node(ui, "b")); equal(button.paddingTop, "0px", "button padding"); equal(button.borderTopLeftRadius, "0px", "button radius");
   equal(getComputedStyle(node(ui, "t")).whiteSpace, "normal", "text white-space"); equal(getComputedStyle(node(ui, "h")).display, "none", "hidden stays hidden");
 });
+test("display-only elements do not register activation or input binding handlers", () => {
+  const ui = fixture();
+  const original = EventTarget.prototype.addEventListener;
+  let registered = 0;
+  EventTarget.prototype.addEventListener = function(type, ...args) {
+    if (["uif-activate", "input", "change"].includes(type)) registered++;
+    return original.call(this, type, ...args);
+  };
+  try {
+    ui.mount(h("column", {}, ...Array.from({ length: 100 }, () => h("text", { text: "row" }))));
+    equal(registered, 0);
+  } finally { EventTarget.prototype.addEventListener = original; }
+});
+test("composition uses the same listener for start and end on each mounted element", () => {
+  const ui = fixture(), listeners = new Set();
+  const add = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function(type, listener, ...options) {
+    if (type === "compositionstart" || type === "compositionend") listeners.add(listener);
+    return add.call(this, type, listener, ...options);
+  };
+  try {
+    ui.mount(h("column", {}, ...Array.from({ length: 100 }, () => h("text", { text: "row" }))));
+    equal(listeners.size, 101);
+  } finally { EventTarget.prototype.addEventListener = add; }
+});
+test("adding and replacing bindings on retained controls uses the current signal", () => {
+  const ui = fixture(), first = signal("one"), next = signal("two"), checked = signal(false);
+  const form = props => h("column", {}, h("input", { id: "field", ...props }), h("toggle", { id: "check", bindChecked: checked }));
+  ui.mount(form({}));
+  const input = node(ui, "field");
+  ui.update(form({ bindValue: first }));
+  input.value = "before"; input.dispatchEvent(new Event("input"));
+  ui.update(form({ bindValue: next }));
+  input.value = "after"; input.dispatchEvent(new Event("input"));
+  equal(first.peek(), "before"); equal(next.peek(), "after");
+  node(ui, "check").click(); equal(checked.peek(), true);
+});
 test("retained property updates do not reconstruct unrelated nodes", () => {
   const ui = fixture(), score = signal(1), gold = signal(5);
   ui.mount(h("row", {}, h("text", { id: "score", text: score }), h("text", { id: "gold", text: gold })));
@@ -267,6 +304,19 @@ test("simulated IME composition is not overwritten by external model updates", a
   input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true })); equal(value.peek(), "initial");
   value.set("external"); ui.flush(); equal(input.value, "に"); input.value = "日本";
   input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); await Promise.resolve(); ui.flush(); equal(value.peek(), "日本"); equal(input.value, "日本");
+});
+test("finishing composition schedules reconciliation only for the value being edited", () => {
+  const ui = fixture(), value = signal("start");
+  ui.mount(h("column", {}, h("row", {}, h("input", { id: "editor", bindValue: value }))));
+  const editor = node(ui, "editor");
+  editor.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  const enqueue = window.queueMicrotask;
+  let queued = 0;
+  window.queueMicrotask = callback => { queued++; enqueue.call(window, callback); };
+  try {
+    editor.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    equal(queued, 1);
+  } finally { window.queueMicrotask = enqueue; }
 });
 test("ordinary bound input preserves caret on unrelated state changes", () => {
   const ui = fixture(), value = signal("hello"), other = signal(1);

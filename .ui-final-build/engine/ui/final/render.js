@@ -240,6 +240,8 @@ class ElementBlock {
         this.currentId = "";
         this.registered = false;
         this.composing = false;
+        this.listensForValue = false;
+        this.listensForChecked = false;
         this.scope = new Scope(owner);
         if (!tags[spec.type])
             throw new Error(`UIF_NODE: unsupported type ${spec.type}`);
@@ -259,6 +261,8 @@ class ElementBlock {
         parent.insertBefore(this.first, before);
         ctx.stats.created++;
         this.scope.add(() => {
+            this.first.removeEventListener("compositionstart", this);
+            this.first.removeEventListener("compositionend", this);
             this.releaseFocus?.();
             if (this.currentId)
                 ctx.ids.delete(this.currentId);
@@ -266,28 +270,12 @@ class ElementBlock {
             ctx.stats.disposed++;
         });
         this.scope.add(() => this.currentRef?.(null));
-        this.listen("compositionstart", () => { this.composing = true; this.first.dataset.uifComposing = "true"; });
-        this.listen("compositionend", () => {
-            this.composing = false;
-            delete this.first.dataset.uifComposing;
-            this.boundValue?.set(this.first.value);
-            // Browser compositionend/final input ordering differs. Read the latest model after both events.
-            queueMicrotask(() => {
-                if (this.scope.disposed || this.composing)
+        this.first.addEventListener("compositionstart", this);
+        this.first.addEventListener("compositionend", this);
+        if (spec.type === "toggle" || spec.type === "input" || spec.type === "textarea") {
+            this.listen("uif-activate", event => {
+                if (!this.ctx.focus.allows(this.first, event.detail?.player ?? 0))
                     return;
-                const value = this.boundValue ?? this.spec.props.value;
-                if (value !== undefined)
-                    this.setProperty("value", untrack(() => read(value)));
-            });
-        });
-        this.listen("input", () => {
-            if (!this.composing)
-                this.boundValue?.set(this.first.value);
-        });
-        this.listen("change", () => this.boundChecked?.set(this.first.checked));
-        // Semantic buttons, toggles and sliders respond to controller accept through the same native click path.
-        this.listen("uif-activate", event => {
-            if ((spec.type === "toggle" || spec.type === "input" || spec.type === "textarea") && this.ctx.focus.allows(this.first, event.detail?.player ?? 0)) {
                 if (spec.type === "toggle") {
                     const input = this.first;
                     input.checked = !input.checked;
@@ -296,8 +284,8 @@ class ElementBlock {
                 }
                 else
                     this.first.focus();
-            }
-        });
+            });
+        }
         try {
             this.applyProps();
             this.updateChildren();
@@ -306,6 +294,26 @@ class ElementBlock {
             this.scope.dispose();
             throw error;
         }
+    }
+    handleEvent(event) {
+        if (event.type === "compositionstart") {
+            this.composing = true;
+            this.first.dataset.uifComposing = "true";
+            return;
+        }
+        this.composing = false;
+        delete this.first.dataset.uifComposing;
+        this.boundValue?.set(this.first.value);
+        if (!this.boundValue && this.spec.props.value === undefined)
+            return;
+        // The final input may arrive after compositionend. Reconcile with the latest model.
+        queueMicrotask(() => {
+            if (this.scope.disposed || this.composing)
+                return;
+            const value = this.boundValue ?? this.spec.props.value;
+            if (value !== undefined)
+                this.setProperty("value", untrack(() => read(value)));
+        });
     }
     listen(type, listener) {
         this.first.addEventListener(type, listener);
@@ -416,6 +424,19 @@ class ElementBlock {
                 this.ctx.focus.focus(this.currentId); });
         this.boundValue = props.bindValue;
         this.boundChecked = props.bindChecked;
+        const addValueListener = !this.listensForValue && (this.boundValue || this.spec.type === "input" || this.spec.type === "textarea" || this.spec.type === "slider");
+        const addCheckedListener = !this.listensForChecked && (this.boundChecked || this.spec.type === "toggle");
+        if (addValueListener) {
+            this.listensForValue = true;
+            this.listen("input", () => {
+                if (!this.composing)
+                    this.boundValue?.set(this.first.value);
+            });
+        }
+        if (addCheckedListener) {
+            this.listensForChecked = true;
+            this.listen("change", () => this.boundChecked?.set(this.first.checked));
+        }
         const retained = new Set();
         if (props.players !== undefined) {
             retained.add("players");
@@ -468,7 +489,7 @@ class ElementBlock {
                 binding.clear();
                 this.bindings.delete(key);
             }
-        if (props.on !== this.previousOn || props.onCapture !== this.previousCapture) {
+        if (props.on !== this.previousOn || props.onCapture !== this.previousCapture || (this.eventScope && (addValueListener || addCheckedListener))) {
             this.eventScope?.dispose();
             this.eventScope = new Scope(this.scope);
             this.previousOn = props.on;

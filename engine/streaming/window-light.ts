@@ -148,10 +148,14 @@ const lights = new Set<{ lit(): boolean; drawLit(renderer: PIXI.Renderer): void 
 export class WindowLightMesh extends PIXI.Mesh<PIXI.Shader> {
   constructor(geometry: PIXI.Geometry) {
     program ??= PIXI.Program.from(vertex, fragment, "window-light");
-    super(geometry, new PIXI.Shader(program, { uAlpha: 1 }));
+    const shader = new PIXI.Shader(program, { uAlpha: 1 });
+    super(geometry, shader);
     this.blendMode = PIXI.BLEND_MODES.ADD;
     lights.add(this);
-    this.on("destroyed", () => lights.delete(this));
+    this.on("destroyed", () => {
+      lights.delete(this);
+      shader.destroy();
+    });
   }
 
   /** Not drawn into the scene: `LightPass` adds it into the light buffer. */
@@ -253,10 +257,14 @@ let lampProgram: PIXI.Program | null = null;
 export class LampLightMesh extends PIXI.Mesh<PIXI.Shader> {
   constructor(geometry: PIXI.Geometry, readonly level: { value: number } = { value: 1 }) {
     lampProgram ??= PIXI.Program.from(lampVertex, lampFragment, "lamp-light");
-    super(geometry, new PIXI.Shader(lampProgram, { uAlpha: 1 }));
+    const shader = new PIXI.Shader(lampProgram, { uAlpha: 1 });
+    super(geometry, shader);
     this.blendMode = PIXI.BLEND_MODES.ADD;
     lights.add(this);
-    this.on("destroyed", () => lights.delete(this));
+    this.on("destroyed", () => {
+      lights.delete(this);
+      shader.destroy();
+    });
   }
 
   /** Not drawn into the scene: `LightPass` adds it into the light buffer. */
@@ -346,6 +354,12 @@ class LightBatch {
     geometry.addIndex(new Uint32Array(0));
     this.mesh = new PIXI.Mesh(geometry, new PIXI.Shader(program));
     this.mesh.blendMode = PIXI.BLEND_MODES.ADD;
+  }
+
+  destroy() {
+    const shader = this.mesh.shader;
+    this.mesh.destroy();
+    shader.destroy();
   }
 
   /** Whether this light can go in the batch (its attributes packed floats, its index plain). */
@@ -471,6 +485,15 @@ export class LightPass extends PIXI.Container {
   private readonly camera = new FramePrint();
   /** Frames the buffer was drawn and kept. */
   readonly drawn = { drawn: 0, kept: 0 };
+
+  override destroy(options?: PIXI.IDestroyOptions | boolean) {
+    if (drewLast === this) drewLast = null;
+    this.windows?.destroy();
+    this.lamps?.destroy();
+    this.windows = this.lamps = null;
+    this.alone.length = 0;
+    super.destroy(options);
+  }
 
   render(renderer: PIXI.Renderer) {
     const { width, height } = renderer.screen;

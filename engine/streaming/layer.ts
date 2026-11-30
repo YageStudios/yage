@@ -1351,6 +1351,9 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     this.extent = extent;
     this.pair = new SnapshotPair(expectedInterval, tickInterval);
     for (const mesh of this.companions()) {
+      // Companions share a program but own their uniforms, and may retire through different parents.
+      const shader = mesh.shader;
+      mesh.once("destroyed", () => shader.destroy());
       mesh.eventMode = "none";
       mesh.visible = false;
       if (mesh === this) continue;
