@@ -630,28 +630,33 @@ export class ChunkHost {
       clock[DUE] = Math.max(clock[DUE], performance.now());
       this.timer = setTimeout(loop, Math.max(0, clock[DUE] - performance.now()));
     };
-    // Lockstep above ×16 (a skip behind a loading screen, none a player picks): a timer fires no more
-    // than every few ms, so the due ticks run back to back for a few ms a callback. Held by a peer, it
-    // keeps polling: the peer publishes each Done at once under a fast clock (tick), µs away, where a
-    // parked loop would wait for the ring's doorbell. Only the limit parks it.
+    // Run due ticks in a batch. A blocked host yields so a message-port peer can deliver Done.
     const fast = () => {
       const interval = clock[INTERVAL];
       let now = performance.now();
       const until = now + LOCKSTEP_SLICE_MS;
-      while (now < until && clock[DUE] <= now && this.tickCount < this.limit && clock[SPEED] === this.speed) {
-        if (this.tick()) clock[DUE] += interval;
+      let polls = 0;
+      while (now < until && clock[DUE] <= now && clock[SPEED] === this.speed) {
+        if (!this.tick()) {
+          // A ring peer can publish Done while this callback runs. Bound idle polls even if it stalls.
+          if (this.tickCount < this.limit && polls++ < 64 && this.peerLinks[0]?.poll) {
+            now = performance.now();
+            continue;
+          }
+          clock[DUE] = now + interval;
+          this.parked = wake;
+          this.timer = setTimeout(loop, this.tickCount >= this.limit ? 50 : 4);
+          return;
+        }
+        polls = 0;
+        clock[DUE] += interval;
         now = performance.now();
-      }
-      if (this.tickCount >= this.limit) {
-        clock[DUE] = now + interval;
-        this.parked = wake;
-        this.timer = setTimeout(loop, 50);
-        return;
       }
       if (clock[DUE] < now - interval) clock[DUE] = now;
       this.timer = setTimeout(loop, Math.max(0, clock[DUE] - now));
     };
     const loop = () => {
+      this.parked = null;
       if (this.speed !== clock[SPEED]) {
         // A new speed starts from now: no burst of catch-up ticks, no skipped ones.
         clock[SPEED] = this.speed;
@@ -698,6 +703,7 @@ export class ChunkHost {
   }
 
   stop() {
+    this.parked = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.draining !== null) clearTimeout(this.draining);
