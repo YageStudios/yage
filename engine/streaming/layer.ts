@@ -2072,8 +2072,8 @@ export class ChunkScene {
     const under = [this.lightPass, this.farUnderRoot, this.groundRoot, this.decalRoot, this.farOverRoot, this.staticRoot];
     // The pictures over every static part (an instance shown as it is under one is drawn there by it too), under the people;
     // the sun's shadows over all of it.
-    if (options.roofDepth) this.root.addChild(...under, this.overRoot, this.statics.occluders, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.statics.seeThrough, this.castRoot);
-    else this.root.addChild(...under, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.overRoot, this.castRoot);
+    if (options.roofDepth) this.root.addChild(...under, this.overRoot, this.statics.occluders, this.statics.aboveRoot, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.statics.seeThrough, this.castRoot);
+    else this.root.addChild(...under, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.overRoot, this.statics.aboveRoot, this.castRoot);
     // Named for render diagnostics (PixiViewport's subtree report prefers pixi labels): the panel's
     // package-prebundle mangles class names, so unlabeled layers show up as `_Container2#0` etc.
     // yage's pixi typings predate display-object labels, so set them structurally.
@@ -2091,6 +2091,7 @@ export class ChunkScene {
     nameLayer(this.castRoot, "cast");
     if (this.far) nameLayer(this.far.root, "far-bake");
     nameLayer(this.statics.occluders, "occluders");
+    nameLayer(this.statics.aboveRoot, "above");
     nameLayer(this.statics.seeThrough, "see-through");
   }
 

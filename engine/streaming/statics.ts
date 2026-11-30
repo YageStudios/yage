@@ -75,6 +75,12 @@ export type StaticParts = {
   heights?: PIXI.DisplayObject;
   /** The tops it shows on screen (roofs, where its `over` draws them), each filled with `heightColor(height, rise)`: what the shadow pass shades. */
   tops?: PIXI.DisplayObject;
+  /**
+   * Drawn over every instance's over part (and under the people), in its own frame: what must stay in
+   * sight whoever stands in front (a doorway its walls hide, drawn as a ghost over the roof). Shown and
+   * hidden with the over part.
+   */
+  above?: PIXI.DisplayObject;
 };
 
 export type StaticSpec = {
@@ -119,6 +125,8 @@ export type StaticInstance = {
   /** Its heights and tops (`StaticParts`), in the scene's shadow pass. */
   readonly heights: PIXI.Container;
   readonly tops: PIXI.Container;
+  /** Its above part (`StaticParts`), in `StaticSet.aboveRoot`; null without one. */
+  readonly above: PIXI.Container | null;
   /** The over part's depth occluder (depth-sorted roofs only). */
   readonly occluder: PIXI.Mesh<PIXI.Shader> | null;
   readonly bounds: Rect;
@@ -1051,6 +1059,8 @@ export class StaticSet {
   private tint = 0xffffff;
   /** The over parts' depth occluders, placed as their instances are; drawn after the over parts, before the sprites. */
   readonly occluders = new PIXI.Container();
+  /** The instances' above parts, drawn over every over part (and its occluder), before the sprites. */
+  readonly aboveRoot = new PIXI.Container();
   /** The see-through (faded) over parts, drawn after the sprites (depth-sorted roofs only; see the module notes). */
   readonly seeThrough = new SeeThrough();
 
@@ -1145,6 +1155,15 @@ export class StaticSet {
     if (parts.over) item.over.addChild(parts.over);
     if (parts.heights) item.heights.addChild(parts.heights);
     if (parts.tops) item.tops.addChild(parts.tops);
+    if (parts.above) {
+      const above = new PIXI.Container();
+      place(above, item.spec);
+      above.addChild(parts.above);
+      tintTree(above, this.tint);
+      above.visible = item.over.visible;
+      this.aboveRoot.addChild(above);
+      (item as { above: PIXI.Container | null }).above = above;
+    }
     tintTree(item.under, this.tint);
     tintTree(item.over, this.tint);
     if (this.occlude && parts.over) {
@@ -1191,7 +1210,7 @@ export class StaticSet {
           this.overRoot.sortableChildren = true;
           if (this.shadow) this.shadow.tops.sortableChildren = true;
         }
-        item = { spec, under, over, heights, tops, occluder: null, bounds: boundsOf(spec), holders: new Set(), looked: 0 } as Looked;
+        item = { spec, under, over, heights, tops, above: null, occluder: null, bounds: boundsOf(spec), holders: new Set(), looked: 0 } as Looked;
         this.items.set(spec.id, item);
         this.index(item, true);
         this.fresh[this.freshCount++] = item as Looked;
@@ -1313,6 +1332,7 @@ export class StaticSet {
     item.under.destroy({ children: true });
     this.seeThrough.drop(item);
     item.over.destroy({ children: true });
+    item.above?.destroy({ children: true });
     if (item.occluder) {
       this.shadow?.occluders.delete(item.occluder);
       item.occluder.destroy();
@@ -1541,6 +1561,7 @@ export class StaticSet {
   /** Hides an instance the view has left, as a cull that looked at it would. */
   private hide(item: StaticInstance) {
     item.under.visible = item.over.visible = item.heights.visible = item.tops.visible = false;
+    if (item.above) item.above.visible = false;
     if (item.occluder) {
       item.occluder.visible = false;
       this.seeThrough.set(item, false);
@@ -1602,6 +1623,7 @@ export class StaticSet {
       const shown = visible && !this.far?.covers(item);
       item.under.visible = shown;
       item.over.visible = shown && item.over.children.length > 0;
+      if (item.above) item.above.visible = item.over.visible;
       item.heights.visible = item.heights.children.length > 0 && b.maxX + CAST_REACH >= view.minX && b.minX - CAST_REACH <= view.maxX && b.maxY + CAST_REACH >= view.minY && b.minY - CAST_REACH <= view.maxY;
       item.tops.visible = visible && item.tops.children.length > 0;
       // A faded, edge-cutout, or driving-masked roof shows what stands behind it through the see-through pass.
@@ -1697,6 +1719,7 @@ export class StaticSet {
       if (!shown) continue;
       item.under.visible = true;
       item.over.visible = item.over.children.length > 0;
+      if (item.above) item.above.visible = item.over.visible;
       if (item.occluder) {
         const faded = item.over.visible && (item.over.alpha <= 0.6 || this.seeThrough.hasMask(item));
         item.occluder.visible = item.over.visible && !faded;
@@ -1714,6 +1737,7 @@ export class StaticSet {
     for (const item of this.items.values()) {
       tintTree(item.under, rgb);
       tintTree(item.over, rgb);
+      if (item.above) tintTree(item.above, rgb);
     }
   }
 
@@ -1723,6 +1747,7 @@ export class StaticSet {
       this.seeThrough.drop(item);
       item.under.destroy({ children: true });
       item.over.destroy({ children: true });
+      item.above?.destroy({ children: true });
       item.occluder?.destroy();
       item.heights.destroy({ children: true });
       item.tops.destroy({ children: true });

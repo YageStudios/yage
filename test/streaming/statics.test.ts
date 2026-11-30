@@ -165,7 +165,8 @@ describe("ChunkScene static instances", () => {
     expect(roots.indexOf(scene.groundRoot)).toBeLessThan(roots.indexOf(scene.decalRoot));
     expect(roots.indexOf(scene.decalRoot)).toBeLessThan(roots.indexOf(scene.staticRoot));
     expect(roots.indexOf(scene.staticRoot)).toBeLessThan(roots.indexOf(scene.shadowRoot));
-    expect(roots.indexOf(scene.overRoot)).toBe(roots.length - 2);
+    expect(roots.indexOf(scene.overRoot)).toBe(roots.length - 3);
+    expect(roots.indexOf(scene.statics.aboveRoot)).toBe(roots.length - 2);
     expect(roots.indexOf(scene.castRoot)).toBe(roots.length - 1);
     const road = new PIXI.Sprite(PIXI.Texture.EMPTY);
     scene.setDecals(2, -1, [road]);

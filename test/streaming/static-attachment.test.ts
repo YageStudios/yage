@@ -105,4 +105,37 @@ describe("lazy static attachment", () => {
       expect(after.occluder?.visible).toBe(true);
     } finally { scene.destroy(); }
   });
+
+  it("draws an instance's above part over every over part, shown, tinted and released with it", () => {
+    const scene = new ChunkScene({ chunkSize: 100, style, buildStatics: "seen" });
+    const marks: PIXI.Sprite[] = [];
+    const withAbove = (id: number, x: number): StaticSpec => ({
+      ...spec(id, x, []),
+      build: () => {
+        const above = new PIXI.Sprite(PIXI.Texture.EMPTY);
+        marks.push(above);
+        return { under: new PIXI.Sprite(PIXI.Texture.EMPTY), over: new PIXI.Sprite(PIXI.Texture.EMPTY), above };
+      },
+    });
+    try {
+      scene.setStatics(0, 0, [withAbove(0, 0), spec(1, 100, [])]);
+      scene.statics.setTint(0x808080);
+      scene.update(all);
+      const item = scene.statics.items.get(0)!, plain = scene.statics.items.get(1)!;
+      expect(plain.above).toBeNull();
+      expect(item.above!.parent).toBe(scene.statics.aboveRoot);
+      expect(item.above!.children).toEqual([marks[0]]);
+      expect(marks[0].tint).toBe(0x808080);
+      expect([item.above!.x, item.above!.y]).toEqual([item.over.x, item.over.y]);
+      // Over every over part: its layer comes after the over root's.
+      const layers = scene.overRoot.parent!.children;
+      expect(layers.indexOf(scene.statics.aboveRoot)).toBeGreaterThan(layers.indexOf(scene.overRoot));
+      expect(item.above!.visible).toBe(item.over.visible);
+      scene.update({ minX: 5000, minY: 5000, maxX: 5100, maxY: 5100 });
+      expect(item.above!.visible).toBe(item.over.visible);
+      const above = item.above!;
+      scene.setStatics(0, 0, []);
+      expect(above.destroyed).toBe(true);
+    } finally { scene.destroy(); }
+  });
 });
