@@ -37,6 +37,8 @@ export interface ChunkTransport {
    * it every frame is read then and posted nothing; one that doesn't is woken by a message event.
    */
   poll?(): void;
+  /** Publishes what this task has sent so far now, not at the task's end (a host stepping several ticks in one task). */
+  flush?(): void;
   close?(): void;
   /** A network transport's sending so far (`backpressure`). */
   stats?(): TransportStats;
@@ -558,6 +560,11 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
       }
     },
     ...(ringing ? { sendFrom: ringSend } : batching ? { sendFrom: append } : null),
+    flush() {
+      if (ringing) {
+        if (outHead) flushRing();
+      } else flush();
+    },
     poll() {
       if (!inHead) return;
       polls = (polls + 1) & 0x3fffffff;

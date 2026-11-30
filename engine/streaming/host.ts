@@ -456,6 +456,11 @@ export const snapshotSlots = (world: World) => {
   return top + 1;
 };
 
+/** Longest run of back-to-back due ticks a fast lockstep host steps in one timer callback (ms). */
+const LOCKSTEP_SLICE_MS = 8;
+/** Clock speeds above this (none a player picks: a skip, e.g. a taxi fare's) step lockstep ticks back to back. */
+const FAST_SPEED = 16;
+
 export class ChunkHost {
   readonly chunks = new Map<number, Chunk>();
   private readonly connections: Connection[] = [];
@@ -625,6 +630,27 @@ export class ChunkHost {
       clock[DUE] = Math.max(clock[DUE], performance.now());
       this.timer = setTimeout(loop, Math.max(0, clock[DUE] - performance.now()));
     };
+    // Lockstep above ×16 (a skip behind a loading screen, none a player picks): a timer fires no more
+    // than every few ms, so the due ticks run back to back for a few ms a callback. Held by a peer, it
+    // keeps polling: the peer publishes each Done at once under a fast clock (tick), µs away, where a
+    // parked loop would wait for the ring's doorbell. Only the limit parks it.
+    const fast = () => {
+      const interval = clock[INTERVAL];
+      let now = performance.now();
+      const until = now + LOCKSTEP_SLICE_MS;
+      while (now < until && clock[DUE] <= now && this.tickCount < this.limit && clock[SPEED] === this.speed) {
+        if (this.tick()) clock[DUE] += interval;
+        now = performance.now();
+      }
+      if (this.tickCount >= this.limit) {
+        clock[DUE] = now + interval;
+        this.parked = wake;
+        this.timer = setTimeout(loop, 50);
+        return;
+      }
+      if (clock[DUE] < now - interval) clock[DUE] = now;
+      this.timer = setTimeout(loop, Math.max(0, clock[DUE] - now));
+    };
     const loop = () => {
       if (this.speed !== clock[SPEED]) {
         // A new speed starts from now: no burst of catch-up ticks, no skipped ones.
@@ -637,6 +663,10 @@ export class ChunkHost {
         return;
       }
       clock[INTERVAL] = 1000 / (this.module.tickRate * clock[SPEED]);
+      if (this.lead > 0 && clock[SPEED] > FAST_SPEED) {
+        fast();
+        return;
+      }
       if (!this.tick()) {
         // Held by the campaign clock: wait for the slow host instead of skipping ahead.
         clock[DUE] = performance.now() + clock[INTERVAL];
@@ -1299,6 +1329,8 @@ export class ChunkHost {
       // Written once, then copied into each link's batch (sendBytes).
       const done = encodeDoneInto(this.postWriter.reset(), tick);
       for (let i = 0; i < this.peerLinks.length; i++) sendBytes(this.peerLinks[i], done.written, done.offset);
+      // A fast clock steps several ticks a task (start): the peers see this one now, not at the task's end.
+      if (this.speed > FAST_SPEED) for (let i = 0; i < this.peerLinks.length; i++) this.peerLinks[i].flush?.();
       this.running = -1;
     }
     if (profiler.takeInto(this.profileWriter.reset())) this.broadcastWritten(this.profileWriter);

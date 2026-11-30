@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { ChunkHost } from "yage/streaming/host";
-import { decodeMessage, encodeSpeed, Op } from "yage/streaming/protocol";
+import { decodeMessage, encodeLimit, encodeLockstep, encodeSpeed, Op } from "yage/streaming/protocol";
 import { memoryTransportPair } from "yage/streaming/transport";
 import { testModule } from "./fixture";
 
@@ -33,6 +33,24 @@ describe("host clock speed", () => {
     const fast = host.tickCount - paused;
     expect(fast).toBeGreaterThanOrEqual(38);
     expect(fast).toBeLessThanOrEqual(42);
+    host.stop();
+  });
+
+  test("in lockstep a fast clock (above ×16) runs its due ticks back to back, never past the limit", () => {
+    vi.useFakeTimers();
+    const host = new ChunkHost(testModule({ "0,0": [] })); // 10 ticks a second
+    const [client, side] = memoryTransportPair();
+    host.attach(side);
+    client.send(encodeLockstep(1));
+    client.send(encodeLimit(5000));
+    client.send(encodeSpeed(400));
+    host.start();
+    // 4000 ticks due in a second: far more than one a timer callback could run.
+    vi.advanceTimersByTime(1000);
+    expect(host.tickCount).toBeGreaterThanOrEqual(3900);
+    expect(host.tickCount).toBeLessThanOrEqual(4001);
+    vi.advanceTimersByTime(1000);
+    expect(host.tickCount).toBe(5000);
     host.stop();
   });
 });
