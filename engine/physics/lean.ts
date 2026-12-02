@@ -287,8 +287,10 @@ export const armLeanPhysics = (world: World, options: ArmOptions): boolean => {
     state.synced = 0;
     live++;
     try {
+      wallQueries.set(state.world, { world: new RAPIER.World({ x: 0, y: 0 }), dirty: false });
       options.build?.(state);
       flushFixed(state.world);
+      queryWorld(state.world);
     } catch (error) {
       releaseLeanPhysicsState(state);
       throw error;
@@ -323,6 +325,8 @@ export const releaseLeanPhysicsState = (state: LeanPhysics): void => {
       cores.length = 0;
       nextCore = 0;
     }
+    wallQueries.get(physics)?.world.free();
+    wallQueries.delete(physics);
     physics.free();
   }
 };
@@ -347,9 +351,16 @@ export const addFixedShape = (state: LeanPhysics, x: number, y: number, hw: numb
     return;
   }
   state.fixed++;
-  // A collider without a parent is fixed in world space. The terrain never moves.
+  const query = wallQueries.get(physics);
+  const desc = round ? RAPIER.ColliderDesc.ball(hw) : RAPIER.ColliderDesc.cuboid(hw, hh);
+  desc.setTranslation(x, y).setRotation(angle).setCollisionGroups(FIXED_GROUPS).setFriction(0);
+  // Standalone probes only query. Simulated worlds also need the original solids for casts
+  // starting inside a box, where a triangle mesh would expose its internal diagonal.
+  (query?.world ?? physics).createCollider(desc);
+  if (!query) return;
+  query.dirty = true;
   if (round) {
-    physics.createCollider(RAPIER.ColliderDesc.ball(hw).setTranslation(x, y).setRotation(angle).setCollisionGroups(FIXED_GROUPS).setFriction(0));
+    physics.createCollider(desc);
     return;
   }
   // Boxes wait to be merged into one triangle mesh (flushFixed): a chunk's thousands of overlapping
@@ -357,6 +368,19 @@ export const addFixedShape = (state: LeanPhysics, x: number, y: number, hw: numb
   let pending = pendingBoxes.get(physics);
   if (!pending) pendingBoxes.set(physics, (pending = []));
   pending.push(x, y, hw, hh, angle);
+};
+
+const wallQueries = new WeakMap<RAPIER.World, { world: RAPIER.World; dirty: boolean }>();
+
+const queryWorld = (physics: RAPIER.World): RAPIER.World => {
+  const query = wallQueries.get(physics);
+  if (!query) return physics;
+  if (query.dirty) {
+    query.world.timestep = 0;
+    stepWorld(query.world);
+    query.dirty = false;
+  }
+  return query.world;
 };
 
 /** Fixed boxes added but not yet in the world (x, y, hw, hh, angle each), by Rapier world. */
@@ -436,7 +460,7 @@ export const castBall = (physics: RAPIER.World, x: number, y: number, radius: nu
   queryAt.y = y;
   queryWay.x = dx;
   queryWay.y = dy;
-  const w = physics as any;
+  const w = queryWorld(physics) as any;
   const hit = w.broadPhase.raw.castShape(w.narrowPhase.raw, w.bodies.raw, w.colliders.raw, queryAt, queryTurn, queryWay, ball, 0, 1, false, undefined, WALLS_ONLY, null, null, noPredicate);
   if (!hit) return 1;
   const toi = hit.time_of_impact();
@@ -644,7 +668,7 @@ const inWall = (physics: RAPIER.World, core: RAPIER.Shape, at: Float64Array): bo
   if (!shape) rawCores.set(core, (shape = (core as any).intoRaw()));
   queryAt.x = at[0];
   queryAt.y = at[1];
-  const w = physics as any;
+  const w = queryWorld(physics) as any;
   return w.broadPhase.raw.intersectionWithShape(w.narrowPhase.raw, w.bodies.raw, w.colliders.raw, queryAt, queryTurn, shape, undefined, WALLS_ONLY, null, null, noPredicate) != null;
 };
 
@@ -719,6 +743,7 @@ const clearOfWalls = (physics: RAPIER.World, entry: BodyEntry, shape: any, eid: 
 const syncQueries = (state: LeanPhysics, physics: RAPIER.World) => {
   if (state.synced === state.fixed) return;
   flushFixed(physics);
+  queryWorld(physics);
   physics.timestep = 0;
   stepWorld(physics);
   state.synced = state.fixed;
@@ -1113,14 +1138,13 @@ export const createLeanProbe = (build: (state: LeanPhysics) => void): LeanProbe 
   live++;
   try {
     build(state);
-    flushFixed(physics);
   } catch (error) {
     releaseLeanPhysicsState(state);
     throw error;
   }
   // The fixed colliders into the query structures once.
-  physics.timestep = 1 / 60;
-  physics.step();
+  physics.timestep = 0;
+  stepWorld(physics);
   // Top-down: no ground and no slopes, every surface met is slid along.
   const controller = physics.createCharacterController(0.01);
   controller.setSlideEnabled(true);

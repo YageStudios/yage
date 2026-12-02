@@ -6,6 +6,7 @@ import {
   armLeanPhysics,
   LeanBody,
   LeanBodyKind,
+  leanCast,
   leanPhysicsLive,
   leanPhysicsOf,
   LeanPhysicsSystem,
@@ -380,6 +381,18 @@ describe("lean physics guards", () => {
       for (let i = 0; i < 20; i++) step(world, true, block);
       expect(world(PhysicsTestPos).store.x[eid]).toBeGreaterThan(100.5);
     } finally { Kind.dispose(world); warn.mockRestore(); }
+  });
+
+  test("casts out of an embedded box use solid faces, including walls added before the next step", () => {
+    const world = Kind.create();
+    try {
+      armLeanPhysics(world, { dt: DT, build: state => addFixedBox(state, 0, 0, 5, 5) });
+      expect(leanPhysicsOf(world).world!.getCollider(0).shapeType()).toBe(RAPIER.ShapeType.TriMesh);
+      expect(leanCast(world, 2, 0, 1, 20, 0)).toBe(1);
+      expect(leanCast(world, 2, 0, 1, -20, 0)).toBe(0);
+      addFixedBox(leanPhysicsOf(world), 15, 0, 1, 5);
+      expect(leanCast(world, 2, 0, 1, 20, 0)).toBeCloseTo(0.55, 3);
+    } finally { Kind.dispose(world); }
   });
 
   test("walls added after the world first stepped are seen by the guard", () => {
