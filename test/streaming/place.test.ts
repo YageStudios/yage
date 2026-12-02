@@ -76,6 +76,21 @@ describe("ChunkLayer place", () => {
     scene.destroy();
   });
 
+  it("hides a newly created destination and reveals it as soon as the old carry expires", () => {
+    const scene = new ChunkScene({ chunkSize: 2048, style });
+    scene.push(snapshot(1, [8], [12]), 0);
+    scene.place(8, 2050, 5);
+    scene.push(snapshot(22, [8], [90], 1), 50);
+    const destination = scene.view(1, 0).layer!;
+    expect(destination.geometry.getBuffer("aTint").data[0]).toBe(EMPTY_SLOT);
+    scene.push(snapshot(22, [], []), 50);
+    scene.update({ minX: 0, minY: 0, maxX: 4096, maxY: 2048 }, Infinity);
+    expect(scene.view(0, 0).layer!.drawnCount).toBe(0);
+    expect(destination.geometry.getBuffer("aTint").data[0]).toBe(8);
+    expect(destination.geometry.getBuffer("aCurX").data[0]).toBe(2 * POSITION_SCALE);
+    scene.destroy();
+  });
+
   it("moving it within the same snapshot uploads its one slot, nothing else; a new snapshot lays it all out again", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style });
     scene.push(snapshot(1, [7, 8, 9], [10, 20, 30]), 0);

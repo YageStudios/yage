@@ -1421,6 +1421,12 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     if (this.write()) this.setVisible(this.drawnCount > 0);
   }
 
+  /** Whether the laid-out placement has a drawable sprite, including a copy masked for another layer. */
+  get hasPlacedSprite() {
+    const { at, snapshot } = this.laid;
+    return at >= 0 && !!snapshot && (at >= snapshot.count || snapshot.tint[at] !== EMPTY_SLOT);
+  }
+
   /** Entities in the drawn snapshot. */
   get count() {
     return this.pair.current?.count ?? 0;
@@ -2038,6 +2044,7 @@ export class ChunkScene {
   private placedHas = false;
   private placedCx = 0;
   private placedCy = 0;
+  private readonly placedWorld = new Float64Array(3);
   /** Each view's place in `views`' order (made later, later), so owners come back in view order. */
   private readonly viewSeq = new Map<number, number>();
   private viewsMade = 0;
@@ -2252,7 +2259,11 @@ export class ChunkScene {
 
   push(snapshot: Snapshot, now = performance.now()) {
     const view = this.view(snapshot.cx, snapshot.cy);
-    if (!view.layer) view.layer = this.createLayer(this.entities, snapshot.cx, snapshot.cy);
+    if (!view.layer) {
+      view.layer = this.createLayer(this.entities, snapshot.cx, snapshot.cy);
+      // A layer can be created between the page's placement and the next draw.
+      if (this.placedHas) this.placeInView(view, view.layer);
+    }
     view.layer.push(snapshot, now);
   }
 
@@ -2473,21 +2484,27 @@ export class ChunkScene {
       if (gid !== this.placedGid && !this.ownsChunk(has, pcx, pcy)) has = false;
     }
     this.placedGid = gid;
+    this.placedWorld[0] = x;
+    this.placedWorld[1] = y;
+    this.placedWorld[2] = storey;
     this.placedHas = has;
     this.placedCx = pcx;
     this.placedCy = pcy;
-    const size = this.options.chunkSize;
     const views = this.viewList;
     for (let i = 0; i < views.length; i++) {
       const view = views[i];
-      const layer = view.layer;
-      if (!layer) continue;
-      if (gid < 0) layer.place(-1);
-      else if (has && view.cx === pcx && view.cy === pcy) layer.place(gid, x - view.cx * size, y - view.cy * size, true, storey);
-      // Hidden in every other layer, owner or not yet: one that plays out a snapshot taking it (a hand-off
-      // landing) before the next place would otherwise draw the run's copy beside this one for a frame.
-      else if (has || this.ownerAt(view) >= 0) layer.place(gid, 0, 0, false);
-      else layer.place(-1);
+      if (view.layer) this.placeInView(view, view.layer);
+    }
+  }
+
+  private placeInView(view: ChunkView, layer: ChunkLayer) {
+    if (!this.placedHas) layer.place(-1);
+    else if (view.cx === this.placedCx && view.cy === this.placedCy) {
+      const size = this.options.chunkSize;
+      layer.place(this.placedGid, this.placedWorld[0] - view.cx * size, this.placedWorld[1] - view.cy * size, true, this.placedWorld[2]);
+    } else {
+      // A hand-off can land here before the next placement.
+      layer.place(this.placedGid, 0, 0, false);
     }
   }
 
@@ -2540,6 +2557,7 @@ export class ChunkScene {
     const sparse = !!far && !!this.options.sparse && far.zoom < this.options.sparse.below;
     this.statics.setSparse(sparse);
     const sparseSets = this.options.sparse?.propSets ?? NO_SETS;
+    let placedCandidate: ChunkView | null = null;
     const chunks = this.viewList;
     for (let c = 0; c < chunks.length; c++) {
       const chunk = chunks[c];
@@ -2566,7 +2584,20 @@ export class ChunkScene {
         const visible = inView && chunk.layer.drawnCount > 0;
         if (far) chunk.layer.setDetail(chunk.layer.spriteHeight * far.zoom >= DETAIL_PIXELS);
         chunk.layer.setVisible(visible);
-        if (visible && !sparse) drawn += chunk.layer.count;
+        if (visible && !sparse) {
+          drawn += chunk.layer.count;
+          if (this.placedHas && !placedCandidate && chunk.layer.hasPlacedSprite) placedCandidate = chunk;
+        }
+      }
+    }
+    // Playout can expire the old drawer's carry in the same frame that a hidden copy lands.
+    if (placedCandidate && (placedCandidate.cx !== this.placedCx || placedCandidate.cy !== this.placedCy)) {
+      const drawer = this.viewAt(this.placedCx, this.placedCy)?.layer;
+      if (!drawer?.visible || !drawer.hasPlacedSprite) {
+        drawer?.place(this.placedGid, 0, 0, false);
+        this.placedCx = placedCandidate.cx;
+        this.placedCy = placedCandidate.cy;
+        this.placeInView(placedCandidate, placedCandidate.layer!);
       }
     }
     this.statics.cull(view);
