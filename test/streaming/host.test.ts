@@ -79,6 +79,33 @@ describe("ChunkHost", () => {
     expect(host.dropped).toBe(0);
   });
 
+  test("lockstep: someone crossing into a neighbour stays drawn while the hand-off is in flight", () => {
+    // A hand-off lands `lead` ticks on; meanwhile the walker is in neither chunk's world, and both
+    // chunks' snapshots left them out, so they blinked out for those ticks at every chunk edge.
+    const module = { ...testModule({ "0,0": [{ x: 50, y: 30, vx: 2, gid: 41 }, { x: 20, y: 20, gid: 7 }] }), lockstep: 3, warmEvery: 1 };
+    const host = new ChunkHost(module), client = connect(host);
+    for (const cx of [0, 1]) client.send(encodeGenerate(cx, 0, 1)), client.send(encodeTier(cx, 0, Tier.Hot, 1));
+    client.send(encodeLimit(80));
+    for (let i = 0; i < 40; i++) host.tick();
+    const shown = new Map<number, number[]>();
+    for (const { snapshot } of client.all(Op.Snapshot))
+      for (let i = 0; i < snapshot.count; i++)
+        if (snapshot.gid[i] === 41 && snapshot.tint[i] !== EMPTY_SLOT) {
+          const list = shown.get(snapshot.tick) ?? [];
+          list.push(snapshot.cx * SIZE + snapshot.x[i] / POSITION_SCALE);
+          shown.set(snapshot.tick, list);
+        }
+    const ticks = [...new Set(client.all(Op.Snapshot).map((m) => m.snapshot.tick))].sort((a, b) => a - b);
+    expect(ticks.length).toBeGreaterThan(25);
+    // Drawn on every tick, by one chunk at a time, never stepping back: held where they left while the
+    // hand-off is in flight (as the run holds them), then walking on from there.
+    for (const tick of ticks) expect(shown.get(tick), `tick ${tick}`).toHaveLength(1);
+    const xs = ticks.map((t) => shown.get(t)![0]);
+    for (let i = 1; i < xs.length; i++) expect([0, 2]).toContain(xs[i] - xs[i - 1]);
+    expect(xs.filter((x, i) => i && x === xs[i - 1])).toHaveLength(module.lockstep - 1);
+    expect(gidsIn(host, 1, 0)).toEqual([41]);
+  });
+
   test("generates a chunk, reports Ready, and snapshots it while hot", () => {
     const host = new ChunkHost(testModule({ "0,0": [{ x: 10, y: 20, vx: 1, gid: 41 }] }));
     const client = connect(host);
