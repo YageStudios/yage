@@ -30,8 +30,9 @@ const { filter, options } = parseCLI([
 // --no-flush-bytecode keeps collected functions from being recompiled inside the measured window;
 // synchronous recompilation makes tier-up installs land in warmup frames, never racy in the
 // window; --expose-gc lets the settle's full collections empty the nursery and promote survivors
-// before the baseline.
+// before the baseline; constant sample intervals make the sampled bytes the same on every run.
 const sharedFlags = [
+  "--sampling-heap-profiler-suppress-randomness",
   "--no-flush-bytecode",
   "--no-lazy-feedback-allocation",
   "--no-concurrent-recompilation",
