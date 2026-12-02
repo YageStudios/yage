@@ -10,7 +10,6 @@
 import {
   createWorld,
   deserializeWorld,
-  serializeWorld,
   SerialMode,
   getComponentByType,
   type CreateWorldOptions,
@@ -22,6 +21,7 @@ import {
 
 import { assertNoNullableTypedColumns } from "./columns";
 import { initializeWorldContext, deleteWorld, type WorldContextSpec } from "./context";
+import { saveWorld } from "./save";
 export { worldContext, worldContextSlot, type NumberSlot, initializeWorldContext, resetWorldContext, disposeWorldContext, deleteWorld } from "./context";
 export type { WorldContextSpec } from "./context";
 
@@ -103,30 +103,46 @@ export const leanWorldType = (spec: LeanWorldSpec = {}): LeanWorldType => {
 /**
  * Reads bytes that may predate columns added since, for upgrading saves (not for the hot path).
  * minecs numbers columns by position, so bytes written before a field was added misread from it on,
- * often without an error. `layouts` are the older layouts, newest first: each lists the columns added
- * since. Each candidate (today's layout first) is read and kept only if writing it back in that layout
- * gives the same bytes; the added fields take their defaults. Throws when no layout reads the bytes.
+ * usually with an error but not always. `layouts` are the older layouts, newest first: each lists the
+ * columns added since; the added fields take their defaults. Candidates are today's layout (unless
+ * `current` is false, for bytes known to be older) and then each older one. The first whose saveWorld
+ * write-back gives the input bytes again wins; that check only holds when the bytes register the same
+ * components the world type does, so when no candidate passes it, the first that read without an error
+ * does. Throws the first error when none reads.
  */
-export const deserializeLegacy = (type: LeanWorldType, payload: ArrayBuffer | ArrayBufferView, layouts: readonly (readonly LeanColumn[])[]): World => {
+export const deserializeLegacy = (
+  type: LeanWorldType,
+  payload: ArrayBuffer | ArrayBufferView,
+  layouts: readonly (readonly LeanColumn[])[],
+  { current = true }: { current?: boolean } = {},
+): World => {
   const input = payload instanceof ArrayBuffer ? new Uint8Array(payload) : new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
-  let first: unknown;
-  for (let i = -1; i < layouts.length; i++) {
+  let first: unknown = null;
+  let read: World | null = null;
+  for (let i = current ? -1 : 0; i < layouts.length; i++) {
     let world: World | null = null;
     try {
       world = type.create(payloadSize(input) ?? undefined);
       const w = world;
       const same = withoutColumns(w, i < 0 ? [] : layouts[i], () => {
         deserializeWorld(input, w);
-        return sameBytes(new Uint8Array(serializeWorld(SerialMode.BINARY, w)), input);
+        return sameBytes(new Uint8Array(saveWorld(SerialMode.BINARY, w)), input);
       });
-      if (same) return w;
-      first ??= new Error(`yage lean world: the bytes do not write back the same in layout ${i}`);
+      if (same) {
+        if (read) type.dispose(read);
+        return w;
+      }
+      if (!read) {
+        read = w;
+        world = null;
+      }
     } catch (error) {
       first ??= error;
     }
     if (world) type.dispose(world);
   }
-  throw first;
+  if (read) return read;
+  throw first ?? new Error("yage lean world: no layout to read the bytes with");
 };
 
 const sameBytes = (a: Uint8Array, b: Uint8Array) => {

@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { EntityDefinitionRegistry } from "yage/entity/definitions";
 import { createLeanWorld, deserializeLeanWorld, isComponentRegistered, leanWorldType, systemComponents, withoutColumns, deserializeLegacy } from "yage/world/lean";
+import { saveWorld } from "yage/world/save";
 
 @Component("LeanPos")
 class LeanPos extends Schema {
@@ -144,6 +145,11 @@ class LeanAfter extends Schema {
   @type("float64") @defaultValue(5) added: number;
 }
 
+@Component("LeanLater")
+class LeanLater extends Schema {
+  @type("uint8") @defaultValue(0) v: number;
+}
+
 describe("lean world legacy layouts", () => {
   const Seats = leanWorldType({ size: 16, components: [LeanSeat, LeanAfter] });
   const LAYOUTS = [[{ component: LeanAfter, field: "added" }]];
@@ -159,7 +165,7 @@ describe("lean world legacy layouts", () => {
     const old = Seats.create();
     fill(old);
     let bytes!: ArrayBuffer;
-    withoutColumns(old, [{ component: LeanAfter, field: "added" }], () => { bytes = serializeWorld(SerialMode.BINARY, old); });
+    withoutColumns(old, [{ component: LeanAfter, field: "added" }], () => { bytes = saveWorld(SerialMode.BINARY, old); });
     // The added column sits before LeanSeat's (componentMap order is LeanAfter, LeanSeat), so today's layout misreads (or throws on) the shifted columns.
     let misread = true;
     try {
@@ -180,7 +186,17 @@ describe("lean world legacy layouts", () => {
   test("today's bytes read with today's layout", () => {
     const now = Seats.create();
     fill(now);
-    const back = deserializeLegacy(Seats, serializeWorld(SerialMode.BINARY, now), LAYOUTS);
+    const back = deserializeLegacy(Seats, saveWorld(SerialMode.BINARY, now), LAYOUTS);
     expect(back.entitySparseSet.dense.map((e) => [back(LeanSeat, e).order, back(LeanAfter, e).added, back(LeanSeat, e).name])).toEqual([[1, 9, "n0"], [2, 9, "n1"], [3, 9, "n2"]]);
+  });
+
+  test("bytes from before a component was registered too read in the older layout, without today's layout when told they are older", () => {
+    const old = Seats.create();
+    fill(old);
+    let bytes!: ArrayBuffer;
+    withoutColumns(old, [{ component: LeanAfter, field: "added" }], () => { bytes = saveWorld(SerialMode.BINARY, old); });
+    const Later = leanWorldType({ size: 16, components: [LeanSeat, LeanAfter, LeanLater] });
+    const back = deserializeLegacy(Later, bytes, LAYOUTS, { current: false });
+    expect(back.entitySparseSet.dense.map((e) => [back(LeanSeat, e).order, back(LeanAfter, e).added, back(LeanAfter, e).f])).toEqual([[1, 5, 0.5], [2, 5, 1.5], [3, 5, 2.5]]);
   });
 });
