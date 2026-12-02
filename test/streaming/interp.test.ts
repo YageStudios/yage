@@ -100,6 +100,16 @@ describe("SnapshotPair", () => {
     expect(pair.alpha(20)).toBe(1);
   });
 
+  test("continues moving from the oldest retained position after a burst overflows the queue", () => {
+    const pair = new SnapshotPair(10);
+    for (let tick = 0; tick <= 80; tick++) pair.push(snap(tick, [[1, tick]]), 0);
+    expect(pair.prevTick).toBe(47);
+    pair.advance(0);
+    expect(pair.tickAt(0)).toBe(47);
+    pair.advance(5);
+    expect(pair.alpha(5)).toBeCloseTo(0.625);
+  });
+
   test("bounds the queue during a render stall, applying the oldest", () => {
     const pair = new SnapshotPair(100);
     pair.push(snap(0, [[1, 0]]), 0);

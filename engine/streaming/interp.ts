@@ -148,7 +148,11 @@ export class SnapshotPair {
     let target = Math.min(c[NEWEST], Math.max(c[DRAWN], now / this.tickMs + c[ORIGIN] - c[GAP] - 2 * c[JITTER] - MARGIN));
     const since = now - c[DRAWN_AT];
     if (since >= 0 && since < SNAP_MS && (target - c[DRAWN]) * this.tickMs < SNAP_MS) {
-      target = Math.min(target, c[DRAWN] + (since / this.tickMs) * CATCH_UP);
+      // Queue overflow discards positions before prevTick. Slewing through those ticks would
+      // pin alpha at zero until the clock catches up to the oldest position we can draw.
+      const limit = c[DRAWN] + (since / this.tickMs) * CATCH_UP;
+      const oldest = this.current ? Math.min(this.prevTick, this.current.tick) : c[DRAWN];
+      target = Math.min(target, Math.max(oldest, limit));
     }
     c[REACHED] = target;
   }
