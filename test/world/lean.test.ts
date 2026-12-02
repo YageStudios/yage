@@ -19,7 +19,7 @@ import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { EntityDefinitionRegistry } from "yage/entity/definitions";
-import { createLeanWorld, deserializeLeanWorld, isComponentRegistered, leanWorldType, systemComponents } from "yage/world/lean";
+import { createLeanWorld, deserializeLeanWorld, isComponentRegistered, leanWorldType, systemComponents, withoutColumns, deserializeLegacy } from "yage/world/lean";
 
 @Component("LeanPos")
 class LeanPos extends Schema {
@@ -130,5 +130,57 @@ describe("lean world", () => {
     expect(engine).toContain("engine/world/lean.ts");
     const packages = new Set(inputs.filter((p) => p.includes("node_modules/")).map((p) => p.split("node_modules/").pop()!.split("/")[0]));
     for (const heavy of ["pixi.js", "@pixi", "@dimforge", "peerjs", "socket.io-client", "toastify-js"]) expect(packages.has(heavy)).toBe(false);
+  });
+});
+
+@Component("LeanSeat")
+class LeanSeat extends Schema {
+  @type("uint8") @defaultValue(0) order: number;
+  @type("string") @defaultValue("") name: string;
+}
+@Component("LeanAfter")
+class LeanAfter extends Schema {
+  @type("float32") @defaultValue(0) f: number;
+  @type("float64") @defaultValue(5) added: number;
+}
+
+describe("lean world legacy layouts", () => {
+  const Seats = leanWorldType({ size: 16, components: [LeanSeat, LeanAfter] });
+  const LAYOUTS = [[{ component: LeanAfter, field: "added" }]];
+  const fill = (world: World) => {
+    for (let i = 0; i < 3; i++) {
+      const e = addEntity(world);
+      addComponent(world, LeanSeat, e, { order: i + 1, name: `n${i}` });
+      addComponent(world, LeanAfter, e, { f: i + 0.5, added: 9 });
+    }
+  };
+
+  test("reads bytes written before a field was added, giving the field its default", () => {
+    const old = Seats.create();
+    fill(old);
+    let bytes!: ArrayBuffer;
+    withoutColumns(old, [{ component: LeanAfter, field: "added" }], () => { bytes = serializeWorld(SerialMode.BINARY, old); });
+    // The added column sits before LeanSeat's (componentMap order is LeanAfter, LeanSeat), so today's layout misreads (or throws on) the shifted columns.
+    let misread = true;
+    try {
+      const wrong = Seats.deserialize(bytes);
+      misread = JSON.stringify(wrong.entitySparseSet.dense.map((e) => [wrong(LeanAfter, e).added, wrong(LeanSeat, e).order])) !== JSON.stringify([[5, 1], [5, 2], [5, 3]]);
+    } catch {
+      // minecs throws "entity does not exist" on the shifted columns, as the stale chunk bytes did.
+    }
+    expect(misread).toBe(true);
+    const back = deserializeLegacy(Seats, bytes, LAYOUTS);
+    const rows = back.entitySparseSet.dense.map((e) => [back(LeanSeat, e).order, back(LeanAfter, e).added, back(LeanAfter, e).f, back(LeanSeat, e).name]);
+    expect(rows).toEqual([[1, 5, 0.5, "n0"], [2, 5, 1.5, "n1"], [3, 5, 2.5, "n2"]]);
+    // And it saves in today's layout again.
+    const again = Seats.deserialize(serializeWorld(SerialMode.BINARY, back));
+    expect(again.entitySparseSet.dense.map((e) => again(LeanAfter, e).added)).toEqual([5, 5, 5]);
+  });
+
+  test("today's bytes read with today's layout", () => {
+    const now = Seats.create();
+    fill(now);
+    const back = deserializeLegacy(Seats, serializeWorld(SerialMode.BINARY, now), LAYOUTS);
+    expect(back.entitySparseSet.dense.map((e) => [back(LeanSeat, e).order, back(LeanAfter, e).added, back(LeanSeat, e).name])).toEqual([[1, 9, "n0"], [2, 9, "n1"], [3, 9, "n2"]]);
   });
 });

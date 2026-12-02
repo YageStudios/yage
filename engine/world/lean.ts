@@ -10,6 +10,8 @@
 import {
   createWorld,
   deserializeWorld,
+  serializeWorld,
+  SerialMode,
   getComponentByType,
   type CreateWorldOptions,
   type DrawSystemImpl,
@@ -35,6 +37,9 @@ export interface LeanWorldSpec {
   /** Systems to create, run in minecs' usual depth/query order whatever order they are listed in. */
   systems?: readonly AnySystem[];
 }
+
+/** One column: a component's field. */
+export type LeanColumn = { component: typeof Schema; field: string };
 
 export interface LeanWorldType {
   /** The registered components: the listed ones plus every component the systems query. */
@@ -93,6 +98,89 @@ export const leanWorldType = (spec: LeanWorldSpec = {}): LeanWorldType => {
     dispose: deleteWorld,
     deserialize: (payload: ArrayBuffer | ArrayBufferView | string | object) => attach(deserializeWorld(payload as any, options) as World),
   });
+};
+
+/**
+ * Reads bytes that may predate columns added since, for upgrading saves (not for the hot path).
+ * minecs numbers columns by position, so bytes written before a field was added misread from it on,
+ * often without an error. `layouts` are the older layouts, newest first: each lists the columns added
+ * since. Each candidate (today's layout first) is read and kept only if writing it back in that layout
+ * gives the same bytes; the added fields take their defaults. Throws when no layout reads the bytes.
+ */
+export const deserializeLegacy = (type: LeanWorldType, payload: ArrayBuffer | ArrayBufferView, layouts: readonly (readonly LeanColumn[])[]): World => {
+  const input = payload instanceof ArrayBuffer ? new Uint8Array(payload) : new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+  let first: unknown;
+  for (let i = -1; i < layouts.length; i++) {
+    let world: World | null = null;
+    try {
+      world = type.create(payloadSize(input) ?? undefined);
+      const w = world;
+      const same = withoutColumns(w, i < 0 ? [] : layouts[i], () => {
+        deserializeWorld(input, w);
+        return sameBytes(new Uint8Array(serializeWorld(SerialMode.BINARY, w)), input);
+      });
+      if (same) return w;
+      first ??= new Error(`yage lean world: the bytes do not write back the same in layout ${i}`);
+    } catch (error) {
+      first ??= error;
+    }
+    if (world) type.dispose(world);
+  }
+  throw first;
+};
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+};
+
+const SERIAL_PLAN = "serialPlan";
+const STORE_FLATTENED = "storeFlattened";
+const symbolOf = (target: object, name: string): symbol => {
+  const found = Object.getOwnPropertySymbols(target).find((s) => s.description === name);
+  if (!found) throw new Error(`yage lean world: minecs no longer keeps ${name}`);
+  return found;
+};
+
+/**
+ * Runs `read` while `world` lays its columns out without `absent`, as bytes written before those
+ * columns existed number them. The columns come back, and the world's column plan is rebuilt, after.
+ */
+export const withoutColumns = <T>(world: World, absent: readonly LeanColumn[], read: () => T): T => {
+  const removed: { list: unknown[]; index: number; column: unknown }[] = [];
+  const plan = symbolOf(world, SERIAL_PLAN);
+  try {
+    for (const { component, field } of absent) {
+      const store = world.componentMap.get(component)?.store as Record<string | symbol, any> | undefined;
+      if (!store || !(field in store)) throw new Error(`yage lean world: no column ${component.type}.${field}`);
+      const list = store[symbolOf(store, STORE_FLATTENED)] as unknown[];
+      const index = list.indexOf(store[field]);
+      if (index < 0) throw new Error(`yage lean world: ${component.type}.${field} is not a saved column`);
+      list.splice(index, 1);
+      removed.push({ list, index, column: store[field] });
+    }
+    (world as any)[plan] = undefined;
+    return read();
+  } finally {
+    for (let i = removed.length - 1; i >= 0; i--) removed[i].list.splice(removed[i].index, 0, removed[i].column);
+    (world as any)[plan] = undefined;
+  }
+};
+
+/** The entity capacity a minecs binary payload was written with (minecs' header), or null. */
+const payloadSize = (payload: ArrayBuffer | ArrayBufferView): number | null => {
+  const view = payload instanceof ArrayBuffer ? new DataView(payload) : new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (view.byteLength < 4) return null;
+  const version = view.getUint16(0);
+  let where = 3;
+  const wide = version >= 5 ? view.getUint8(where++) === 4 : false;
+  const step = wide ? 4 : 2;
+  const read = () => { const v = wide ? view.getUint32(where) : view.getUint16(where); where += step; return v; };
+  const dense = read(); where += dense * step;
+  const removed = read(); where += removed * step;
+  read(); // entity cursor
+  return read();
 };
 
 /** One lean world. For many worlds of the same shape, make a `leanWorldType` once instead. */
