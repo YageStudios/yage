@@ -62,6 +62,28 @@ describe("lean probe", () => {
     probe.free();
   });
 
+  test("overlapping wall boxes block casts and allow sliding across their joint like fixed cuboids", () => {
+    const makeWall = (mesh: boolean) => createLeanProbe(state => {
+      for (const x of [-8, 8]) {
+        if (mesh) addFixedBox(state, x, 6, 10, 4);
+        else state.world!.createCollider(RAPIER.ColliderDesc.cuboid(10, 4)
+          .setTranslation(x, 6).setCollisionGroups(0x00010002).setFriction(0));
+      }
+    })!;
+    const mesh = makeWall(true), cuboids = makeWall(false);
+    try {
+      for (const x of [-10, -2, 0, 2, 10]) {
+        expect(mesh.clear(x, 6, 1)).toBe(false);
+        expect(mesh.cast(x, -5, 1, 0, 10)).toBeCloseTo(cuboids.cast(x, -5, 1, 0, 10), 3);
+      }
+      const along = mesh.slide(-10, 0.98, 1, 20, 2);
+      const reference = cuboids.slide(-10, 0.98, 1, 20, 2);
+      expect(along.x).toBeCloseTo(reference.x, 1);
+      expect(along.y).toBeCloseTo(reference.y, 1);
+      expect(along.x).toBeGreaterThan(19.9);
+    } finally { mesh.free(); cuboids.free(); }
+  });
+
   test("reuses the clearance shape until its radius changes and releases it with the probe", () => {
     const probe = createLeanProbe(() => {})!;
     const shapes = vi.spyOn(RAPIER.Ball.prototype, "intoRaw");
