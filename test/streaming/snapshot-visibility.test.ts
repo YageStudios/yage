@@ -56,3 +56,31 @@ it("repopulates a cached chunk after an empty interval without hiding another ch
   expect(hostLayer.visible).toBe(true);
   scene.destroy();
 });
+
+it("keeps the placed host hidden in a neighbour whose next snapshot takes it before the page places it again", () => {
+  // The page places its host once a frame, and a layer can play out a new snapshot after that, in the same
+  // frame: one holding the host (the hand-off landed) would draw the run's copy beside the placed one for a frame.
+  const scene = new ChunkScene({ chunkSize: 2048, style });
+  const crowd = createSnapshot(0, 0, 1, 1);
+  crowd.gid[0] = 10;
+  crowd.tint[0] = 0;
+  const host = createSnapshot(1, 0, 1, 1);
+  host.gid[0] = 20;
+  host.tint[0] = 0;
+  scene.push(crowd, 0);
+  scene.push(host, 0);
+  const view = { ...bounds, maxX: 4096 };
+  scene.update(view, Infinity);
+  scene.place(20, 2050, 20);
+  const landed = createSnapshot(0, 0, 2, 2);
+  landed.gid.set([10, 20]);
+  landed.tint.fill(0);
+  scene.push(landed, 50);
+  scene.update(view, Infinity);
+  const crowdLayer = scene.view(0, 0).layer! as unknown as { tintBuffer: { data: Uint8Array } };
+  const hostLayer = scene.view(1, 0).layer! as unknown as { tintBuffer: { data: Uint8Array } };
+  expect(crowdLayer.tintBuffer.data[0]).toBe(0);
+  expect(crowdLayer.tintBuffer.data[1]).toBe(255);
+  expect(hostLayer.tintBuffer.data[0]).toBe(0);
+  scene.destroy();
+});

@@ -2484,7 +2484,9 @@ export class ChunkScene {
       if (!layer) continue;
       if (gid < 0) layer.place(-1);
       else if (has && view.cx === pcx && view.cy === pcy) layer.place(gid, x - view.cx * size, y - view.cy * size, true, storey);
-      else if (this.ownerAt(view) >= 0) layer.place(gid, 0, 0, false);
+      // Hidden in every other layer, owner or not yet: one that plays out a snapshot taking it (a hand-off
+      // landing) before the next place would otherwise draw the run's copy beside this one for a frame.
+      else if (has || this.ownerAt(view) >= 0) layer.place(gid, 0, 0, false);
       else layer.place(-1);
     }
   }
