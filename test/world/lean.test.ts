@@ -150,6 +150,12 @@ class LeanLater extends Schema {
   @type("uint8") @defaultValue(0) v: number;
 }
 
+@Component("LeanPair")
+class LeanPair extends Schema {
+  @type("float64") @defaultValue(0) first: number;
+  @type("float64") @defaultValue(0) second: number;
+}
+
 describe("lean world legacy layouts", () => {
   const Seats = leanWorldType({ size: 16, components: [LeanSeat, LeanAfter] });
   const LAYOUTS = [[{ component: LeanAfter, field: "added" }]];
@@ -181,6 +187,28 @@ describe("lean world legacy layouts", () => {
     // And it saves in today's layout again.
     const again = Seats.deserialize(serializeWorld(SerialMode.BINARY, back));
     expect(again.entitySparseSet.dense.map((e) => again(LeanAfter, e).added)).toEqual([5, 5, 5]);
+  });
+
+  test("rejects indistinguishable historic encodings with different restored values", () => {
+    const pairs = leanWorldType({ size: 16, components: [LeanPair] });
+    const world = pairs.create();
+    try {
+      addComponent(world, LeanPair, addEntity(world), { first: 7 });
+      const layouts = ["second", "first"].map(field => [{ component: LeanPair, field }]);
+      const bytes = withoutColumns(world, layouts[0], () => saveWorld(SerialMode.BINARY, world));
+      expect(() => deserializeLegacy(pairs, bytes, layouts, { current: false })).toThrow(/ambiguous/);
+    } finally {
+      pairs.dispose(world);
+    }
+  });
+
+  test("loads a header-only empty v4 world", () => {
+    const back = deserializeLegacy(Seats, Uint8Array.of(0, 4, 0), LAYOUTS);
+    try {
+      expect(back.entitySparseSet.dense).toHaveLength(0);
+    } finally {
+      Seats.dispose(back);
+    }
   });
 
   test("today's bytes read with today's layout", () => {

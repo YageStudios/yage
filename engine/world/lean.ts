@@ -105,10 +105,8 @@ export const leanWorldType = (spec: LeanWorldSpec = {}): LeanWorldType => {
  * minecs numbers columns by position, so bytes written before a field was added misread from it on,
  * usually with an error but not always. `layouts` are the older layouts, newest first: each lists the
  * columns added since; the added fields take their defaults. Candidates are today's layout (unless
- * `current` is false, for bytes known to be older) and then each older one. The first whose saveWorld
- * write-back gives the input bytes again wins; that check only holds when the bytes register the same
- * components the world type does, so when no candidate passes it, the first that read without an error
- * does. Throws the first error when none reads.
+ * `current` is false, for bytes known to be older) and then each older one. The component and query
+ * tables can grow between saves. Require identical entity bytes and agreement among matching layouts.
  */
 export const deserializeLegacy = (
   type: LeanWorldType,
@@ -117,31 +115,38 @@ export const deserializeLegacy = (
   { current = true }: { current?: boolean } = {},
 ): World => {
   const input = payload instanceof ArrayBuffer ? new Uint8Array(payload) : new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength);
+  // Older serializers represented an empty world with just the version and mode.
+  if (input.length === 3) return type.deserialize(input);
   let first: unknown = null;
-  let read: World | null = null;
+  const saved = binarySections(input);
+  let match: World | null = null;
   for (let i = current ? -1 : 0; i < layouts.length; i++) {
     let world: World | null = null;
     try {
-      world = type.create(payloadSize(input) ?? undefined);
+      world = type.create(saved.size);
       const w = world;
       const same = withoutColumns(w, i < 0 ? [] : layouts[i], () => {
         deserializeWorld(input, w);
-        return sameBytes(new Uint8Array(saveWorld(SerialMode.BINARY, w)), input);
+        const output = new Uint8Array(saveWorld(SerialMode.BINARY, w));
+        return sameBytes(binarySections(output).entities, saved.entities);
       });
-      if (same) {
-        if (read) type.dispose(read);
-        return w;
+      if (same && !match) {
+        match = w;
+        continue;
       }
-      if (!read) {
-        read = w;
-        world = null;
+      if (same && match && !sameBytes(new Uint8Array(saveWorld(SerialMode.BINARY, match)), new Uint8Array(saveWorld(SerialMode.BINARY, w)))) {
+        type.dispose(match);
+        type.dispose(w);
+        match = null;
+        first = new Error("yage lean world: ambiguous legacy layout");
+        break;
       }
     } catch (error) {
       first ??= error;
     }
     if (world) type.dispose(world);
   }
-  if (read) return read;
+  if (match) return match;
   throw first ?? new Error("yage lean world: no layout to read the bytes with");
 };
 
@@ -184,19 +189,36 @@ export const withoutColumns = <T>(world: World, absent: readonly LeanColumn[], r
   }
 };
 
-/** The entity capacity a minecs binary payload was written with (minecs' header), or null. */
-const payloadSize = (payload: ArrayBuffer | ArrayBufferView): number | null => {
-  const view = payload instanceof ArrayBuffer ? new DataView(payload) : new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  if (view.byteLength < 4) return null;
-  const version = view.getUint16(0);
-  let where = 3;
-  const wide = version >= 5 ? view.getUint8(where++) === 4 : false;
-  const step = wide ? 4 : 2;
-  const read = () => { const v = wide ? view.getUint32(where) : view.getUint16(where); where += step; return v; };
-  const dense = read(); where += dense * step;
-  const removed = read(); where += removed * step;
-  read(); // entity cursor
-  return read();
+/** Walk minecs' binary header and variable-length registration tables to the positional column data. */
+const binarySections = (bytes: Uint8Array) => {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 3;
+  const width = view.getUint16(0) >= 5 ? view.getUint8(at++) : 2;
+  if (width !== 2 && width !== 4) throw new Error("yage lean world: invalid entity index width");
+  const index = () => {
+    const n = width === 2 ? view.getUint16(at) : view.getUint32(at);
+    at += width;
+    return n;
+  };
+  const count = () => { const n = view.getUint16(at); at += 2; return n; };
+  const skipString = () => { const n = count(); at += n; };
+  const skipIndices = () => { const n = index(); at += n * width; };
+  skipIndices(); // live entities
+  skipIndices(); // removed entities
+  index(); // entity cursor
+  const size = index();
+  at += 8; // next component bit and frame
+  for (let i = count(); i > 0; i--) { skipString(); at += 8; }
+  for (let i = count(); i > 0; i--) {
+    skipString();
+    skipIndices();
+    skipIndices();
+    skipString();
+    const masks = count(); at += masks * 12;
+    const generations = count(); at += generations * 8;
+  }
+  for (let i = count(); i > 0; i--) skipString();
+  return { size, entities: bytes.subarray(at) };
 };
 
 /** One lean world. For many worlds of the same shape, make a `leanWorldType` once instead. */
