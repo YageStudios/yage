@@ -36,12 +36,29 @@ const SPARE_LIMIT = 8;
 const RECEIVED_AT = 0, INTERVAL = 1, NEWEST = 2, GAP = 3, ORIGIN = 4, JITTER = 5, DRAWN = 6, REACHED = 7;
 /** When `DRAWN` was last moved (`advance`'s `now`). */
 const DRAWN_AT = 9;
+/**
+ * The ticks per ms the stream actually delivers (a worker that cannot keep its nominal rate runs slower),
+ * measured from the arrivals since `SINCE`: a clock that assumed the nominal rate ran ahead of the stream,
+ * fell back on it and caught up again, so everyone walked slow, then fast, every second or two.
+ */
+const RATE = 10, SINCE = 11;
+// Exponentially weighted least squares of tick on arrival time (ms since SINCE): weight, Σt, Σk, Σtt, Σtk.
+const SW = 12, ST = 13, SK = 14, STT = 15, STK = 16;
+/** The largest recent lateness (ticks), decaying by HOLD_DECAY per second: bursts this deep play through without a slow-fast swing. */
+const HOLD = 17, HOLD_AT = 18;
+const HOLD_DECAY = 0.85;
+/** Each arrival's weight relative to the one before it in the rate fit (~50 arrivals remembered). */
+const FORGET = 0.98;
+/** Arrivals the fit needs, and the span they must cover (ms), before it replaces the nominal rate. */
+const RATE_ARRIVALS = 12, RATE_SPAN_MS = 500;
+/** How far (as a share of nominal) the measured rate must stray before it replaces the nominal one. */
+const RATE_DEADBAND = 0.03;
 /** `clock[PAIR_ALPHA]` is `alphaNow`, read without a getter call. */
 export const PAIR_ALPHA = 8;
 
 export class SnapshotPair {
   /** The pair's fractional numbers (slots above); read `alphaNow` as `clock[PAIR_ALPHA]` in hot code. */
-  readonly clock = new Float64Array(10);
+  readonly clock = new Float64Array(19);
   current: Snapshot | null = null;
   /** Previous positions, aligned to `current` (length ≥ current.count). */
   prevX = new Int16Array(0);
@@ -86,6 +103,7 @@ export class SnapshotPair {
     c[DRAWN_AT] = NaN;
     c[PAIR_ALPHA] = 0.5;
     this.tickMs = Math.max(1e-3, tickInterval);
+    c[RATE] = 1 / this.tickMs;
   }
 
   /**
@@ -99,17 +117,19 @@ export class SnapshotPair {
       if (elapsed > 0 && elapsed < 2000) c[INTERVAL] += (elapsed - c[INTERVAL]) * 0.2;
     }
     c[RECEIVED_AT] = now;
-    const sample = next.tick - now / this.tickMs;
     if (!this.current || next.tick <= c[NEWEST]) {
       // First, repeated or stale: show it now and start the clock again from it.
       while (this.queued) this.recycle(this.dequeue());
       this.apply(this.own(next));
       c[NEWEST] = c[DRAWN] = next.tick;
       c[DRAWN_AT] = now;
-      c[ORIGIN] = sample;
+      this.restartRate(now);
+      c[ORIGIN] = next.tick;
       c[JITTER] = 0;
       return;
     }
+    this.fitRate(next.tick, now);
+    const sample = next.tick - (now - c[SINCE]) * c[RATE];
     c[GAP] = next.tick - c[NEWEST];
     c[NEWEST] = next.tick;
     this.ring[(this.head + this.queued) % RING] = this.own(next);
@@ -119,15 +139,49 @@ export class SnapshotPair {
     const late = c[ORIGIN] - sample;
     // Earlier than ever (or long late: a pause, a stall): the clock follows at once (`reach` eases the
     // drawn tick there).
-    if (late < 0 || late > c[GAP] + 250 / this.tickMs) {
+    if (late > c[GAP] + 250 / this.tickMs) {
+      // A pause or a stall breaks the stream's steady rate: measure it afresh from here.
+      this.restartRate(now);
+      c[ORIGIN] = next.tick;
+      c[JITTER] = 0;
+    } else if (late < 0) {
       c[ORIGIN] = sample;
       c[JITTER] = 0;
     } else {
       c[ORIGIN] -= late * 0.02;
       c[JITTER] += (late - c[JITTER]) * 0.1;
+      const held = c[HOLD] * Math.pow(HOLD_DECAY, Math.max(0, now - c[HOLD_AT]) / 1000);
+      c[HOLD] = Math.max(held, late);
+      c[HOLD_AT] = now;
     }
   }
 
+  /** Starts the rate fit again at `now` (keeping the rate it had measured). */
+  private restartRate(now: number) {
+    const c = this.clock;
+    c[SINCE] = now;
+    c[SW] = c[ST] = c[SK] = c[STT] = c[STK] = 0;
+  }
+  /** Adds an arrival to the rate fit; once it spans enough, moves the rate there, keeping the clock where it is now. */
+  private fitRate(tick: number, now: number) {
+    const c = this.clock;
+    const t = now - c[SINCE];
+    c[SW] = c[SW] * FORGET + 1;
+    c[ST] = c[ST] * FORGET + t;
+    c[SK] = c[SK] * FORGET + tick;
+    c[STT] = c[STT] * FORGET + t * t;
+    c[STK] = c[STK] * FORGET + t * tick;
+    if (c[SW] < RATE_ARRIVALS) return;
+    const varT = c[STT] * c[SW] - c[ST] * c[ST];
+    if (!(varT > c[SW] * c[SW] * RATE_SPAN_MS * RATE_SPAN_MS / 12)) return;
+    const nominal = 1 / this.tickMs;
+    let fit = Math.min(nominal * 1.5, Math.max(nominal * 0.5, (c[STK] * c[SW] - c[ST] * c[SK]) / varT));
+    // A stream within a few percent of its nominal rate plays at exactly that rate (the fit's own noise is that big).
+    if (Math.abs(fit - nominal) < nominal * RATE_DEADBAND) fit = nominal;
+    // The clock's estimate at `now` is ORIGIN + t·RATE: unchanged by the new rate.
+    c[ORIGIN] -= t * (fit - c[RATE]);
+    c[RATE] = fit;
+  }
   /** The tick drawn at `now`: steady, never past the newest arrival, never back. */
   tickAt(now: number) {
     this.reach(now);
@@ -145,12 +199,12 @@ export class SnapshotPair {
       c[REACHED] = c[NEWEST];
       return;
     }
-    let target = Math.min(c[NEWEST], Math.max(c[DRAWN], now / this.tickMs + c[ORIGIN] - c[GAP] - 2 * c[JITTER] - MARGIN));
+    let target = Math.min(c[NEWEST], Math.max(c[DRAWN], (now - c[SINCE]) * c[RATE] + c[ORIGIN] - c[GAP] - Math.max(2 * c[JITTER], c[HOLD] * Math.pow(HOLD_DECAY, Math.max(0, now - c[HOLD_AT]) / 1000)) - MARGIN));
     const since = now - c[DRAWN_AT];
     if (since >= 0 && since < SNAP_MS && (target - c[DRAWN]) * this.tickMs < SNAP_MS) {
       // Queue overflow discards positions before prevTick. Slewing through those ticks would
       // pin alpha at zero until the clock catches up to the oldest position we can draw.
-      const limit = c[DRAWN] + (since / this.tickMs) * CATCH_UP;
+      const limit = c[DRAWN] + since * c[RATE] * CATCH_UP;
       const oldest = this.current ? Math.min(this.prevTick, this.current.tick) : c[DRAWN];
       target = Math.min(target, Math.max(oldest, limit));
     }

@@ -50,8 +50,9 @@ describe("SnapshotPair", () => {
       pair.advance(now);
       if (now >= 100) drawn.push(pair.prevTick + (pair.current!.tick - pair.prevTick) * pair.alpha(now));
     }
-    // Every frame moves the drawn tick on by the frame's time (half a tick), none stalls or jumps.
-    for (let i = 1; i < drawn.length; i++) expect(drawn[i] - drawn[i - 1]).toBeCloseTo(0.5, 5);
+    // Every frame moves the drawn tick on by the frame's time (half a tick; the burst hold's slow decay
+    // adds well under 1%), none stalls or jumps.
+    for (let i = 1; i < drawn.length; i++) expect(drawn[i] - drawn[i - 1]).toBeCloseTo(0.5, 2);
     // And no further behind the newest than the gap and the jitter call for.
     expect(tick - 1 - drawn[drawn.length - 1]).toBeLessThan(4);
   });
@@ -74,8 +75,37 @@ describe("SnapshotPair", () => {
       if (now > 200 && Number.isFinite(prev)) most = Math.max(most, drawn - prev);
       prev = drawn;
     }
-    // A 5 ms frame is half a tick; catching up runs at most a quarter faster.
-    expect(most).toBeLessThanOrEqual(0.5 * 1.25 + 1e-9);
+    // A 5 ms frame is half a tick; catching up runs at most a quarter faster than the measured rate,
+    // which the late run's end nudges a few percent above the nominal one.
+    expect(most).toBeLessThanOrEqual(0.5 * 1.25 * 1.1);
+  });
+
+  test("plays a slow, bursty stream at the rate it delivers instead of swinging slow and fast", () => {
+    // Nominal 60 Hz, but the worker delivers 85% of that, posting 1–4 ticks at a time.
+    const nominal = 1000 / 60, real = nominal / 0.85;
+    const pair = new SnapshotPair(50, nominal);
+    let posted = -1, nextPost = 0, seed = 1;
+    const speeds: number[] = [];
+    let mark = NaN, markAt = 0;
+    for (let now = 0; now <= 15000; now += nominal) {
+      while (nextPost <= now) {
+        for (let k = posted + 1; k <= Math.floor(nextPost / real); k++) pair.push(snap(k, [[1, k % 1000]]), now), (posted = k);
+        seed = (seed * 16807) % 2147483647;
+        nextPost += real * (1 + (seed % 4));
+      }
+      pair.advance(now);
+      if (now < 4000) continue;
+      const drawn = pair.tickAt(now);
+      if (!Number.isFinite(mark)) [mark, markAt] = [drawn, now];
+      else if (now - markAt >= 150) {
+        speeds.push(((drawn - mark) * nominal) / (now - markAt) / 0.85);
+        [mark, markAt] = [drawn, now];
+      }
+    }
+    // Every 150 ms window plays near the delivered rate: the clock assuming 60 Hz swung between
+    // ~0.87 and ~1.15 of it, every second or two, which reads as everyone stuttering in step.
+    expect(Math.min(...speeds)).toBeGreaterThan(0.9);
+    expect(Math.max(...speeds)).toBeLessThan(1.1);
   });
 
   test("holds at the newest snapshot when arrivals stop, then follows the stream again", () => {
