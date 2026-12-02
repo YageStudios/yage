@@ -106,6 +106,39 @@ describe("ChunkHost", () => {
     expect(gidsIn(host, 1, 0)).toEqual([41]);
   });
 
+  test("a live arrival can reuse an in-flight walker's slot without hiding either", () => {
+    const module = { ...testModule({
+      "0,0": [{ gid: 41, x: 100, y: 10, vx: 2 }],
+      "1,0": [{ gid: 42, x: -3, y: 10, vx: -2 }],
+    }, 1), lockstep: 3, warmEvery: 1 };
+    const host = new ChunkHost(module), client = connect(host);
+    for (const cx of [0, 1]) {
+      client.send(encodeGenerate(cx, 0, 1));
+      client.send(encodeTier(cx, 0, Tier.Hot, 1));
+    }
+    client.send(encodeLimit(10));
+    for (let i = 0; i < 8; i++) host.tick();
+    const at = client.all(Op.Snapshot).find(({ snapshot }) => snapshot.cx === 0 && snapshot.tick === 4)!.snapshot;
+    expect([...at.gid]).toEqual([42, 41]);
+    expect([...at.tint]).toEqual([1, 1]);
+  });
+
+  test("a leaver with a different gid from the last drawn slot never ghosts its predecessor", () => {
+    const module = { ...testModule({ "0,0": [{ gid: 41, x: 102, y: 10, vx: 2 }] }), lockstep: 3, warmEvery: 1 };
+    const host = new ChunkHost(module), client = connect(host);
+    for (const cx of [0, 1]) {
+      client.send(encodeGenerate(cx, 0, 1));
+      client.send(encodeTier(cx, 0, Tier.Hot, 1));
+    }
+    client.send(encodeLimit(10));
+    host.tick();
+    const source = host.chunks.get(spaceChunkKey(0, 0, 0))!;
+    source.world(TestGid).store.id[0] = 42;
+    host.tick();
+    const at = client.all(Op.Snapshot).find(({ snapshot }) => snapshot.cx === 0 && snapshot.tick === 1)!.snapshot;
+    expect([...at.gid]).not.toContain(41);
+  });
+
   test("generates a chunk, reports Ready, and snapshots it while hot", () => {
     const host = new ChunkHost(testModule({ "0,0": [{ x: 10, y: 20, vx: 1, gid: 41 }] }));
     const client = connect(host);

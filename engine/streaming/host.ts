@@ -214,8 +214,8 @@ export interface ChunkModule {
   deserialize?(bytes: Uint8Array, cx: number, cy: number, space: number): World;
   step(world: World, ctx: StepContext): void;
   /**
-   * Fills a snapshot. Slots are entity ids, one past the highest living one (snapshotSlots), and
-   * arrive with `tint` set to EMPTY_SLOT; write every live entity that should be drawn at its id:
+   * Fills a snapshot. Live slots are entity ids; the host may reserve trailing slots for in-flight
+   * walkers. Slots arrive with `tint` set to EMPTY_SLOT. Write each visible live entity at its id:
    * `x`/`y` in chunk-local units × POSITION_SCALE, `sprite`, `tint` and `gid`.
    */
   render(world: World, snapshot: Snapshot): void;
@@ -325,13 +325,13 @@ type Chunk = {
   /**
    * Lockstep: who left for a neighbour and has not landed there yet (a hand-off lands `lead` ticks
    * on, and steps on from where it left), still drawn here meanwhile where they left, so someone
-   * crossing a chunk edge never blinks out. Flat, GHOST numbers each: slot, gid, x and y (snapshot
+   * crossing a chunk edge never blinks out. Flat, GHOST numbers each: gid, x and y (snapshot
    * units), sprite, tint, until (the landing tick).
    */
   ghosts: number[];
 };
 
-const GHOST = 7;
+const GHOST = 6;
 
 /** A buffer of at least `need` bytes: `buffer` when it holds them, else a new one (a power of two, so it grows seldom). */
 const atLeast = (buffer: Uint8Array | null, need: number) => {
@@ -1534,13 +1534,15 @@ export class ChunkHost {
     const chunk = this.chunks.get(key);
     if (!chunk) return;
     if (chunk.wireTick !== tick) {
-      const slots = Math.max(snapshotSlots(chunk.world), chunk.ghosts.length ? this.ghostTop(chunk, tick) + 1 : 0);
+      const liveSlots = snapshotSlots(chunk.world);
+      if (chunk.ghosts.length) this.pruneGhosts(chunk, tick);
+      const slots = liveSlots + chunk.ghosts.length / GHOST;
       let snapshot = chunk.snapshot;
       if (snapshot && snapshot.count === slots && snapshot.space === chunk.space && snapshot.cx === chunk.cx && snapshot.cy === chunk.cy) clearSnapshot(snapshot, tick);
       else snapshot = chunk.snapshot = createSnapshot(chunk.cx, chunk.cy, tick, slots, chunk.space);
       snapshot.tint.fill(EMPTY_SLOT);
       this.module.render(chunk.world, snapshot);
-      if (chunk.ghosts.length) this.drawGhosts(chunk, snapshot);
+      if (chunk.ghosts.length) this.drawGhosts(chunk, snapshot, liveSlots);
       const extra = this.module.overlay?.(chunk.world, snapshot);
       if (extra) {
         chunk.overlay = atLeast(chunk.overlay, extra.byteLength + 16);
@@ -1665,44 +1667,42 @@ export class ChunkHost {
     if (!last) return;
     const xs = this.positionXs(chunk.world);
     const ys = this.positionYs(chunk.world);
+    const gids = this.gidColumn(chunk.world);
     const from = this.running, until = from + this.lead;
     // Landed ones go first: a chunk nobody watches builds no snapshot to drop them in.
-    if (chunk.ghosts.length) this.ghostTop(chunk, from);
+    if (chunk.ghosts.length) this.pruneGhosts(chunk, from);
     const ghosts = chunk.ghosts;
     for (let i = 0; i < eids.length; i++) {
       const eid = eids[i];
-      if (eid >= last.count || last.tint[eid] === EMPTY_SLOT || !last.gid[eid]) continue;
+      if (eid >= last.count || last.tint[eid] === EMPTY_SLOT || last.gid[eid] !== gids[eid]) continue;
       const x = Math.max(-32768, Math.min(32767, Math.round(xs[eid] * POSITION_SCALE)));
       const y = Math.max(-32768, Math.min(32767, Math.round(ys[eid] * POSITION_SCALE)));
-      ghosts.push(eid, last.gid[eid], x, y, last.sprite[eid], last.tint[eid], until);
+      ghosts.push(last.gid[eid], x, y, last.sprite[eid], last.tint[eid], until);
     }
   }
 
-  /** Drops the chunk's landed ghosts; the highest slot of those left, -1 when none. */
-  private ghostTop(chunk: Chunk, tick: number) {
+  /** Drops the chunk's landed ghosts. */
+  private pruneGhosts(chunk: Chunk, tick: number) {
     const ghosts = chunk.ghosts;
-    let kept = 0, top = -1;
+    let kept = 0;
     for (let i = 0; i < ghosts.length; i += GHOST) {
-      if (ghosts[i + 6] <= tick) continue;
+      if (ghosts[i + 5] <= tick) continue;
       if (kept !== i) for (let k = 0; k < GHOST; k++) ghosts[kept + k] = ghosts[i + k];
-      if (ghosts[i] > top) top = ghosts[i];
       kept += GHOST;
     }
     ghosts.length = kept;
-    return top;
   }
 
-  /** Writes the ghosts into the chunk's snapshot, in slots nobody here took since. */
-  private drawGhosts(chunk: Chunk, snapshot: Snapshot) {
+  /** Live slots may have been reused, even by a hidden entity with a slot-indexed overlay. */
+  private drawGhosts(chunk: Chunk, snapshot: Snapshot, slot: number) {
     const ghosts = chunk.ghosts;
     for (let i = 0; i < ghosts.length; i += GHOST) {
-      const eid = ghosts[i];
-      if (snapshot.tint[eid] !== EMPTY_SLOT) continue;
-      snapshot.gid[eid] = ghosts[i + 1];
-      snapshot.x[eid] = ghosts[i + 2];
-      snapshot.y[eid] = ghosts[i + 3];
-      snapshot.sprite[eid] = ghosts[i + 4];
-      snapshot.tint[eid] = ghosts[i + 5];
+      snapshot.gid[slot] = ghosts[i];
+      snapshot.x[slot] = ghosts[i + 1];
+      snapshot.y[slot] = ghosts[i + 2];
+      snapshot.sprite[slot] = ghosts[i + 3];
+      snapshot.tint[slot] = ghosts[i + 4];
+      slot++;
     }
   }
 
