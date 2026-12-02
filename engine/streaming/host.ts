@@ -324,14 +324,14 @@ type Chunk = {
   overlayLength: number;
   /**
    * Lockstep: who left for a neighbour and has not landed there yet (a hand-off lands `lead` ticks
-   * on, and steps on from where it left), still drawn here meanwhile where they left, so someone
-   * crossing a chunk edge never blinks out. Flat, GHOST numbers each: gid, x and y (snapshot
-   * units), sprite, tint, until (the landing tick).
+   * on), still drawn here meanwhile, walking on the way they were heading, so someone crossing a
+   * chunk edge neither blinks out nor stalls. Flat, GHOST numbers each: gid, x and y where they left
+   * (snapshot units), their motion a tick, sprite, tint, the tick they left, until (the landing tick).
    */
   ghosts: number[];
 };
 
-const GHOST = 6;
+const GHOST = 9;
 
 /** A buffer of at least `need` bytes: `buffer` when it holds them, else a new one (a power of two, so it grows seldom). */
 const atLeast = (buffer: Uint8Array | null, need: number) => {
@@ -1542,7 +1542,7 @@ export class ChunkHost {
       else snapshot = chunk.snapshot = createSnapshot(chunk.cx, chunk.cy, tick, slots, chunk.space);
       snapshot.tint.fill(EMPTY_SLOT);
       this.module.render(chunk.world, snapshot);
-      if (chunk.ghosts.length) this.drawGhosts(chunk, snapshot, liveSlots);
+      if (chunk.ghosts.length) this.drawGhosts(chunk, snapshot, liveSlots, tick);
       const extra = this.module.overlay?.(chunk.world, snapshot);
       if (extra) {
         chunk.overlay = atLeast(chunk.overlay, extra.byteLength + 16);
@@ -1658,9 +1658,10 @@ export class ChunkHost {
   }
 
   /**
-   * Leavers still drawn where they left until their hand-off lands (the run holds them there too: the
-   * rows land as taken); presentation only. Drawn as the chunk's last snapshot drew them, so someone
-   * hidden stays hidden.
+   * Leavers still drawn until their hand-off lands, moved on each tick by the motion they had since
+   * the chunk's last snapshot (a game whose walkers keep to their route's timing lands them about
+   * there); presentation only. Drawn as that snapshot drew them, so someone hidden stays hidden; one
+   * who moved further than the hand-off margin since then (a teleport) is held where they left.
    */
   private keepGhosts(chunk: Chunk, eids: readonly number[]) {
     const last = chunk.snapshot;
@@ -1668,16 +1669,21 @@ export class ChunkHost {
     const xs = this.positionXs(chunk.world);
     const ys = this.positionYs(chunk.world);
     const gids = this.gidColumn(chunk.world);
-    const from = this.running, until = from + this.lead;
+    const from = this.running, until = from + this.lead, since = from - last.tick;
+    const reach = this.module.margin * POSITION_SCALE;
     // Landed ones go first: a chunk nobody watches builds no snapshot to drop them in.
     if (chunk.ghosts.length) this.pruneGhosts(chunk, from);
     const ghosts = chunk.ghosts;
     for (let i = 0; i < eids.length; i++) {
       const eid = eids[i];
       if (eid >= last.count || last.tint[eid] === EMPTY_SLOT || last.gid[eid] !== gids[eid]) continue;
-      const x = Math.max(-32768, Math.min(32767, Math.round(xs[eid] * POSITION_SCALE)));
-      const y = Math.max(-32768, Math.min(32767, Math.round(ys[eid] * POSITION_SCALE)));
-      ghosts.push(last.gid[eid], x, y, last.sprite[eid], last.tint[eid], until);
+      const x = xs[eid] * POSITION_SCALE, y = ys[eid] * POSITION_SCALE;
+      let vx = 0, vy = 0;
+      if (since > 0 && Math.abs(x - last.x[eid]) <= reach && Math.abs(y - last.y[eid]) <= reach) {
+        vx = (x - last.x[eid]) / since;
+        vy = (y - last.y[eid]) / since;
+      }
+      ghosts.push(last.gid[eid], x, y, vx, vy, last.sprite[eid], last.tint[eid], from, until);
     }
   }
 
@@ -1686,7 +1692,7 @@ export class ChunkHost {
     const ghosts = chunk.ghosts;
     let kept = 0;
     for (let i = 0; i < ghosts.length; i += GHOST) {
-      if (ghosts[i + 5] <= tick) continue;
+      if (ghosts[i + 8] <= tick) continue;
       if (kept !== i) for (let k = 0; k < GHOST; k++) ghosts[kept + k] = ghosts[i + k];
       kept += GHOST;
     }
@@ -1694,14 +1700,15 @@ export class ChunkHost {
   }
 
   /** Live slots may have been reused, even by a hidden entity with a slot-indexed overlay. */
-  private drawGhosts(chunk: Chunk, snapshot: Snapshot, slot: number) {
+  private drawGhosts(chunk: Chunk, snapshot: Snapshot, slot: number, tick: number) {
     const ghosts = chunk.ghosts;
     for (let i = 0; i < ghosts.length; i += GHOST) {
+      const ticks = tick - ghosts[i + 7];
       snapshot.gid[slot] = ghosts[i];
-      snapshot.x[slot] = ghosts[i + 1];
-      snapshot.y[slot] = ghosts[i + 2];
-      snapshot.sprite[slot] = ghosts[i + 3];
-      snapshot.tint[slot] = ghosts[i + 4];
+      snapshot.x[slot] = Math.max(-32768, Math.min(32767, Math.round(ghosts[i + 1] + ghosts[i + 3] * ticks)));
+      snapshot.y[slot] = Math.max(-32768, Math.min(32767, Math.round(ghosts[i + 2] + ghosts[i + 4] * ticks)));
+      snapshot.sprite[slot] = ghosts[i + 5];
+      snapshot.tint[slot] = ghosts[i + 6];
       slot++;
     }
   }

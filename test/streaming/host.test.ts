@@ -83,6 +83,9 @@ describe("ChunkHost", () => {
     // A hand-off lands `lead` ticks on; meanwhile the walker is in neither chunk's world, and both
     // chunks' snapshots left them out, so they blinked out for those ticks at every chunk edge.
     const module = { ...testModule({ "0,0": [{ x: 50, y: 30, vx: 2, gid: 41 }, { x: 20, y: 20, gid: 7 }] }), lockstep: 3, warmEvery: 1 };
+    // Like a game's walkers that keep to their route's timing: one landing a hand-off late is where
+    // they would have walked to meanwhile (it left after its step, and lands before this tick's).
+    module.arrived = (world, eid) => void (world(TestPos).store.x[eid] += world(TestVel).store.vx[eid] * (module.lockstep - 1));
     const host = new ChunkHost(module), client = connect(host);
     for (const cx of [0, 1]) client.send(encodeGenerate(cx, 0, 1)), client.send(encodeTier(cx, 0, Tier.Hot, 1));
     client.send(encodeLimit(80));
@@ -97,12 +100,11 @@ describe("ChunkHost", () => {
         }
     const ticks = [...new Set(client.all(Op.Snapshot).map((m) => m.snapshot.tick))].sort((a, b) => a - b);
     expect(ticks.length).toBeGreaterThan(25);
-    // Drawn on every tick, by one chunk at a time, never stepping back: held where they left while the
-    // hand-off is in flight (as the run holds them), then walking on from there.
+    // Drawn on every tick, by one chunk at a time, walking on two units a tick through the crossing:
+    // neither held (a stutter) nor jumping while the hand-off is in flight.
     for (const tick of ticks) expect(shown.get(tick), `tick ${tick}`).toHaveLength(1);
     const xs = ticks.map((t) => shown.get(t)![0]);
-    for (let i = 1; i < xs.length; i++) expect([0, 2]).toContain(xs[i] - xs[i - 1]);
-    expect(xs.filter((x, i) => i && x === xs[i - 1])).toHaveLength(module.lockstep - 1);
+    for (let i = 1; i < xs.length; i++) expect(xs[i] - xs[i - 1], `tick ${ticks[i]}`).toBeCloseTo(2, 5);
     expect(gidsIn(host, 1, 0)).toEqual([41]);
   });
 
