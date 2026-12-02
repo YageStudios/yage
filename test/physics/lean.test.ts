@@ -147,6 +147,30 @@ describe("lean physics", () => {
     Kind.dispose(world);
   });
 
+  test("a dynamic ball slides across the joint of two stepped mesh boxes like fixed cuboids", () => {
+    const run = (mesh: boolean) => {
+      const world = Kind.create();
+      try {
+        const eid = spawn(world, -12, 0, 20, 8);
+        armLeanPhysics(world, { dt: DT, build(state) {
+          for (const x of [-10, 10]) {
+            if (mesh) addFixedBox(state, x, 6, 11, 4);
+            else state.world!.createCollider(RAPIER.ColliderDesc.cuboid(11, 4)
+              .setTranslation(x, 6).setCollisionGroups(0x00010002).setFriction(0));
+          }
+        } });
+        for (let i = 0; i < 13; i++) step(world);
+        const pos = world(PhysicsTestPos).store;
+        return [pos.x[eid], pos.y[eid]];
+      } finally { Kind.dispose(world); }
+    };
+    const [x, y] = run(true), [referenceX, referenceY] = run(false);
+    expect(x).toBeGreaterThan(5);
+    expect(y).toBeLessThan(1.05);
+    expect(x).toBeCloseTo(referenceX, 1);
+    expect(y).toBeCloseTo(referenceY, 1);
+  });
+
   test("ground speed slows a walker where it stands, and only there", () => {
     const world = Kind.create();
     try {
