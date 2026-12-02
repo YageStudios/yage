@@ -278,6 +278,8 @@ export interface ChunkModule {
    * and the tick it applies at, at least 1), held at tick 0 until the client's first Limit.
    */
   lockstep?: number;
+  /** Extrapolate in-flight walkers for modules whose simulation catches up on arrival. */
+  extrapolateHandoffs?: boolean;
   /**
    * Lockstep: the chunks entities may walk into; walking anywhere else bounces, loaded or not.
    * Any other chunk is sealed: its people bounce at its edges and its posts are dropped. Defaults to all.
@@ -312,6 +314,7 @@ type Chunk = {
   ctx: StepContext | null;
   /** Its last built snapshot, refilled when the next has as many slots (render and overlay keep neither). */
   snapshot: Snapshot | null;
+  nextSnapshotTick: number;
   /**
    * sendSnapshots: the tick the snapshot's message (`wireLength` bytes of `wire`) and its overlay's
    * (`overlayLength` of `overlay`, 0: none) were built for, in buffers of the chunk's own, rewritten
@@ -1197,7 +1200,7 @@ export class ChunkHost {
     const key = spaceChunkKey(space, cx, cy);
     // `key` starts null and is set after: a field made from a number holds it unboxed, and every use
     // (Map lookups, calls) boxes it again; this way it keeps the key's one heap number (keys pass 2^31).
-    const chunk: Chunk = { key: null as unknown as number, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, wireTick: -1, wire: null, wireLength: 0, overlay: null, overlayLength: 0, ghosts: [] };
+    const chunk: Chunk = { key: null as unknown as number, space, cx, cy, world, phase: chunkHash(cx, cy, space) % this.module.warmEvery, lastStep: -1, touched: ++this.epoch, ctx: null, snapshot: null, nextSnapshotTick: -1, wireTick: -1, wire: null, wireLength: 0, overlay: null, overlayLength: 0, ghosts: [] };
     chunk.key = key;
     this.chunks.set(key, chunk);
     this.chunkOf.set(world, chunk);
@@ -1552,6 +1555,9 @@ export class ChunkHost {
       chunk.wire = atLeast(chunk.wire, packedSnapshotBytes(snapshot));
       chunk.wireLength = packSnapshotInto(snapshot, chunk.wire);
       chunk.wireTick = tick;
+      chunk.nextSnapshotTick = tick + subscription.snapshotEvery;
+    } else {
+      chunk.nextSnapshotTick = Math.min(chunk.nextSnapshotTick, tick + subscription.snapshotEvery);
     }
     const at = this.sendCount++;
     this.sendTo[at] = this.sendConnection!;
@@ -1679,7 +1685,7 @@ export class ChunkHost {
       if (eid >= last.count || last.tint[eid] === EMPTY_SLOT || last.gid[eid] !== gids[eid]) continue;
       const x = xs[eid] * POSITION_SCALE, y = ys[eid] * POSITION_SCALE;
       let vx = 0, vy = 0;
-      if (since > 0 && Math.abs(x - last.x[eid]) <= reach && Math.abs(y - last.y[eid]) <= reach) {
+      if (this.module.extrapolateHandoffs && from <= chunk.nextSnapshotTick && since > 0 && Math.abs(x - last.x[eid]) <= reach && Math.abs(y - last.y[eid]) <= reach) {
         vx = (x - last.x[eid]) / since;
         vy = (y - last.y[eid]) / since;
       }
