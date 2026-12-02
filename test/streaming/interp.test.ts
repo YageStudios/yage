@@ -56,6 +56,28 @@ describe("SnapshotPair", () => {
     expect(tick - 1 - drawn[drawn.length - 1]).toBeLessThan(4);
   });
 
+  test("eases ahead instead of jumping when a prompt arrival follows late ones", () => {
+    // One tick per 10 ms, arriving every tick; a run of late arrivals (up to 60 ms) grows the jitter
+    // margin, then one arrives early and resets it: the drawn tick catches up, never skips.
+    const pair = new SnapshotPair(10);
+    pair.push(snap(0, [[1, 0]]), 0);
+    let prev = NaN;
+    let most = 0;
+    for (let tick = 1, now = 5; now <= 1500; now += 5) {
+      const lateness = now < 600 ? (tick % 4) * 20 : now < 610 ? -20 : 0;
+      while (tick * 10 + lateness <= now) {
+        pair.push(snap(tick, [[1, tick]]), now);
+        tick++;
+      }
+      pair.advance(now);
+      const drawn = pair.tickAt(now);
+      if (now > 200 && Number.isFinite(prev)) most = Math.max(most, drawn - prev);
+      prev = drawn;
+    }
+    // A 5 ms frame is half a tick; catching up runs at most a quarter faster.
+    expect(most).toBeLessThanOrEqual(0.5 * 1.25 + 1e-9);
+  });
+
   test("holds at the newest snapshot when arrivals stop, then follows the stream again", () => {
     const pair = new SnapshotPair(10);
     for (let t = 0; t <= 10; t++) pair.push(snap(t, [[1, t]]), t * 10);

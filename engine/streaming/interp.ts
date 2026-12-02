@@ -17,6 +17,10 @@ import { copySnapshot, EMPTY_SLOT, type Snapshot } from "./protocol";
 
 /** Ticks behind the newest arrival kept besides the gap and the measured jitter. */
 const MARGIN = 0.5;
+/** How much faster than real time the drawn tick may run to catch up with the clock's estimate. */
+const CATCH_UP = 1.25;
+/** A lag (or a gap between draws) longer than this is skipped at once instead of caught up (ms). */
+const SNAP_MS = 1000;
 
 /** Snapshots kept waiting for the drawn tick before the oldest are applied regardless. */
 const QUEUE_LIMIT = 32;
@@ -30,12 +34,14 @@ const SPARE_LIMIT = 8;
 // SnapshotPair.clock slots: a double in an object field is a fresh heap number on every write
 // (V8 here keeps no unboxed double fields), and these are written per chunk per frame.
 const RECEIVED_AT = 0, INTERVAL = 1, NEWEST = 2, GAP = 3, ORIGIN = 4, JITTER = 5, DRAWN = 6, REACHED = 7;
+/** When `DRAWN` was last moved (`advance`'s `now`). */
+const DRAWN_AT = 9;
 /** `clock[PAIR_ALPHA]` is `alphaNow`, read without a getter call. */
 export const PAIR_ALPHA = 8;
 
 export class SnapshotPair {
   /** The pair's fractional numbers (slots above); read `alphaNow` as `clock[PAIR_ALPHA]` in hot code. */
-  readonly clock = new Float64Array(9);
+  readonly clock = new Float64Array(10);
   current: Snapshot | null = null;
   /** Previous positions, aligned to `current` (length ≥ current.count). */
   prevX = new Int16Array(0);
@@ -77,6 +83,7 @@ export class SnapshotPair {
     c[INTERVAL] = expectedInterval;
     c[GAP] = 1;
     c[REACHED] = NaN;
+    c[DRAWN_AT] = NaN;
     c[PAIR_ALPHA] = 0.5;
     this.tickMs = Math.max(1e-3, tickInterval);
   }
@@ -98,6 +105,7 @@ export class SnapshotPair {
       while (this.queued) this.recycle(this.dequeue());
       this.apply(this.own(next));
       c[NEWEST] = c[DRAWN] = next.tick;
+      c[DRAWN_AT] = now;
       c[ORIGIN] = sample;
       c[JITTER] = 0;
       return;
@@ -109,7 +117,8 @@ export class SnapshotPair {
     // A render stall must not grow a long stale tail: past the bound, the oldest are reached at once.
     while (this.queued > QUEUE_LIMIT) this.apply(this.dequeue());
     const late = c[ORIGIN] - sample;
-    // Earlier than ever (or long late: a pause, a stall): the clock follows at once.
+    // Earlier than ever (or long late: a pause, a stall): the clock follows at once (`reach` eases the
+    // drawn tick there).
     if (late < 0 || late > c[GAP] + 250 / this.tickMs) {
       c[ORIGIN] = sample;
       c[JITTER] = 0;
@@ -124,11 +133,24 @@ export class SnapshotPair {
     this.reach(now);
     return this.clock[REACHED];
   }
-  /** Sets `reached` to the drawn tick at `now` (a field: a fractional tick returned from a call is a new heap number). */
+  /**
+   * Sets `reached` to the drawn tick at `now` (a field: a fractional tick returned from a call is a new heap number).
+   * When the clock's estimate moves ahead (a prompt arrival after late ones), the drawn tick catches up at
+   * CATCH_UP times real speed instead of skipping there, so people never visibly jump; a lag past SNAP_MS
+   * (a pause, a hidden tab) is skipped at once.
+   */
   private reach(now: number) {
     const c = this.clock;
-    if (!Number.isFinite(now)) c[REACHED] = c[NEWEST];
-    else c[REACHED] = Math.min(c[NEWEST], Math.max(c[DRAWN], now / this.tickMs + c[ORIGIN] - c[GAP] - 2 * c[JITTER] - MARGIN));
+    if (!Number.isFinite(now)) {
+      c[REACHED] = c[NEWEST];
+      return;
+    }
+    let target = Math.min(c[NEWEST], Math.max(c[DRAWN], now / this.tickMs + c[ORIGIN] - c[GAP] - 2 * c[JITTER] - MARGIN));
+    const since = now - c[DRAWN_AT];
+    if (since >= 0 && since < SNAP_MS && (target - c[DRAWN]) * this.tickMs < SNAP_MS) {
+      target = Math.min(target, c[DRAWN] + (since / this.tickMs) * CATCH_UP);
+    }
+    c[REACHED] = target;
   }
 
   /** Moves the drawn tick to `now`, releasing the snapshots it reached; true if `current` changed. */
@@ -137,6 +159,7 @@ export class SnapshotPair {
     this.reach(now);
     const c = this.clock;
     c[DRAWN] = c[REACHED];
+    if (Number.isFinite(now)) c[DRAWN_AT] = now;
     while (this.queued && this.current!.tick < c[DRAWN]) this.apply(this.dequeue());
     return this.version !== before;
   }
