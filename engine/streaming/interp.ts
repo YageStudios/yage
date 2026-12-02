@@ -128,7 +128,6 @@ export class SnapshotPair {
       c[JITTER] = 0;
       return;
     }
-    this.fitRate(next.tick, now);
     const sample = next.tick - (now - c[SINCE]) * c[RATE];
     c[GAP] = next.tick - c[NEWEST];
     c[NEWEST] = next.tick;
@@ -144,7 +143,9 @@ export class SnapshotPair {
       this.restartRate(now);
       c[ORIGIN] = next.tick;
       c[JITTER] = 0;
-    } else if (late < 0) {
+      return;
+    }
+    if (late < 0) {
       c[ORIGIN] = sample;
       c[JITTER] = 0;
     } else {
@@ -154,11 +155,14 @@ export class SnapshotPair {
       c[HOLD] = Math.max(held, late);
       c[HOLD_AT] = now;
     }
+    this.fitRate(next.tick, now);
   }
 
   /** Starts the rate fit again at `now` (keeping the rate it had measured). */
   private restartRate(now: number) {
     const c = this.clock;
+    c[HOLD] = 0;
+    c[HOLD_AT] = now;
     c[SINCE] = now;
     c[SW] = c[ST] = c[SK] = c[STT] = c[STK] = 0;
   }

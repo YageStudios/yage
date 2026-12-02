@@ -108,6 +108,29 @@ describe("SnapshotPair", () => {
     expect(Math.max(...speeds)).toBeLessThan(1.1);
   });
 
+  test("keeps the measured rate across a pause without fitting the paused time", () => {
+    const pair = new SnapshotPair(10);
+    for (let tick = 0; tick <= 200; tick++) pair.push(snap(tick, []), tick * 10);
+    for (let tick = 201; tick <= 211; tick++) {
+      const now = 60000 + (tick - 201) * 10;
+      pair.push(snap(tick, []), now);
+      pair.advance(now);
+    }
+    expect(pair.tickAt(60100)).toBeCloseTo(209.5);
+  });
+
+  test("drops the previous stream's burst hold on a stale tick restart", () => {
+    const pair = new SnapshotPair(10);
+    pair.push(snap(10, []), 0);
+    pair.push(snap(11, []), 200);
+    pair.push(snap(0, []), 201);
+    for (let tick = 1; tick <= 10; tick++) {
+      pair.push(snap(tick, []), 201 + tick * 10);
+      pair.advance(201 + tick * 10);
+    }
+    expect(pair.tickAt(301)).toBeCloseTo(8.5);
+  });
+
   test("holds at the newest snapshot when arrivals stop, then follows the stream again", () => {
     const pair = new SnapshotPair(10);
     for (let t = 0; t <= 10; t++) pair.push(snap(t, [[1, t]]), t * 10);
