@@ -1077,6 +1077,20 @@ export const removeLeanBody = (world: World, eid: number): void => {
   if (spareEntries.length < SPARE_ENTRIES) spareEntries.push(entry);
 };
 
+/**
+ * Gives an entity its body at (x, y) now, if the world is armed and it has none yet: for one
+ * handed in from another world, whose position the game may point ahead of where it stands
+ * (a body made on the next step starts there, and jumps). An existing body is left alone.
+ */
+export const seatLeanBody = (world: World, eid: number, x: number, y: number): void => {
+  const state = leanPhysicsOf(world);
+  const physics = state.world;
+  if (!physics || !state.bodies || state.bodies.has(eid) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+  AT[0] = x;
+  AT[1] = y;
+  state.bodies.set(eid, createBody(physics, world(LeanBody).store as any, eid));
+};
+
 /** Moves an entity's body to (x, y) at once, waking it (for tests and teleports; the entity's position is the game's to set). */
 export const placeLeanBody = (world: World, eid: number, x: number, y: number): void => {
   const state = leanPhysicsOf(world);

@@ -17,6 +17,7 @@ import {
   rapierLoaded,
   releaseLeanPhysics,
   releaseLeanPhysicsState,
+  seatLeanBody,
   setLeanStepBudget,
   tileSpeed,
 } from "yage/physics/lean";
@@ -127,6 +128,22 @@ describe("lean physics", () => {
       world(PhysicsTestPos).store.x[eid] = 0;
       expect(armLeanPhysics(world, { dt: DT })).toBe(true);
       expect(() => stepWorld(world)).not.toThrow();
+    } finally { Kind.dispose(world); }
+  });
+  test("a body seated on arrival starts where it stood, not where its position already points", () => {
+    const world = Kind.create();
+    try {
+      spawn(world, -20, 0, -20, 0);
+      step(world);
+      // Handed in standing at the origin, with the game already pointing it 8 ahead.
+      const eid = spawn(world, 8, 0, 8, 0);
+      seatLeanBody(world, eid, 0, 0);
+      step(world);
+      expect(world(PhysicsTestPos).store.x[eid]).toBeCloseTo(SPEED * 1.5 * DT, 3);
+      // Already seated: a second call leaves the body alone.
+      seatLeanBody(world, eid, -5, 0);
+      step(world);
+      expect(world(PhysicsTestPos).store.x[eid]).toBeCloseTo(SPEED * 1.5 * DT + SPEED * DT, 3);
     } finally { Kind.dispose(world); }
   });
   test("loads Rapier once without the asset loader", async () => {
