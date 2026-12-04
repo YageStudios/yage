@@ -170,6 +170,26 @@ describe("ChunkScene poses", () => {
     scene.destroy();
   });
 
+  it("someone walking hunched or up a storey keeps the way they walk; lying or sat faces the viewer", () => {
+    const rigged: ChunkLayerStyle = { ...style, rig: { atlas: PIXI.Texture.EMPTY, grid: [1, 1], neck: 0, follow: 3, ranges: [] } };
+    const scene = new ChunkScene({ chunkSize: 2048, style: rigged });
+    const at = (y: number, tick: number) => {
+      const s = createSnapshot(0, 0, tick, 3);
+      s.gid.set([20, 21, 22]);
+      s.tint.set([0, 0, 0]);
+      s.y.set([y * 8, y * 8, y * 8]);
+      return s;
+    };
+    scene.push(at(10, 0), 0);
+    const layer = scene.view(0, 0).layer!;
+    scene.setPoses(0, 0, [{ slot: 0, pose: POSE.Hunch, turn: 0.28 }, { slot: 1, pose: POSE.Raised, turn: 1 }, { slot: 2, pose: POSE.Lie, turn: 0 }]);
+    // All three walk up the screen, away from the viewer.
+    scene.push(at(4, 1), 1);
+    layer.interpolate(Infinity);
+    expect([...layer.lookArray]).toEqual([LOOK.Back, LOOK.Back, LOOK.Front]);
+    scene.destroy();
+  });
+
   it("the placed entity turns as the page walks it, and a look set from outside shows before the next snapshot", () => {
     const rigged: ChunkLayerStyle = { ...style, rig: { atlas: PIXI.Texture.EMPTY, grid: [1, 1], neck: 0, follow: 3, ranges: [] } };
     const scene = new ChunkScene({ chunkSize: 2048, style: rigged });

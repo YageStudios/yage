@@ -134,6 +134,7 @@ export type PoseKind = (typeof POSE)[keyof typeof POSE];
  */
 export const LOOK = { Front: 0, Right: 1, Back: 2, Left: 3 } as const;
 export type LookKind = (typeof LOOK)[keyof typeof LOOK];
+/** A slot's pose; `look` turns its head (unset: on its feet, Hunch or Raised, the way it last walked; else at the viewer). */
 export type PoseEntry = { slot: number; pose: PoseKind; turn: number; look?: LookKind };
 
 /** A layer's own copy of a setPoses list: its first `n` entries, reused call after call. */
@@ -1663,7 +1664,9 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       if (p.slot >= count) continue;
       this.poseData[p.slot * 2] = p.pose;
       this.poseData[p.slot * 2 + 1] = p.turn;
-      this.lookData[p.slot] = p.look ?? LOOK.Front;
+      // On its feet (hunched, up a storey) it keeps the way it walked unless told; lying, sat or knelt, at the viewer.
+      if (p.look !== undefined) this.lookData[p.slot] = p.look;
+      else if (p.pose !== POSE.Hunch && p.pose !== POSE.Raised) this.lookData[p.slot] = LOOK.Front;
     }
     const snapshot = this.pair.current;
     if (snapshot) this.filterPoses?.(snapshot, this.poseData);
