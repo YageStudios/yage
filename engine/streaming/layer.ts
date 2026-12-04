@@ -1664,9 +1664,12 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       if (p.slot >= count) continue;
       this.poseData[p.slot * 2] = p.pose;
       this.poseData[p.slot * 2 + 1] = p.turn;
-      // On its feet (hunched, up a storey) it keeps the way it walked unless told; lying, sat or knelt, at the viewer.
       if (p.look !== undefined) this.lookData[p.slot] = p.look;
-      else if (p.pose !== POSE.Hunch && p.pose !== POSE.Raised) this.lookData[p.slot] = LOOK.Front;
+      else if (p.pose === POSE.Hunch || p.pose === POSE.Raised) {
+        // A previous entry for this slot may already have overwritten its walked facing.
+        const gid = current && p.slot < current.count ? current.gid[p.slot] : this.placedGid;
+        this.lookData[p.slot] = gid >= 0 ? this.facings?.look(gid) ?? LOOK.Front : LOOK.Front;
+      } else this.lookData[p.slot] = LOOK.Front;
     }
     const snapshot = this.pair.current;
     if (snapshot) this.filterPoses?.(snapshot, this.poseData);

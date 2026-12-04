@@ -182,7 +182,12 @@ describe("ChunkScene poses", () => {
     };
     scene.push(at(10, 0), 0);
     const layer = scene.view(0, 0).layer!;
-    scene.setPoses(0, 0, [{ slot: 0, pose: POSE.Hunch, turn: 0.28 }, { slot: 1, pose: POSE.Raised, turn: 1 }, { slot: 2, pose: POSE.Lie, turn: 0 }]);
+    scene.setPoses(0, 0, [
+      { slot: 0, pose: POSE.Kneel, turn: 1, look: LOOK.Right },
+      { slot: 0, pose: POSE.Hunch, turn: 0.28 },
+      { slot: 1, pose: POSE.Raised, turn: 1 },
+      { slot: 2, pose: POSE.Lie, turn: 0 },
+    ]);
     // All three walk up the screen, away from the viewer.
     scene.push(at(4, 1), 1);
     layer.interpolate(Infinity);
