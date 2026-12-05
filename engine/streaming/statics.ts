@@ -1107,14 +1107,24 @@ export class StaticSet {
   private readonly aheadNow: StaticInstance[] = [];
   /** Where the cull's builds sort from (`nearer`), and its sort and builds, bound once. */
   private readonly sortFrom = new Float64Array(2);
-  private readonly nearer = (a: StaticInstance, b: StaticInstance) => distance(a.bounds, this.sortFrom[0], this.sortFrom[1]) - distance(b.bounds, this.sortFrom[0], this.sortFrom[1]);
+  /** Nearest `sortFrom` first, every instance before any `detail` one (a lamp waits on the buildings round it, never they on it). */
+  private readonly nearer = (a: StaticInstance, b: StaticInstance) =>
+    (a.spec.detail ? 1 : 0) - (b.spec.detail ? 1 : 0) || distance(a.bounds, this.sortFrom[0], this.sortFrom[1]) - distance(b.bounds, this.sortFrom[0], this.sortFrom[1]);
   // withinFrameUs's budgets, in whole microseconds (yage/game/FrameBudget); buildEach takes them so.
   private readonly buildSeen = (budgetUs: number) => this.buildEach(this.seen, budgetUs);
   private readonly buildInView = (budgetUs: number) => this.buildEach(this.seen, Math.max(budgetUs, frameUs(this.buildBudget), frameUs(MIN_STEP_MS)));
   private readonly buildAhead = (budgetUs: number) => this.buildEach(this.aheadNow, budgetUs, false);
+  /** The ahead instances the pan reaches within its lead (`soon`), built with what the in-view builds left of the budget. */
+  private readonly buildSoon = (budgetUs: number) => this.buildEach(this.soonNow, Math.max(budgetUs, this.soonUs), false);
+  /** The unbuilt in the margin that the moving view reaches within AHEAD_LEAD_FRAMES (reused). */
+  private readonly soonNow: StaticInstance[] = [];
+  /** What the in-view builds left of buildBudget this cull, for `soon` (whole microseconds). */
+  private soonUs = 0;
   /** The view's centre at the last cull, for the direction it travels (`hasCentre`: there was one). */
   private readonly lastCentre = new Float64Array(2);
   private hasCentre = false;
+  /** The last cull's view width (world units): a narrower one is a zoom in. */
+  private lastWidth = 0;
 
   /** Far-off chunks' pictures (ChunkScene's `farBake`): told of every instance and change (but `detail` ones), and hiding the instances it draws. */
   far: FarBake | null = null;
@@ -1640,7 +1650,10 @@ export class StaticSet {
     centre[0] = cx;
     centre[1] = cy;
     this.hasCentre = true;
+    const width = view.maxX - view.minX, zoomingIn = width < this.lastWidth;
+    this.lastWidth = width;
     const budgeted = this.buildBudget < Infinity;
+    const cullStarted = performance.now();
     if (!budgeted) {
       if (seen.length) this.buildEach(seen, FRAME_US_MAX);
       empty(seen);
@@ -1655,8 +1668,10 @@ export class StaticSet {
       // each building in once built, so standing hundreds at once buys nothing a frame can show.
       // A few unbuilt are not a backlog: a building not yet built is in no far picture, so it is a
       // gap on screen, and the frame's rationed floor (given to the longest waiter) can leave it
-      // waiting seconds. Those build now, like a view's below the far zoom.
-      if (this.far?.active && seen.length > BUILD_BACKLOG) {
+      // waiting seconds. Those build now, like a view's below the far zoom. Nor is it one while the
+      // view zooms in, or past the pictures' zoom (FarBake.closing): the view is closing on those
+      // buildings, whole-sized, and a rationed floor shows their stand-ins on arrival.
+      if (this.far?.active && !this.far.closing && !zoomingIn && seen.length > BUILD_BACKLOG) {
         const floor = Math.max(this.buildFloor, this.buildBudget);
         withinFrameUs(frameUs(this.buildBudget), this.buildSeen, "statics", frameUs(Math.max(floor, MIN_STEP_MS)));
       } else {
@@ -1667,7 +1682,9 @@ export class StaticSet {
       }
       empty(seen);
     }
-    if (this.far?.active) return;
+    // Under the far pictures' zoom they stand in, and nothing is built ahead; past it (their
+    // hysteresis band, FarBake.closing) a pan shows whole-sized buildings, so they are built ahead as below.
+    if (this.far?.active && !this.far.closing) return;
     // Build ahead: the unbuilt instances within the margin round the view, hidden until a cull sees
     // them, nearest where the view is heading first, within the frame's shared budget and floor.
     const mx = (view.maxX - view.minX) * AHEAD_SHARE, my = (view.maxY - view.minY) * AHEAD_SHARE;
@@ -1686,21 +1703,39 @@ export class StaticSet {
       } else for (const item of this.unbuilt) found.add(item);
       this.ahead = [...found];
     }
-    const ahead = this.aheadNow;
+    const ahead = this.aheadNow, soon = this.soonNow;
     empty(ahead);
+    empty(soon);
+    // Where the view will be AHEAD_LEAD_FRAMES on at its last frame's move, as far as the margin reaches:
+    // what lies between here and there scrolls into view within the lead, and is built as if in view
+    // (with what the in-view builds left of the budget), so a pan meets finished buildings, never empty lots.
+    const lead = moved ? AHEAD_LEAD_FRAMES : 0;
+    const vx = moved ? Math.max(-mx, Math.min(mx, (cx - lastX) * lead)) : 0, vy = moved ? Math.max(-my, Math.min(my, (cy - lastY) * lead)) : 0;
+    const sx0 = view.minX + Math.min(0, vx), sx1 = view.maxX + Math.max(0, vx), sy0 = view.minY + Math.min(0, vy), sy1 = view.maxY + Math.max(0, vy);
+    const swept = vx !== 0 || vy !== 0;
     for (let i = 0; i < this.ahead.length; i++) {
       const item = this.ahead[i];
       if (!this.unbuilt.has(item) || (this.sparse && item.spec.detail)) continue;
       const b = item.bounds;
-      if (b.maxX >= view.minX - mx && b.minX <= view.maxX + mx && b.maxY >= view.minY - my && b.minY <= view.maxY + my) ahead.push(item);
+      if (!(b.maxX >= view.minX - mx && b.minX <= view.maxX + mx && b.maxY >= view.minY - my && b.minY <= view.maxY + my)) continue;
+      if (swept && b.maxX >= sx0 && b.minX <= sx1 && b.maxY >= sy0 && b.minY <= sy1) soon.push(item);
+      else ahead.push(item);
     }
-    if (!ahead.length) return;
-    const lead = moved ? AHEAD_LEAD_FRAMES : 0;
+    if (!ahead.length && !soon.length) return;
     const hx = cx + (moved ? cx - lastX : 0) * lead, hy = cy + (moved ? cy - lastY : 0) * lead;
     this.sortFrom[0] = hx;
     this.sortFrom[1] = hy;
+    const soonFirst = soon.length > 0;
+    if (soonFirst) {
+      soon.sort(this.nearer);
+      this.soonUs = frameUs(Math.max(0, this.buildBudget - (performance.now() - cullStarted)));
+      // The margin's floor goes to these first: they are on screen before the rest of it.
+      withinFrameUs(frameUs(this.buildBudget), this.buildSoon, "statics-ahead", frameUs(Math.max(this.buildFloor, MIN_STEP_MS)));
+      empty(soon);
+    }
+    if (!ahead.length) return;
     ahead.sort(this.nearer);
-    withinFrameUs(frameUs(this.buildBudget), this.buildAhead, "statics-ahead", frameUs(Math.max(this.buildFloor, MIN_STEP_MS)));
+    withinFrameUs(frameUs(this.buildBudget), this.buildAhead, "statics-ahead", soonFirst ? 0 : frameUs(Math.max(this.buildFloor, MIN_STEP_MS)));
   }
 
   /**

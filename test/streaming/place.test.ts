@@ -91,6 +91,24 @@ describe("ChunkLayer place", () => {
     scene.destroy();
   });
 
+  it("a style that is not ready yet is asked as its layer is made and draws nothing until it is", () => {
+    let ready = false, asked = 0;
+    const scene = new ChunkScene({ chunkSize: 2048, style: { ...style, ready: () => (asked++, ready) } });
+    scene.push(snapshot(1, [7], [10]), 0);
+    const layer = scene.view(0, 0).layer!;
+    expect(asked).toBe(1);
+    const drawn = vi.fn();
+    const flush = vi.spyOn(layer, "flushPatches").mockImplementation(drawn);
+    const renderer = {} as PIXI.Renderer;
+    (layer as unknown as { _render: (r: PIXI.Renderer) => void })._render(renderer);
+    expect(drawn).not.toHaveBeenCalled();
+    ready = true;
+    try { (layer as unknown as { _render: (r: PIXI.Renderer) => void })._render(renderer); } catch { /* the stub renderer draws nothing */ }
+    expect(drawn).toHaveBeenCalledTimes(1);
+    flush.mockRestore();
+    scene.destroy();
+  });
+
   it("moving it within the same snapshot uploads its one slot, nothing else; a new snapshot lays it all out again", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style });
     scene.push(snapshot(1, [7, 8, 9], [10, 20, 30]), 0);

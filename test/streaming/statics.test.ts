@@ -339,6 +339,23 @@ describe("ChunkScene static instances", () => {
     // A few unbuilt under the far zoom are gaps in the far picture: they build now, the floor given away.
     expect(builds(3, { farBake: { below: 0.5, budget: 0 } }, 0.1)).toBe(3);
     expect(builds(3, { farBake: { below: 0.5, budget: 0 } }, 0.1)).toBe(3);
+    // Zooming in, or past the far zoom (its pictures still on in the hysteresis band), a backlog is no
+    // backlog: the view is closing on those buildings whole-sized, and they all stand on arrival.
+    const closing = (from: { minX: number; minY: number; maxX: number; maxY: number }, zooms: [number, number]) => {
+      const scene = new ChunkScene({ chunkSize: 100, style, buildStatics: "seen", staticBudget: 3, farBake: { below: 0.5, budget: 0 } });
+      const built: string[] = [];
+      const renderer = { resolution: 1, render: vi.fn() } as unknown as PIXI.Renderer;
+      scene.update(from, 0, { zoom: zooms[0], renderer });
+      scene.setStatics(0, 0, Array.from({ length: 20 }, (_, i) => spec(`s${i}`, (i % 5) * 20, Math.floor(i / 5) * 20, 0, built)));
+      beginFrame();
+      frameSpent(1000);
+      scene.update({ minX: -100, minY: -100, maxX: 200, maxY: 200 }, 0, { zoom: zooms[1], renderer });
+      scene.destroy();
+      return built.length;
+    };
+    expect(closing({ minX: -100, minY: -100, maxX: 200, maxY: 200 }, [0.1, 0.1])).toBeLessThan(20);
+    expect(closing({ minX: -200, minY: -200, maxX: 300, maxY: 300 }, [0.08, 0.1])).toBe(20);
+    expect(closing({ minX: -100, minY: -100, maxX: 200, maxY: 200 }, [0.1, 0.52])).toBe(20);
     resetFrameBudget();
     vi.restoreAllMocks();
   });

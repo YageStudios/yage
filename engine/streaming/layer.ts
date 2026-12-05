@@ -868,6 +868,13 @@ export type ChunkLayerStyle = {
    */
   heights?: PIXI.Texture;
   /**
+   * Whether the style's textures upload without a stall: while it says no, its sprites skip every pass
+   * (a lazily painted atlas painting off the page, rather than painted on the page the frame it is first
+   * drawn). Asked as each layer of the style is made and each draw, so the first ask (a chunk listed ahead of
+   * the view) can begin that painting. Always ready when left out.
+   */
+  ready?: () => boolean;
+  /**
    * How far up its cell (world units) the heights atlas puts the feet, leaving room below them for
    * what reaches out in front of the footprint (a street light's arm); default 0.
    */
@@ -1362,9 +1369,13 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       (mesh as unknown as { _calculateBounds: () => void })._calculateBounds = this._calculateBounds.bind(mesh);
     }
     // Whichever pass draws first (a shadow pass draws ahead of the layer) uploads the moved slots first.
+    const ready = kind.style.ready;
+    // Asked as a layer of the style is made (its chunk listed ahead of the view), so a lazy atlas begins ahead.
+    ready?.();
     for (const mesh of this.companions()) {
       const render = (mesh as unknown as { _render: (renderer: PIXI.Renderer) => void })._render.bind(mesh);
       (mesh as unknown as { _render: (renderer: PIXI.Renderer) => void })._render = (renderer) => {
+        if (ready && !ready()) return;
         this.flushPatches(renderer);
         render(renderer);
       };

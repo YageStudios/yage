@@ -126,6 +126,11 @@ export class FarBake {
   /** The pictures, where the scene's static roots are. */
   readonly root = new PIXI.Container();
   active = false;
+  /**
+   * Active at or past `below` (the hysteresis band on the way in): the view is closing on buildings
+   * whole-sized, so the instances are built as at any zoom past the pictures', never left to their floor.
+   */
+  closing = false;
   private readonly tiles = new ChunkMap<Tile>();
   /** Each chunk's instances: those reaching it. */
   private readonly members = new ChunkMap<Set<FarInstance>>();
@@ -272,6 +277,7 @@ export class FarBake {
   update(renderer: PIXI.Renderer, zoom: number, view: Rect, now = performance.now(), budget = this.options.budget ?? 4) {
     const { below } = this.options;
     const on = this.active ? zoom < below * HYSTERESIS : zoom < below;
+    this.closing = on && zoom >= below;
     if (!on) {
       if (this.active) {
         this.active = false;
