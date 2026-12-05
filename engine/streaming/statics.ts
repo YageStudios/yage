@@ -1029,8 +1029,6 @@ const localInto = (at: number, s: StaticSpec, rise: number) => {
 /** The instances of a scene; see ChunkScene.setStatics. */
 /** The least a waiting cull asks the frame's floor for: any room at all builds the nearest item. */
 const MIN_STEP_MS = 1e-3;
-/** Newly seen instances past which a cull asks for its whole budget, whatever the frame has left. */
-const BUILD_BACKLOG = 16;
 /** How far (world units) past its instance's bounds a ground shadow may reach: drawn while that near the view. */
 const CAST_REACH = 320;
 /**
@@ -1111,7 +1109,6 @@ export class StaticSet {
   private readonly nearer = (a: StaticInstance, b: StaticInstance) =>
     (a.spec.detail ? 1 : 0) - (b.spec.detail ? 1 : 0) || distance(a.bounds, this.sortFrom[0], this.sortFrom[1]) - distance(b.bounds, this.sortFrom[0], this.sortFrom[1]);
   // withinFrameUs's budgets, in whole microseconds (yage/game/FrameBudget); buildEach takes them so.
-  private readonly buildSeen = (budgetUs: number) => this.buildEach(this.seen, budgetUs);
   private readonly buildInView = (budgetUs: number) => this.buildEach(this.seen, Math.max(budgetUs, frameUs(this.buildBudget), frameUs(MIN_STEP_MS)));
   private readonly buildAhead = (budgetUs: number) => this.buildEach(this.aheadNow, budgetUs, false);
   /** The ahead instances the pan reaches within its lead (`soon`), built with what the in-view builds left of the budget. */
@@ -1123,8 +1120,6 @@ export class StaticSet {
   /** The view's centre at the last cull, for the direction it travels (`hasCentre`: there was one). */
   private readonly lastCentre = new Float64Array(2);
   private hasCentre = false;
-  /** The last cull's view width (world units): a narrower one is a zoom in. */
-  private lastWidth = 0;
 
   /** Far-off chunks' pictures (ChunkScene's `farBake`): told of every instance and change (but `detail` ones), and hiding the instances it draws. */
   far: FarBake | null = null;
@@ -1650,8 +1645,6 @@ export class StaticSet {
     centre[0] = cx;
     centre[1] = cy;
     this.hasCentre = true;
-    const width = view.maxX - view.minX, zoomingIn = width < this.lastWidth;
-    this.lastWidth = width;
     const budgeted = this.buildBudget < Infinity;
     const cullStarted = performance.now();
     if (!budgeted) {
@@ -1663,23 +1656,12 @@ export class StaticSet {
       this.sortFrom[0] = cx;
       this.sortFrom[1] = cy;
       seen.sort(this.nearer);
-      // Zoomed out under the far pictures' zoom a backlog waits at the budget: the scene's own far
-      // pictures (the ground's, from the plan) stand in for buildings that small, and a picture takes
-      // each building in once built, so standing hundreds at once buys nothing a frame can show.
-      // A few unbuilt are not a backlog: a building not yet built is in no far picture, so it is a
-      // gap on screen, and the frame's rationed floor (given to the longest waiter) can leave it
-      // waiting seconds. Those build now, like a view's below the far zoom. Nor is it one while the
-      // view zooms in, or past the pictures' zoom (FarBake.closing): the view is closing on those
-      // buildings, whole-sized, and a rationed floor shows their stand-ins on arrival.
-      if (this.far?.active && !this.far.closing && !zoomingIn && seen.length > BUILD_BACKLOG) {
-        const floor = Math.max(this.buildFloor, this.buildBudget);
-        withinFrameUs(frameUs(this.buildBudget), this.buildSeen, "statics", frameUs(Math.max(floor, MIN_STEP_MS)));
-      } else {
-        // In view and unbuilt is an empty lot on screen: it gets the whole budget whatever the frame
-        // has left (a building costs a fraction of a millisecond, so a jump's worth stands in a few
-        // frames). The margin built ahead below keeps a pan from ever getting here.
-        withinFrameUs(frameUs(this.buildBudget), this.buildInView, "statics");
-      }
+      // In view and unbuilt is a gap or a plain stand-in on screen, at every zoom: it gets the
+      // whole budget whatever the frame has left (a building costs a fraction of a millisecond, so
+      // a screenful stands in a few frames). A rationed floor (shared round the frame's builders)
+      // left a zoomed-out screen of stand-ins filling in over seconds. The margin built ahead
+      // below keeps a pan from ever getting here.
+      withinFrameUs(frameUs(this.buildBudget), this.buildInView, "statics");
       empty(seen);
     }
     // Under the far pictures' zoom they stand in, and nothing is built ahead; past it (their
