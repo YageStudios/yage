@@ -276,7 +276,7 @@ describe("FarBake", () => {
     expect(far.bytes).toBeLessThanOrEqual(9 * 32 * 32 * 4 + 1);
   });
 
-  it("shows every chunk a changed instance reaches as it is until their pictures are made again", () => {
+  it("keeps showing a chunk's picture through a change until its new one is made (never a flicker)", () => {
     const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
     const tower = instance(98, 50);
     const shed = instance(150, 50);
@@ -288,12 +288,15 @@ describe("FarBake", () => {
     far.update(r, 0.1, view, 0);
     expect(far.covers(shed)).toBe(true);
     tower.over.addChild(new PIXI.Sprite(PIXI.Texture.EMPTY));
-    // The shed's picture draws the tower as it was: the shed's chunk shows as it is, the shed with it.
+    // Stale, the pictures still show (too soon to make again): nothing on screen goes away, the
+    // changed tower drawn as it is over them.
     far.update(r, 0.1, view, 100);
     expect(far.covers(tower)).toBe(false);
-    expect(far.covers(shed)).toBe(false);
-    expect(far.root.children.filter((c) => c instanceof PIXI.Sprite).every((c) => !c.visible)).toBe(true);
+    expect(far.covers(shed)).toBe(true);
+    expect(far.root.children.filter((c) => c instanceof PIXI.Sprite).every((c) => c.visible)).toBe(true);
+    const made = r.render.mock.calls.length;
     far.update(r, 0.1, view, 600);
+    expect(r.render.mock.calls.length).toBeGreaterThan(made);
     expect(far.covers(tower)).toBe(true);
     expect(far.covers(shed)).toBe(true);
   });
