@@ -49,6 +49,11 @@ export type FarBakeOptions = {
   pad?: number;
   /** Milliseconds a frame may spend making pictures, from the frame's shared budget (default 4). */
   budget?: number;
+  /**
+   * Milliseconds a frame always gets for pictures while a chunk in view has none, whatever the shared budget has
+   * left: such a chunk shows no buildings at all, so a busy frame (a zoom in, a pan) must not leave it bare for seconds.
+   */
+  holeFloor?: number;
   /** Milliseconds a picture fades in over what showed before it, and the pictures fade out leaving their range (default FADE_MS; 0 swaps at once). */
   fade?: number;
 };
@@ -132,6 +137,16 @@ export class FarBake {
    */
   closing = false;
   private readonly tiles = new ChunkMap<Tile>();
+  /**
+   * The instances not built yet (StaticSet's lazy ones), when there are such. A chunk with one of them
+   * in view is held: its built ones stay hidden and its picture waits, so the chunk shows what is under
+   * it (the map's footprints, the plan's roofs) until it is whole, then fades in at once; shown as it
+   * is meanwhile, its buildings stood in a few at a time.
+   */
+  unbuilt: ReadonlySet<FarInstance> | null = null;
+  /** The chunks held this update (see unbuilt). */
+  private readonly held = new ChunkMap<true>();
+  private heldView: Rect | null = null;
   /** Each chunk's instances: those reaching it. */
   private readonly members = new ChunkMap<Set<FarInstance>>();
   /** The chunks each instance reaches. */
@@ -254,9 +269,33 @@ export class FarBake {
       // Faded, the chunks it reaches show as they are (from the next frame), so its inside stacks with its walls.
       if (tile && item.over.alpha < 1) tile.opening = true;
       // Fading in, it covers only over its last picture: over the instances they show until it is whole.
+      if (this.held.has(key)) continue;
       if (!tile?.sprite || !tile.sprite.visible || !tile.baked.has(item) || (tile.sprite.alpha < 1 && !tile.prev)) covered = false;
     }
     return covered;
+  }
+
+  /** Which chunks in and round the view hold (see unbuilt): one of their unbuilt instances is in view. */
+  private hold(view: Rect, x0: number, x1: number, y0: number, y1: number) {
+    const held = this.held, unbuilt = this.unbuilt;
+    held.clear();
+    if (!unbuilt?.size) return;
+    this.heldView = view;
+    for (let y = y0 - 1; y <= y1 + 1; y++) {
+      for (let x = x0 - 1; x <= x1 + 1; x++) {
+        const items = this.members.getAt(x, y);
+        if (!items) continue;
+        for (const item of items) if (unbuilt.has(item) && this.inView(item)) {
+          held.setAt(x, y, true);
+          break;
+        }
+      }
+    }
+    this.heldView = null;
+  }
+  private inView(item: FarInstance) {
+    const b = item.bounds, v = this.heldView!;
+    return b.maxX >= v.minX && b.minX <= v.maxX && b.maxY >= v.minY && b.minY <= v.maxY;
   }
 
   private drop(key: number) {
@@ -279,6 +318,7 @@ export class FarBake {
     const on = this.active ? zoom < below * HYSTERESIS : zoom < below;
     this.closing = on && zoom >= below;
     if (!on) {
+      this.held.clear();
       if (this.active) {
         this.active = false;
         this.offAt = now;
@@ -312,17 +352,21 @@ export class FarBake {
     // The frame's numbers in fields, for the bound per-tile callbacks (a closure per frame, and a point per tile, were garbage).
     const at = this.at;
     (at[0] = x0), (at[1] = x1), (at[2] = y0), (at[3] = y1), (at[4] = cx), (at[5] = cy), (at[6] = res), (at[7] = zoom * renderer.resolution), (at[8] = now);
+    this.hold(view, x0, x1, y0, y1);
     this.tiles.forEach(this.cullTile);
     this.evict();
     const wanted = this.wanted;
     empty(wanted);
     // A ring past the view too: a chunk's instances overhang it (a tall building rises up the
     // screen into the next), and left as they are they would stack out of order with the pictures.
+    let holes = 0;
     for (let y = y0 - 1; y <= y1 + 1; y++) {
       for (let x = x0 - 1; x <= x1 + 1; x++) {
-        if (!this.members.hasAt(x, y)) continue;
+        if (!this.members.hasAt(x, y) || this.held.hasAt(x, y)) continue;
         const tile = this.tiles.getAt(x, y);
         if (!tile || (tile.dirty && now - tile.at >= REBAKE_MS)) wanted.push(chunkKey(x, y));
+        // No picture, or one hidden while its chunk changes (the live instances show, unbuilt ones as nothing).
+        if ((!tile?.sprite || tile.open || tile.changed) && x >= x0 && x <= x1 && y >= y0 && y <= y1) holes++;
       }
     }
     if (!wanted.length) return true;
@@ -331,6 +375,7 @@ export class FarBake {
     // Shared with the frame's other deferrable work; with nothing left, a bake waits for the frame's
     // one floor (FrameBudget.frameFloor) rather than always taking a picture's worth.
     this.bakeRenderer = renderer;
+    this.floorUs = holes ? frameUs(this.options.holeFloor ?? 0) : 0;
     withinFrameUs(frameUs(budget), this.bakeWithin, "far-bake", 1);
     this.bakeRenderer = null;
     return true;
@@ -340,8 +385,10 @@ export class FarBake {
   private readonly byWant = (a: number, b: number) => this.missing(a) - this.missing(b) || this.distance(a) - this.distance(b);
   private missing(key: number) { return this.tiles.get(key)?.sprite ? 1 : 0; }
   private bakeRenderer: PIXI.Renderer | null = null;
-  private readonly bakeWithin = (allowedUs: number) => {
-    const renderer = this.bakeRenderer;
+  /** This frame's holeFloor (µs), while a chunk in view has no picture. */
+  private floorUs = 0;
+  private readonly bakeWithin = (givenUs: number) => {
+    const renderer = this.bakeRenderer, allowedUs = Math.max(givenUs, this.floorUs);
     if (allowedUs <= 0 || !renderer) return;
     const allowed = allowedUs / 1000, wanted = this.wanted, now = this.at[8];
     const started = performance.now();
@@ -414,7 +461,7 @@ export class FarBake {
     if (!tile.dirty && tile.res !== res && (tile.res < Math.min(res, want / HYSTERESIS) || tile.res > Math.max(res, want * OVER_RES))) tile.dirty = true;
     const near = x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1;
     tile.faded = tile.opening;
-    tile.open = tile.faded || tile.changed;
+    tile.open = tile.faded || (tile.changed && !this.held.has(key));
     tile.opening = false;
     let fade = 1;
     if (tile.sprite) {
@@ -648,5 +695,6 @@ export class FarBake {
     for (const key of [...this.tiles.keys()]) this.drop(key);
     this.members.clear();
     this.keys.clear();
+    this.held.clear();
   }
 }

@@ -2095,6 +2095,7 @@ export class ChunkScene {
     this.fixedPropCount = this.propKinds.length;
     this.far = options.farBake ? new FarBake(options.chunkSize, options.farBake) : null;
     this.statics.far = this.far;
+    if (this.far) this.far.unbuilt = this.statics.pending;
     const far = this.far ? [this.far.root] : [];
     const under = [this.lightPass, this.farUnderRoot, this.groundRoot, this.decalRoot, this.farOverRoot, this.staticRoot];
     // The pictures over every static part (an instance shown as it is under one is drawn there by it too), under the people;

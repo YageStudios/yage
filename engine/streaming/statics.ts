@@ -1128,6 +1128,8 @@ export class StaticSet {
 
   /** Listed instances whose parts are not built yet (lazy only). */
   private readonly unbuilt = new Set<StaticInstance>();
+  /** The instances listed and not built yet (FarBake holds a chunk's picture on them). */
+  get pending(): ReadonlySet<StaticInstance> { return this.unbuilt; }
   private readonly listingOrder = new WeakMap<PIXI.DisplayObject, number>();
   private nextOrder = 0;
 
@@ -1733,7 +1735,8 @@ export class StaticSet {
       if (item !== items[0] && performance.now() - started >= budget) break;
       this.unbuilt.delete(item);
       this.build(item);
-      if (!shown) continue;
+      // Under a held far picture (FarBake.unbuilt) it waits hidden for the rest of its chunk.
+      if (!shown || this.far?.covers(item)) continue;
       item.under.visible = true;
       item.over.visible = item.over.children.length > 0;
       if (item.above) item.above.visible = item.over.visible;
