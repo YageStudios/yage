@@ -978,6 +978,9 @@ export const behind = (a: StaticSpec, b: StaticSpec): boolean | null => {
   return null;
 };
 
+/** Lowest z first (restack, stack). */
+const byZ = (a: StaticInstance, b: StaticInstance) => a.spec.z! - b.spec.z!;
+
 /** World px per side of a StaticSet's lookup cell. */
 /** Squared distance from a bounds' centre to a point. */
 const distance = (b: Rect, x: number, y: number) => ((b.minX + b.maxX) / 2 - x) ** 2 + ((b.minY + b.maxY) / 2 - y) ** 2;
@@ -1198,7 +1201,6 @@ export class StaticSet {
   /** Replaces the instances listed by chunk `key`. */
   list(key: number, specs: readonly StaticSpec[]) {
     const ids = new Set(specs.map((s) => s.id));
-    let stacked = false;
     const held = this.byChunk.get(key);
     if (held) for (const item of [...held]) if (!ids.has(item.spec.id)) this.release(item, key);
     for (const spec of specs) {
@@ -1213,13 +1215,13 @@ export class StaticSet {
         place(heights, spec);
         place(tops, spec);
         if (spec.z !== undefined) {
-          stacked = true;
           this.overRoot.sortableChildren = true;
           if (this.shadow) this.shadow.tops.sortableChildren = true;
         }
         item = { spec, under, over, heights, tops, above: null, occluder: null, bounds: boundsOf(spec), holders: new Set(), looked: 0 } as Looked;
         this.items.set(spec.id, item);
         this.index(item, true);
+        if (spec.z !== undefined) this.stackFresh.push(item);
         this.fresh[this.freshCount++] = item as Looked;
         if (!spec.detail) this.far?.add(item);
         if (this.lazy) {
@@ -1236,11 +1238,60 @@ export class StaticSet {
       if (!listed) this.byChunk.set(key, (listed = new Set()));
       listed.add(item);
     }
-    if (stacked) this.unstacked = true;
   }
 
-  /** Instances with a `z` came since the last restack. */
-  private unstacked = false;
+  /** Instances with a `z` listed since the last stacking, to slot in among those stacked. */
+  private readonly stackFresh: StaticInstance[] = [];
+
+  /**
+   * Slots the instances with a `z` listed since the last stacking in among the stacked ones, each
+   * between its overlapping neighbours, by restack's rule for a pair (`behind`, else z, else the later
+   * one over). A restack ranks every instance (thousands, a city's worth) and a pan lists new ones
+   * most frames; only when one finds no room (its neighbours' ranks, set apart, leave none) does the
+   * whole set restack.
+   */
+  private stack() {
+    const fresh = this.stackFresh;
+    fresh.sort(byZ);
+    let whole = false;
+    for (let k = 0; k < fresh.length && !whole; k++) {
+      const item = fresh[k];
+      if (this.items.get(item.spec.id) === item) whole = !this.slot(item);
+    }
+    empty(fresh);
+    if (whole) this.restack();
+  }
+
+  /** Ranks `item` between the stacked neighbours its bounds overlap (stack); false when no rank fits. */
+  private slot(item: StaticInstance) {
+    const b = item.bounds;
+    let lo = 0;
+    let hi = Infinity;
+    for (let j = Math.floor(b.minY / CELL); j <= Math.floor(b.maxY / CELL); j++) {
+      const row = this.cells.get(j);
+      if (!row) continue;
+      for (let i = Math.floor(b.minX / CELL); i <= Math.floor(b.maxX / CELL); i++) {
+        const cell = row.get(i);
+        if (!cell) continue;
+        for (let c = 0; c < cell.length; c++) {
+          const n = cell[c];
+          const rank = n.over.zIndex;
+          // Unranked (no z, or listed in this batch and not slotted yet: it meets this one when it is).
+          if (n === item || n.spec.z === undefined || rank === 0) continue;
+          const nb = n.bounds;
+          if (b.maxX < nb.minX || nb.maxX < b.minX || b.maxY < nb.minY || nb.maxY < b.minY) continue;
+          const order = behind(item.spec, n.spec);
+          const first = order ?? item.spec.z! < n.spec.z!;
+          if (first) hi = Math.min(hi, rank);
+          else lo = Math.max(lo, rank);
+        }
+      }
+    }
+    const rank = hi === Infinity ? lo + 1 : (lo + hi) / 2;
+    if (!(rank > lo && rank < hi)) return false;
+    item.over.zIndex = item.tops.zIndex = rank;
+    return true;
+  }
 
   /**
    * Stacks the over parts of the instances with a `z`: one whose rectangle lies up the screen of a
@@ -1273,7 +1324,6 @@ export class StaticSet {
     }
     // Lowest z first among those with nothing left to wait for; a loop (overlapping rectangles
     // leave them to z) breaks at its lowest z.
-    const byZ = (a: StaticInstance, b: StaticInstance) => a.spec.z! - b.spec.z!;
     const left = new Set(stacked);
     // Ready instances as a heap on (z, arrival): the lowest z first, equal z in the order they came ready.
     const heap: [StaticInstance, number][] = [];
@@ -1576,10 +1626,7 @@ export class StaticSet {
   }
 
   cull(view: Rect) {
-    if (this.unstacked) {
-      this.unstacked = false;
-      this.restack();
-    }
+    if (this.stackFresh.length) this.stack();
     const seen = this.seen;
     // Only the instances whose lookup cells reach the view (and their shadows' reach) are looked at,
     // and those looked at last time that this misses are hidden; a view wider than the cells held

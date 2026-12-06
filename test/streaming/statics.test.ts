@@ -145,6 +145,38 @@ describe("ChunkScene static instances", () => {
     scene.destroy();
   });
 
+  it("slots instances listed later between their stacked neighbours as a whole restack would order them", () => {
+    // Turned buildings packed across two chunks, the second listed a frame after the first.
+    let seed = 7;
+    const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+    const block = (chunk: number) =>
+      Array.from({ length: 40 }, (_, k): StaticSpec => {
+        const x = chunk * 300 + rand() * 300, y = rand() * 300;
+        return { ...spec(`${chunk}/${k}`, x, y, rand() * Math.PI), w: 20 + rand() * 40, h: 20 + rand() * 40, z: y };
+      });
+    const scene = new ChunkScene({ chunkSize: 300, style });
+    const first = block(0), second = block(1);
+    scene.setStatics(0, 0, first);
+    scene.update(everywhere);
+    scene.setStatics(1, 0, second);
+    scene.update(everywhere);
+    const rank = (s: StaticSpec) => scene.statics.items.get(s.id)!.over.zIndex;
+    const meet = (a: StaticSpec, b: StaticSpec) => {
+      const p = scene.statics.items.get(a.id)!.bounds, q = scene.statics.items.get(b.id)!.bounds;
+      return p.maxX >= q.minX && q.maxX >= p.minX && p.maxY >= q.minY && q.maxY >= p.minY;
+    };
+    const all = [...first, ...second];
+    let pairs = 0;
+    // Draw order matters only where two can overlap on the screen: there, the one behind draws first.
+    for (const a of all) for (const b of all) {
+      if (a === b || !meet(a, b) || behind(a, b) !== true) continue;
+      pairs++;
+      expect(rank(a)).toBeLessThan(rank(b));
+    }
+    expect(pairs).toBeGreaterThan(20);
+    scene.destroy();
+  });
+
   it("finds instances under a world point in their rotated frame and culls by rotated bounds", () => {
     const scene = new ChunkScene({ chunkSize: 100, style });
     scene.setStatics(0, 0, [spec("a", 50, 50, Math.PI / 2)]);
