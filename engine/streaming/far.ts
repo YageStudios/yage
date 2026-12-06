@@ -21,8 +21,9 @@
  * (statics.ts nightLit) are a second picture shown at the scene's glow (setGlow) as it is now.
  * Re-made per chunk as the light moved, pictures beside each other held light from moments apart:
  * at dusk the buildings stepped brighter or darker a chunk's square at a time. Until then a chunk an instance built, changed or
- * dropped since reaches shows as it is in place of its picture (which would draw the instance as it
- * was, or not at all, under or over its neighbours), as does one while an instance's over part in
+ * dropped since reaches keeps showing its picture, the changed instances drawn as they are over it
+ * (a picture on screen is only ever swapped for its next one, never hidden); a chunk shows as it is
+ * only while an instance's over part in
  * it is faded (a roof someone is inside): the inside stacks with the walls around it as the scene
  * does. Other in-place changes are not seen: from that far they don't show.
  */
@@ -461,7 +462,10 @@ export class FarBake {
     if (!tile.dirty && tile.res !== res && (tile.res < Math.min(res, want / HYSTERESIS) || tile.res > Math.max(res, want * OVER_RES))) tile.dirty = true;
     const near = x >= x0 - 1 && x <= x1 + 1 && y >= y0 - 1 && y <= y1 + 1;
     tile.faded = tile.opening;
-    tile.open = tile.faded || (tile.changed && !this.held.has(key));
+    // A picture on screen never goes for a change under it: it shows (the changed instances drawn as
+    // they are over it) until its new one is made and swapped in. Hidden, the chunk flickered to what
+    // is under it (the map's footprints) and back on every change.
+    tile.open = tile.faded;
     tile.opening = false;
     let fade = 1;
     if (tile.sprite) {
