@@ -69,3 +69,70 @@ it("destroying a shadow pass releases all five private shaders", () => {
     expect(dispose).toHaveBeenCalledTimes(5);
   } finally { dispose.mockRestore(); }
 });
+
+it("defers caster transforms until shadows draw at the new camera scale", () => {
+  const pass = new ShadowPass();
+  pass.fade = [.3, .45];
+  const caster = pass.heights.addChild(new PIXI.Container());
+  const update = vi.spyOn(caster, "updateTransform");
+  const parent = pass.enableTempParent();
+  const projectionMatrix = new PIXI.Matrix().scale(.02, .02);
+  const renderer = { projection: { projectionMatrix }, screen: { width: 100, height: 100 } } as PIXI.Renderer;
+  try {
+    pass.scale.set(.134);
+    caster.x = 20;
+    pass.updateTransform();
+    pass.render(renderer);
+    expect(update).not.toHaveBeenCalled();
+    pass.scale.set(2);
+    pass.updateTransform();
+    // Stop where the first GPU buffer would be allocated by the renderer.
+    const stop = new Error("reached GPU buffers");
+    vi.spyOn(PIXI.RenderTexture.prototype, "resize").mockImplementationOnce(() => { throw stop; });
+    expect(() => pass.render(renderer)).toThrow(stop);
+    expect(update).toHaveBeenCalledOnce();
+    expect(caster.worldTransform.tx).toBe(40);
+  } finally {
+    vi.restoreAllMocks();
+    pass.disableTempParent(parent);
+    pass.destroy({ children: true });
+  }
+});
+
+vi.mock("yage/streaming/window-light", async (original) => ({
+  ...await original<typeof import("yage/streaming/window-light")>(), renderInto: vi.fn(),
+}));
+
+it("redraws moving casts and establishes a fresh comparison when the camera stops", () => {
+  const pass = new ShadowPass();
+  const frame = new PIXI.Rectangle(0, 0, 100, 100);
+  const projectionMatrix = new PIXI.Matrix().scale(.02, .02);
+  const renderer = {
+    projection: { projectionMatrix }, renderTexture: { sourceFrame: frame, destinationFrame: frame },
+    view: frame, screen: frame, batch: { flush() {} }, state: { set() {} },
+  } as unknown as PIXI.Renderer;
+  const parent = pass.enableTempParent();
+  const mesh = pass.casts.addChild(meshOf());
+  const reads = vi.fn(() => 1);
+  sendsAhead(mesh, reads);
+  vi.spyOn(PIXI.Mesh.prototype, "render").mockImplementation(() => {});
+  try {
+    pass.updateTransform();
+    pass.render(renderer);
+    projectionMatrix.tx += .1;
+    pass.render(renderer);
+    expect(pass.drawn.casts).toBe(2);
+    expect(reads).not.toHaveBeenCalled();
+    pass.render(renderer);
+    expect(pass.drawn.casts).toBe(3);
+    pass.render(renderer);
+    expect(pass.drawn.kept.casts).toBe(1);
+    mesh.x = 8;
+    pass.render(renderer);
+    expect(pass.drawn.casts).toBe(4);
+  } finally {
+    pass.disableTempParent(parent);
+    pass.destroy({ children: true });
+    vi.restoreAllMocks();
+  }
+});

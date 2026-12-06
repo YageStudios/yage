@@ -45,24 +45,28 @@ export class GpuTimer {
   begin(name: string) {
     const gl = this.gl, extension = this.extension;
     // A GL target runs one query at a time: sections are flat, never nested.
-    if (!gl || !extension || this.closed || this.open.length) return;
-    if (gl.isContextLost()) this.discard();
-    if (this.inFlight.length >= IN_FLIGHT_CAP) return;
+    if (!gl || !extension || this.closed || this.open.length) return false;
+    if (gl.isContextLost()) {
+      this.discard();
+      return false;
+    }
     if (gl.getParameter(extension.GPU_DISJOINT_EXT)) {
       this.discard();
       this.disjoint++;
-      return;
+      return false;
     }
     while (this.inFlight.length && gl.getQueryParameter(this.inFlight[0].query, gl.QUERY_RESULT_AVAILABLE)) {
       const held = this.inFlight.shift()!, ms = gl.getQueryParameter(held.query, gl.QUERY_RESULT) / 1e6;
       gl.deleteQuery(held.query);
       this.record({ at: held.at, name: held.name, ms });
     }
+    if (this.inFlight.length >= IN_FLIGHT_CAP) return false;
     const query = gl.createQuery();
-    if (!query) return;
+    if (!query) return false;
     const pending = { query, at: performance.now(), name };
     gl.beginQuery(extension.TIME_ELAPSED_EXT, query);
     this.open.push(pending);
+    return true;
   }
 
   end() {

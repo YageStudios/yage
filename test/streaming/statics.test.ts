@@ -349,11 +349,11 @@ describe("ChunkScene static instances", () => {
   it("built when seen, what is in view gets the whole budget at every zoom even when the frame and its floor have nothing left", () => {
     let t = 0;
     vi.spyOn(performance, "now").mockImplementation(() => (t += 0.01));
-    const builds = (count: number, opts: { farBake?: { below: number; budget: number } } = {}, zoom?: number) => {
+    const builds = (count: number, opts: { farBake?: { below: number; budget: number } } = {}, zoom?: number, previewed = false) => {
       const scene = new ChunkScene({ chunkSize: 100, style, buildStatics: "seen", staticBudget: 3, ...opts });
       const built: string[] = [];
       scene.setStatics(0, 0, Array.from({ length: count }, (_, i) => spec(`s${i}`, (i % 5) * 20, Math.floor(i / 5) * 20, 0, built)));
-      scene.update({ minX: -100, minY: -100, maxX: 200, maxY: 200 }, 0, zoom === undefined ? undefined : { zoom, renderer: { resolution: 1, render: vi.fn() } as unknown as PIXI.Renderer });
+      scene.update({ minX: -100, minY: -100, maxX: 200, maxY: 200 }, 0, zoom === undefined ? undefined : { zoom, previewed, renderer: { resolution: 1, render: vi.fn() } as unknown as PIXI.Renderer });
       scene.destroy();
       return built.length;
     };
@@ -369,6 +369,7 @@ describe("ChunkScene static instances", () => {
     frameSpent(1000);
     expect(builds(20, { farBake: { below: 0.5, budget: 0 } }, 0.1)).toBe(20);
     expect(builds(20, { farBake: { below: 0.5, budget: 0 } }, 0.1)).toBe(20);
+    expect(builds(20, { farBake: { below: 0.5, budget: 0 } }, 0.1, true)).toBe(1);
     resetFrameBudget();
     vi.restoreAllMocks();
   });

@@ -26,6 +26,43 @@ const renderer = () => {
 const view = { minX: 0, minY: 0, maxX: 99, maxY: 99 };
 
 describe("FarBake", () => {
+  it("keeps planned roofs stable at wide zoom and restores detail for closer and mixed tiles", () => {
+    const far = new FarBake(100, { below: 1, roofDetailZoom: 0.4, resolution: 0.25, fade: 0, pad: 0 });
+    const house = instance(40, 40);
+    house.spec = { roofInPreview: true };
+    far.add(house);
+    const r = renderer();
+    const update = (zoom: number, now: number, preview = true) => far.update(r, zoom, view, now, 4, () => preview);
+    update(.2, 0);
+    expect(far.root.children[0].alpha).toBe(0);
+    expect(far.covers(house)).toBe(true);
+    update(.35, 100);
+    expect(far.root.children[0].alpha).toBeCloseTo(.5);
+    update(.4, 200);
+    expect(far.root.children[0].alpha).toBe(1);
+    update(.2, 300, false);
+    expect(far.root.children[0].alpha).toBe(1);
+    far.add(instance(60, 60));
+    update(.2, 900);
+    expect(far.root.children[0].alpha).toBe(1);
+    far.clear();
+  });
+
+  it("draws floors in listing order and preserves that order for equal-depth roofs", () => {
+    const far = new FarBake(100, { below: 1, pad: 0 });
+    const calls: string[] = [];
+    for (const [i, depth] of [2, 1, 2].entries()) {
+      const house = instance(50, 50);
+      house.over.zIndex = depth;
+      house.under.render = () => { calls.push("floor" + i); };
+      house.over.render = () => { calls.push("roof" + i); };
+      far.add(house);
+    }
+    far.update(renderer(), 0.3, view, 0);
+    expect(calls).toEqual(["floor0", "floor1", "floor2", "roof1", "roof0", "roof2"]);
+    far.clear();
+  });
+
   it("uses the pan budget for one frame and resumes the configured budget on the next", () => {
     const far = new FarBake(100, { below: 1, budget: 4, pad: 0 });
     for (let i = 0; i < 8; i++) far.add(instance(i * 100 + 50, 50));
@@ -39,6 +76,74 @@ describe("FarBake", () => {
       expect(r.render).toHaveBeenCalledTimes(1);
       far.update(r, 0.3, bounds, now);
       expect(r.render).toHaveBeenCalledTimes(5);
+    } finally {
+      clock.mockRestore();
+      far.clear();
+    }
+  });
+
+  it("keeps the pan budget when each missing tile already shows its planned roofs", () => {
+    const far = new FarBake(100, { below: 1, roofDetailZoom: .4, holeFloor: 6, pad: 0 });
+    for (let i = 0; i < 8; i++) {
+      const roof = instance(i * 100 + 50, 50);
+      roof.spec = { roofInPreview: true };
+      far.add(roof);
+    }
+    const bounds = { ...view, maxX: 799 };
+    const r = renderer();
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      r.render.mockImplementation(() => { now += 1; });
+      far.update(r, .2, bounds, now, 1, () => true);
+      expect(r.render).toHaveBeenCalledTimes(1);
+      // Losing the preview exposes the remaining gaps and restores their priority.
+      far.update(r, .2, bounds, now, 1, () => false);
+      expect(r.render).toHaveBeenCalledTimes(7);
+    } finally {
+      clock.mockRestore();
+      far.clear();
+    }
+  });
+
+  it("spends the extra allowance only on visible gaps, before covered neighbours", () => {
+    const far = new FarBake(100, { below: 1, roofDetailZoom: .4, holeFloor: 6, pad: 0 });
+    for (let i = 0; i < 8; i++) {
+      const roof = instance(i * 100 + 50, 50);
+      roof.spec = { roofInPreview: true };
+      far.add(roof);
+    }
+    const r = renderer();
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      r.render.mockImplementation(() => { now += 1; });
+      far.update(r, .2, { ...view, maxX: 799 }, now, 1, cx => cx !== 7);
+      expect(r.render).toHaveBeenCalledTimes(1);
+      expect(far.root.children[0].x).toBe(700);
+    } finally {
+      clock.mockRestore();
+      far.clear();
+    }
+  });
+
+  it("uses the pan budget to refresh visible pictures after their buildings change", () => {
+    const far = new FarBake(100, { below: 1, fade: 0, holeFloor: 6, pad: 0 });
+    const houses = Array.from({ length: 6 }, (_, i) => instance(i * 100 + 50, 50));
+    for (const house of houses) far.add(house);
+    const bounds = { ...view, maxX: 599 };
+    const r = renderer();
+    let now = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      r.render.mockImplementation(() => { now += 1; });
+      far.update(r, 0.3, bounds, now, 1);
+      expect(r.render).toHaveBeenCalledTimes(6);
+      for (const house of houses) far.changed(house);
+      now += 600;
+      r.render.mockClear();
+      far.update(r, 0.3, bounds, now, 1);
+      expect(r.render).toHaveBeenCalledTimes(1);
     } finally {
       clock.mockRestore();
       far.clear();
@@ -65,10 +170,12 @@ describe("FarBake", () => {
     // and the instance stays hidden (the old picture has it).
     far.update(r, 0.05, one, 1200);
     expect(sprites().map((s) => s.texture.width)).toEqual([500, 63]);
+    expect(far.bytes).toBe((500 ** 2 + 63 ** 2) * 4);
     expect(sprites()[1].alpha).toBe(0);
     expect(far.covers(house)).toBe(true);
     far.update(r, 0.05, one, 1400);
     expect(sprites().map((s) => s.texture.width)).toEqual([63]);
+    expect(far.bytes).toBe(63 ** 2 * 4);
     // Out of range: the instance shows at once, the pictures fade out over it.
     far.update(r, 1.5, one, 1500);
     expect(far.covers(house)).toBe(false);
@@ -265,6 +372,22 @@ describe("FarBake", () => {
     expect(glow.visible).toBe(false);
   });
 
+  it("keeps a daytime building cached after baking its hidden night lights", () => {
+    const far = new FarBake(100, { fade: 0, below: 0.2, budget: 100, pad: 0 });
+    const house = instance(50, 50);
+    const lamp = nightLit(new PIXI.Sprite(PIXI.Texture.EMPTY));
+    lamp.visible = false;
+    house.over.addChild(lamp);
+    far.add(house);
+    const r = renderer();
+    for (let now = 0; now < 2400; now += 600) {
+      far.update(r, 0.1, view, now);
+      far.covers(house);
+    }
+    expect(r.render).toHaveBeenCalledTimes(2);
+    expect(far.covers(house)).toBe(true);
+  });
+
   it("drops the pictures furthest off the view's ring once past the byte budget", () => {
     const far = new FarBake(100, { fade: 0, below: 1, budget: 100, pad: 0, resolution: 0.32, bytes: 9 * 32 * 32 * 4 + 1 });
     for (let i = 0; i < 6; i++) far.add(instance(50 + i * 100, 50));
@@ -337,6 +460,110 @@ describe("FarBake", () => {
     far.update(r, 0.1, view, 1200);
     expect(far.covers(house)).toBe(true);
     expect(r.render).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows completed buildings while an unfinished neighbour holds a tile without a preview", () => {
+    const far = new FarBake(100, { fade: 0, below: 0.6, pad: 0 });
+    const house = instance(50, 50);
+    const shop = instance(30, 30);
+    far.add(house);
+    far.add(shop);
+    far.unbuilt = new Set([shop]);
+    const r = renderer();
+    far.update(r, 0.5, view, 0, 4, false);
+    expect(far.covers(house)).toBe(false);
+    expect(r.render).not.toHaveBeenCalled();
+    far.update(r, 0.5, view, 16, 4, true);
+    expect(far.covers(house)).toBe(true);
+    // A neighbouring chunk's preview cannot cover this house.
+    far.update(r, 0.5, view, 32, 4, cx => cx === 1);
+    expect(far.covers(house)).toBe(false);
+    far.clear();
+  });
+
+  it("keeps the roof preview under the first picture throughout its fade", () => {
+    const far = new FarBake(100, { fade: 200, below: 0.6, pad: 0 });
+    const house = instance(50, 50);
+    far.add(house);
+    const r = renderer();
+    far.update(r, 0.1, view, 0, 4, () => true);
+    const picture = far.root.children.find(child => child instanceof PIXI.Sprite)!;
+    expect(picture.alpha).toBe(0);
+    expect(far.covers(house)).toBe(true);
+    far.update(r, 0.1, view, 100, 4, () => true);
+    expect(picture.alpha).toBeCloseTo(0.5);
+    expect(far.covers(house)).toBe(true);
+    far.update(r, 0.1, view, 120, 4, () => false);
+    expect(far.covers(house)).toBe(false);
+    far.clear();
+  });
+
+  it("fades a refined picture over a partial picture at the same resolution", () => {
+    const far = new FarBake(100, { fade: 200, below: 1, pad: 0 });
+    const house = instance(50, 50);
+    const r = renderer();
+    far.add(house);
+    const update = (now: number) => far.update(r, 0.1, view, now, 4, () => true);
+    update(0);
+    update(200);
+    const first = far.root.children[0];
+    far.changed(house);
+    update(600);
+    expect(first.destroyed).toBe(false);
+    expect(far.root.children[1].alpha).toBe(0);
+    update(700);
+    expect(far.root.children[1].alpha).toBeCloseTo(0.5);
+    update(800);
+    expect(first.destroyed).toBe(true);
+    far.clear();
+  });
+
+  it("keeps an opaque building on its own preview while its cached picture is stale", () => {
+    const far = new FarBake(100, { below: 1, pad: 0, fade: 0 });
+    const house = instance(50, 50);
+    const r = renderer();
+    far.add(house);
+    far.update(r, 0.1, view, 0, 4, () => true);
+    far.changed(house);
+    expect(far.covers(house)).toBe(true);
+    expect(far.covers(house, true)).toBe(false);
+    far.update(r, 0.1, view, 100, 4, () => false);
+    expect(far.covers(house)).toBe(false);
+    far.clear();
+  });
+
+  it("uses a roof preview for a newly listed house while other objects stay live", () => {
+    const far = new FarBake(100, { below: 1, pad: 0 });
+    const house = instance(100, 50), tree = instance(50, 50);
+    house.spec = { roofInPreview: true };
+    const r = renderer();
+    far.add(instance(50, 50));
+    far.add(instance(150, 50));
+    far.update(r, 0.1, view, 0, 100);
+    far.add(house);
+    far.add(tree);
+    far.update(r, 0.1, view, 0, 0, x => x === 0);
+    expect(far.covers(house)).toBe(false);
+    far.update(r, 0.1, view, 1, 0, () => true);
+    expect(far.covers(house)).toBe(true);
+    expect(far.covers(tree)).toBe(false);
+    expect(far.covers(house, true)).toBe(false);
+    far.clear();
+  });
+
+  it("opens a cached tile for an opaque roof with an active cutout", () => {
+    const far = new FarBake(100, { fade: 0, below: 0.6, pad: 0 });
+    const house = instance(50, 50);
+    far.add(house);
+    const r = renderer();
+    far.update(r, 0.5, view, 0);
+    expect(far.covers(house, true)).toBe(true);
+    far.update(r, 0.5, view, 16);
+    expect(far.covers(house)).toBe(false);
+    far.update(r, 0.5, view, 32);
+    expect(far.covers(house)).toBe(true);
+    expect(r.render).toHaveBeenCalledTimes(1);
+    far.clear();
   });
 
   it("shows a chunk as it is while a roof in it is faded, and pictures its roofs whole", () => {

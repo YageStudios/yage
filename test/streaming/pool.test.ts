@@ -120,6 +120,20 @@ describe("ChunkPool", () => {
     expect(pool.hosts.map((h) => h.chunks)).toEqual([0, 1]);
   });
 
+  test("can request a summary at unload and still reload the original save", async () => {
+    const { pool, hosts } = setup({ "0,0": [{ x: 10, y: 10, gid: 3 }] });
+    hosts[0].module.unloadSummary = world => Uint8Array.of(world.entitySparseSet.dense.length);
+    let received: Uint8Array | undefined;
+    pool.on({ unloaded: (_x, _y, _bytes, _space, summary) => { received = summary; } });
+    pool.generate(0, 0, 1);
+    await flush();
+    const save = await pool.unload(0, 0, 0, true);
+    expect(received).toEqual(Uint8Array.of(1));
+    pool.load(0, 0, save, 1);
+    await flush();
+    expect(where(hosts, 3)).toMatchObject({ host: 1, cx: 0, x: 10 });
+  });
+
   test("surveys a chunk on the host it would be placed on, without making it", async () => {
     const { pool, hosts } = setup({});
     // One module on both hosts: which host answered shows in its call count.

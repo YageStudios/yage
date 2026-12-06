@@ -736,8 +736,8 @@ export class ShadowPass extends PIXI.Container {
   private readonly coarse: PIXI.Mesh<PIXI.Shader>;
   /** What each buffer was last drawn from (`FramePrint`): unchanged, it's kept as drawn. */
   private readonly prints = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint() };
-  /** The camera and targets each was last drawn through: moved, nothing is kept, and nothing's printed. */
-  private readonly cameras = { heights: new FramePrint(), tops: new FramePrint(), casts: new FramePrint() };
+  /** All three shadow buffers share the camera and render target. */
+  private readonly camera = new FramePrint();
   /** Frames each buffer was drawn and kept (heights, tops, casts, shade), for a profile to read. */
   readonly drawn = { heights: 0, tops: 0, casts: 0, shade: 0, reused: 0, kept: { heights: 0, tops: 0, casts: 0, shade: 0 } };
   /** Whether the last `printed` found its contents as last frame (whatever the camera did). */
@@ -764,6 +764,11 @@ export class ShadowPass extends PIXI.Container {
     this.coarser = new PIXI.Mesh(geometry, new PIXI.Shader(coarseProgram, { uHeights: this.coarseBuffer, uSize: this.coarseSize }));
   }
 
+  override updateTransform() {
+    // Only this transform is needed to resolve the projected fade. The buffers use their children below.
+    this.displayObjectUpdateTransform();
+  }
+
   render(renderer: PIXI.Renderer) {
     if (!this.visible || this.darkness <= 0.002 || !(anyShown(this.heights.children) || anyShown(this.casts.children))) return;
     const { width, height } = renderer.screen;
@@ -774,6 +779,7 @@ export class ShadowPass extends PIXI.Container {
     const low = this.fade[0], high = this.fade[1];
     const faded = scale >= high ? 1 : scale <= low ? 0 : (scale - low) / (high - low);
     if (faded <= 0) return;
+    for (const child of this.children) if (child.visible) child.updateTransform();
     this.renderer = renderer;
     // The heights reach past the screen toward the sun, and down it by the tallest rise (a roof at
     // the screen's foot stands on ground below it).
@@ -795,13 +801,13 @@ export class ShadowPass extends PIXI.Container {
     // Contents printed every frame (their transforms are the world's, the camera's in the
     // projection): a pan changes the camera, not them.
     const prints = this.prints;
-    const cameras = this.cameras;
+    const still = this.printCamera(this.camera, renderer, frame);
     this.shadeScale[0] = scale;
-    if (!this.printed(cameras.heights, prints.heights, renderer, frame, HEIGHTS)) this.heightsStale = true;
+    if (!this.printed(prints.heights, still, HEIGHTS)) this.heightsStale = true;
     const heightsContent = this.contentSame;
-    if (!this.printed(cameras.tops, prints.tops, renderer, frame, TOPS)) this.topsStale = true;
+    if (!this.printed(prints.tops, still, TOPS)) this.topsStale = true;
     const topsContent = this.contentSame;
-    if (this.printed(cameras.casts, prints.casts, renderer, frame, CASTS)) this.drawn.kept.casts++;
+    if (this.printed(prints.casts, still, CASTS)) this.drawn.kept.casts++;
     else {
       this.drawn.casts++;
       renderInto(renderer, this.castBuffer, CLEAR, this.drawCasts);
@@ -914,13 +920,12 @@ export class ShadowPass extends PIXI.Container {
     if (occluder.worldVisible) printObject(print, occluder);
   };
 
-  /**
-   * Whether a buffer's camera and target (`camera`) and what's drawn in it (`what`, into `print`) are
-   * as last frame. A camera on the move skips the walk: next frame, still, prints it afresh to compare
-   * the one after with.
-   */
-  private printed(camera: FramePrint, print: FramePrint, renderer: PIXI.Renderer, frame: PIXI.Rectangle, what: number) {
-    const still = this.printCamera(camera, renderer, frame);
+  /** Heights and tops can reuse shifted shade pixels during a pan. Casts must redraw on any camera change. */
+  private printed(print: FramePrint, still: boolean, what: number) {
+    if (!still && what === CASTS) {
+      print.reset();
+      return false;
+    }
     print.begin();
     // Which buffer's contributors (by number, not a callback: closures made each frame were garbage).
     if (what === HEIGHTS) printObject(print, this.heights);

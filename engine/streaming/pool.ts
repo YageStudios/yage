@@ -120,7 +120,7 @@ export type ChunkPoolEvents = {
   /** A trip's arrival was applied (`count` > 0) or refused because the chunk was full (0). */
   arrived?: (txn: number, count: number) => void;
   /** A chunk `unload` asked for is gone, as these bytes: as soon as they come, before its promise settles. */
-  unloaded?: (cx: number, cy: number, bytes: Uint8Array, space: number) => void;
+  unloaded?: (cx: number, cy: number, bytes: Uint8Array, space: number, summary?: Uint8Array) => void;
   /** Lockstep: people walked into a chunk no host has (ChunkModule.exits); theirs now, as the host's rows. */
   exited?: (exit: ExitedMessage, host: number) => void;
 };
@@ -183,7 +183,7 @@ export class ChunkPool {
   private readonly events: ChunkPoolEvents = {};
   private readonly routeChanges = new Map<number, number>();
   private routeFlushQueued = false;
-  private readonly unloadWaiters = new Map<number, (bytes: Uint8Array) => void>();
+  private readonly unloadWaiters = new Map<number, (bytes: Uint8Array, summary?: Uint8Array) => void>();
   private readonly surveyWaiters = new Map<number, ((bytes: Uint8Array) => void)[]>();
   /** Save requests waiting on their hosts' answers, by request id. */
   private readonly saveWaiters = new Map<number, (tick: number, chunks: SavedChunk[], shared: Uint8Array, posts: PendingPost[]) => void>();
@@ -324,7 +324,7 @@ export class ChunkPool {
    * tick, before the host runs it, with every host's route to it: its world is the chunk as every
    * tick before that one left it, and hand-offs from then on find it gone, however the reply falls.
    */
-  unload(cx: number, cy: number, space = 0): Promise<Uint8Array> {
+  unload(cx: number, cy: number, space = 0, withSummary = false): Promise<Uint8Array> {
     const key = spaceChunkKey(space, cx, cy);
     const state = this.chunks.get(key);
     if (!state) return Promise.reject(new Error(`Chunk ${cx},${cy} is not loaded`));
@@ -334,7 +334,7 @@ export class ChunkPool {
       this.sendRoutes();
     }
     return new Promise((resolve) => {
-      this.unloadWaiters.set(key, (bytes) => {
+      this.unloadWaiters.set(key, (bytes, summary) => {
         this.chunks.delete(key);
         const at = this.decodedAt(space, cx, cy);
         if (at >= 0) {
@@ -347,10 +347,10 @@ export class ChunkPool {
           this.setRoute(key, NO_HOST);
           this.flushRoutes();
         }
-        this.events.unloaded?.(cx, cy, bytes, space);
+        this.events.unloaded?.(cx, cy, bytes, space, summary);
         resolve(bytes);
       });
-      this.hosts[state.host].transport.send(this.stamp(encodeUnload(cx, cy, space)));
+      this.hosts[state.host].transport.send(this.stamp(encodeUnload(cx, cy, space, withSummary)));
     });
   }
 
@@ -809,7 +809,7 @@ export class ChunkPool {
         const key = spaceChunkKey(message.space, message.cx, message.cy);
         const waiter = this.unloadWaiters.get(key);
         this.unloadWaiters.delete(key);
-        waiter?.(message.bytes.slice());
+        waiter?.(message.bytes.slice(), message.summary?.slice());
         break;
       }
       case Op.Saved: {

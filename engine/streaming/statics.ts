@@ -116,6 +116,8 @@ export type StaticSpec = {
   build: () => StaticParts;
   /** Small dressing (a bench, a lamp): zoomed out to sparse (ChunkScene `sparse`) neither built nor drawn, and in no far picture. */
   detail?: boolean;
+  /** The chunk roof preview draws this instance before its detailed picture exists. */
+  roofInPreview?: boolean;
 };
 
 export type StaticInstance = {
@@ -1113,6 +1115,7 @@ export class StaticSet {
     (a.spec.detail ? 1 : 0) - (b.spec.detail ? 1 : 0) || distance(a.bounds, this.sortFrom[0], this.sortFrom[1]) - distance(b.bounds, this.sortFrom[0], this.sortFrom[1]);
   // withinFrameUs's budgets, in whole microseconds (yage/game/FrameBudget); buildEach takes them so.
   private readonly buildInView = (budgetUs: number) => this.buildEach(this.seen, Math.max(budgetUs, frameUs(this.buildBudget), frameUs(MIN_STEP_MS)));
+  private readonly buildPreviewed = (budgetUs: number) => this.buildEach(this.seen, Math.max(budgetUs, frameUs(MIN_STEP_MS)));
   private readonly buildAhead = (budgetUs: number) => this.buildEach(this.aheadNow, budgetUs, false);
   /** The ahead instances the pan reaches within its lead (`soon`), built with what the in-view builds left of the budget. */
   private readonly buildSoon = (budgetUs: number) => this.buildEach(this.soonNow, Math.max(budgetUs, this.soonUs), false);
@@ -1300,8 +1303,8 @@ export class StaticSet {
    */
   private restack() {
     const stacked = [...this.items.values()].filter((item) => item.spec.z !== undefined);
-    const after = new Map<StaticInstance, StaticInstance[]>(stacked.map((item) => [item, []]));
-    const waits = new Map<StaticInstance, number>(stacked.map((item) => [item, 0]));
+    const after = new Map<StaticInstance, StaticInstance[]>();
+    const waits = new Map<StaticInstance, number>();
     for (const [row, cells] of this.cells) for (const [column, cell] of cells) {
       for (let i = 0; i < cell.length; i++) {
         const a = cell[i];
@@ -1317,8 +1320,10 @@ export class StaticSet {
           const order = behind(a.spec, b.spec);
           if (order === null) continue;
           const [first, then] = order ? [a, b] : [b, a];
-          after.get(first)!.push(then);
-          waits.set(then, waits.get(then)! + 1);
+          const successors = after.get(first);
+          if (successors) successors.push(then);
+          else after.set(first, [then]);
+          waits.set(then, (waits.get(then) ?? 0) + 1);
         }
       }
     }
@@ -1355,11 +1360,15 @@ export class StaticSet {
       }
       return top;
     };
-    for (const item of stacked.filter((item) => waits.get(item) === 0).sort(byZ)) push(item);
+    // Initially ready items arrive before any released by the traversal. Merge their
+    // sorted run with the heap so independent buildings never enter the heap.
+    const ready = stacked.filter((item) => !waits.has(item)).sort(byZ);
+    let next = 0;
     let rank = 1;
     while (left.size) {
       let item: StaticInstance;
-      if (heap.length) item = pop();
+      if (next < ready.length && (!heap.length || byZ(ready[next], heap[0][0]) <= 0)) item = ready[next++];
+      else if (heap.length) item = pop();
       else {
         // The first of the lowest z left, as a stable sort of `left` would give.
         item = left.values().next().value!;
@@ -1367,7 +1376,9 @@ export class StaticSet {
       }
       if (!left.delete(item)) continue;
       item.over.zIndex = item.tops.zIndex = rank++;
-      for (const then of after.get(item)!) {
+      const successors = after.get(item);
+      if (!successors) continue;
+      for (const then of successors) {
         const n = waits.get(then)! - 1;
         waits.set(then, n);
         if (n === 0 && left.has(then)) push(then);
@@ -1625,7 +1636,7 @@ export class StaticSet {
     }
   }
 
-  cull(view: Rect) {
+  cull(view: Rect, previewed = false) {
     if (this.stackFresh.length) this.stack();
     const seen = this.seen;
     // Only the instances whose lookup cells reach the view (and their shadows' reach) are looked at,
@@ -1674,7 +1685,7 @@ export class StaticSet {
       }
       // A far-off chunk's picture draws its instances (FarBake); never their shadows, one pass for all
       // (which shades the tops the picture shows, and takes heights from beyond the view's edge).
-      const shown = visible && !this.far?.covers(item);
+      const shown = visible && !this.far?.covers(item, this.seeThrough.hasMask(item));
       item.under.visible = shown;
       item.over.visible = shown && item.over.children.length > 0;
       if (item.above) item.above.visible = item.over.visible;
@@ -1705,12 +1716,10 @@ export class StaticSet {
       this.sortFrom[0] = cx;
       this.sortFrom[1] = cy;
       seen.sort(this.nearer);
-      // In view and unbuilt is a gap or a plain stand-in on screen, at every zoom: it gets the
-      // whole budget whatever the frame has left (a building costs a fraction of a millisecond, so
-      // a screenful stands in a few frames). A rationed floor (shared round the frame's builders)
-      // left a zoomed-out screen of stand-ins filling in over seconds. The margin built ahead
-      // below keeps a pan from ever getting here.
-      withinFrameUs(frameUs(this.buildBudget), this.buildInView, "statics");
+      // Roof previews cover the view while builders share the frame budget. Without previews,
+      // use the full in-view allowance to fill visible gaps.
+      if (previewed) withinFrameUs(frameUs(this.buildBudget), this.buildPreviewed, "statics", frameUs(this.buildFloor));
+      else withinFrameUs(frameUs(this.buildBudget), this.buildInView, "statics");
       empty(seen);
     }
     // Under the far pictures' zoom they stand in, and nothing is built ahead; past it (their
@@ -1783,7 +1792,7 @@ export class StaticSet {
       this.unbuilt.delete(item);
       this.build(item);
       // Under a held far picture (FarBake.unbuilt) it waits hidden for the rest of its chunk.
-      if (!shown || this.far?.covers(item)) continue;
+      if (!shown || this.far?.covers(item, this.seeThrough.hasMask(item))) continue;
       item.under.visible = true;
       item.over.visible = item.over.children.length > 0;
       if (item.above) item.above.visible = item.over.visible;

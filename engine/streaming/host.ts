@@ -182,6 +182,8 @@ const warmFlags = (systems: readonly SystemImpl[]) => {
 };
 
 export interface ChunkModule {
+  /** Optional compact view of the world for an unload listener, sampled at the same tick as the save. */
+  unloadSummary?(world: World): Uint8Array;
   /** World units per chunk side. */
   chunkSize: number;
   /** Simulation ticks per second. */
@@ -781,8 +783,10 @@ export class ChunkHost {
         break;
       case Op.Unload: {
         this.need(spaceChunkKey(message.space, message.cx, message.cy));
+        const chunk = message.summary && connection ? this.chunks.get(spaceChunkKey(message.space, message.cx, message.cy)) : undefined;
+        const summary = chunk && this.module.unloadSummary?.(chunk.world);
         const bytes = this.unload(message.cx, message.cy, message.space);
-        if (bytes && connection) connection.transport.send(encodeUnloaded(message.cx, message.cy, bytes, message.space), true);
+        if (bytes && connection) connection.transport.send(encodeUnloaded(message.cx, message.cy, bytes, message.space, summary), true);
         break;
       }
       case Op.Save: {

@@ -45,6 +45,8 @@ export type FarBakeOptions = {
    * zoom does (see `level`), so a wide view holds many small pictures rather than many full ones.
    */
   resolution?: number;
+  /** Zoom where fine roof detail reaches full opacity. Below it, plan roofs carry the widest views. */
+  roofDetailZoom?: number;
   /** Bytes the pictures may hold in all (default 192 MiB): the view's ring gets coarser to fit, and pictures off it go first. */
   bytes?: number;
   /** World units past its bounds an instance may draw (a shadow, an awning): the chunks that far take it into their pictures (default 160). */
@@ -61,7 +63,7 @@ export type FarBakeOptions = {
 };
 
 /** What a picture is made of: an instance's parts, as StaticSet holds them. */
-export type FarInstance = { under: PIXI.Container; over: PIXI.Container; occluder: PIXI.DisplayObject | null; bounds: Rect };
+export type FarInstance = { spec?: { roofInPreview?: boolean }; under: PIXI.Container; over: PIXI.Container; occluder: PIXI.DisplayObject | null; bounds: Rect };
 
 type Tile = {
   sprite: PIXI.Sprite | null;
@@ -72,21 +74,32 @@ type Tile = {
   depth: PIXI.Mesh<PIXI.Shader> | null;
   /** Its night-lit windows over black (what stands in front of them), added over the picture at the glow; null with none. */
   glow: PIXI.Sprite | null;
+  onlyPlanRoofs: boolean;
   dirty: boolean;
   /** Texture px per world unit it was made at. */
   res: number;
   /** An instance reaching it was added, built, changed or dropped since its depth mesh (made again only then: a tint or resolution alone leaves it). */
   reshaped: boolean;
   baked: Set<FarInstance>;
+  /** Changed instances whose previous appearance is still in this texture. */
+  previousAppearance: Set<FarInstance>;
   at: number;
-  /** Showing as it is this frame (`changed` or `opening`). */
+  /** Showing live instances this frame for a faded or masked roof. */
   open: boolean;
-  /** An instance reaching it was built, changed or dropped since its picture. */
-  changed: boolean;
   /** An instance in it was seen faded last frame. */
   faded: boolean;
   /** An instance in it was seen faded this frame. */
   opening: boolean;
+};
+
+/** Colour, window glow, and the previous colour texture retained during a crossfade. */
+const tileBytes = (tile: Tile) => {
+  const colour = tile.sprite?.texture;
+  const previous = tile.prev?.texture;
+  const glow = tile.glow?.texture;
+  return 4 * ((colour ? colour.width * colour.height : 0) +
+    (previous ? previous.width * previous.height : 0) +
+    (glow ? glow.width * glow.height : 0));
 };
 
 /**
@@ -147,7 +160,9 @@ export class FarBake {
    */
   unbuilt: ReadonlySet<FarInstance> | null = null;
   /** The chunks held this update (see unbuilt). */
-  private readonly held = new ChunkMap<true>();
+  // The value records whether this particular held chunk has a roof preview.
+  private readonly held = new ChunkMap<boolean>();
+  private previewAt?: (cx: number, cy: number) => boolean;
   private heldView: Rect | null = null;
   /** Each chunk's instances: those reaching it. */
   private readonly members = new ChunkMap<Set<FarInstance>>();
@@ -159,6 +174,7 @@ export class FarBake {
   /** Each baked instance's hidden pieces when it was last drawn into a picture (shownPieces). */
   private readonly drawnAs = new WeakMap<FarInstance, number>();
   private readonly wanted: number[] = [];
+  private readonly gaps: number[] = [];
   /** bake's scratch: the picture's night-lit windows, its other emissives, and how each showed (a window's alpha; -1 hidden). */
   private readonly lit: PIXI.DisplayObject[] = [];
   private readonly other: PIXI.DisplayObject[] = [];
@@ -190,8 +206,7 @@ export class FarBake {
       if (!tile) continue;
       tile.dirty = true;
       tile.reshaped = true;
-      // An instance with nothing built is in no picture and shows nothing as it is: nothing to show differently.
-      if (tile.baked.delete(item) || item.under.children.length || item.over.children.length) tile.changed = true;
+      if (tile.baked.delete(item)) tile.previousAppearance.add(item);
     }
   }
 
@@ -254,7 +269,7 @@ export class FarBake {
   }
 
   /** Whether an instance is drawn by its chunk's picture (and so hidden itself). */
-  covers(item: FarInstance) {
+  covers(item: FarInstance, masked = false) {
     if (!this.active) return false;
     const keys = this.keys.get(item);
     if (!keys) return false;
@@ -263,22 +278,28 @@ export class FarBake {
     if (drawn !== undefined && drawn !== shownPieces(item)) {
       this.drawnAs.delete(item);
       this.changed(item);
-      return false;
     }
     let covered = true;
     for (const key of keys) {
       const tile = this.tiles.get(key);
       // Faded, the chunks it reaches show as they are (from the next frame), so its inside stacks with its walls.
-      if (tile && item.over.alpha < 1) tile.opening = true;
+      if (tile && (masked || item.over.alpha < 1)) tile.opening = true;
       // Fading in, it covers only over its last picture: over the instances they show until it is whole.
-      if (this.held.has(key)) continue;
-      if (!tile?.sprite || !tile.sprite.visible || !tile.baked.has(item) || (tile.sprite.alpha < 1 && !tile.prev)) covered = false;
+      if (this.held.get(key) && !masked && !tile?.open && item.over.alpha >= 1) continue;
+      if (!masked && item.over.alpha >= 1 && !tile?.open &&
+          (item.spec?.roofInPreview || (tile?.sprite?.visible && tile.previousAppearance.has(item))) &&
+          this.previewAt?.(chunkX(key), chunkY(key))) continue;
+      if (!tile?.sprite || !tile.sprite.visible || !tile.baked.has(item)) covered = false;
+      else if (tile.sprite.alpha < 1 && !tile.prev) {
+        // A live opaque roof would appear at full strength under the first fading picture.
+        if (masked || item.over.alpha < 1 || !this.previewAt?.(chunkX(key), chunkY(key))) covered = false;
+      }
     }
     return covered;
   }
 
   /** Which chunks in and round the view hold (see unbuilt): one of their unbuilt instances is in view. */
-  private hold(view: Rect, x0: number, x1: number, y0: number, y1: number) {
+  private hold(view: Rect, x0: number, x1: number, y0: number, y1: number, previewed: boolean | ((cx: number, cy: number) => boolean)) {
     const held = this.held, unbuilt = this.unbuilt;
     held.clear();
     if (!unbuilt?.size) return;
@@ -288,7 +309,7 @@ export class FarBake {
         const items = this.members.getAt(x, y);
         if (!items) continue;
         for (const item of items) if (unbuilt.has(item) && this.inView(item)) {
-          held.setAt(x, y, true);
+          held.setAt(x, y, typeof previewed === "function" ? previewed(x, y) : previewed);
           break;
         }
       }
@@ -315,7 +336,8 @@ export class FarBake {
    * makes the view's missing or stale ones within the budget (`budget` ms, the options' by default).
    * Returns whether they are on.
    */
-  update(renderer: PIXI.Renderer, zoom: number, view: Rect, now = performance.now(), budget = this.options.budget ?? 4) {
+  update(renderer: PIXI.Renderer, zoom: number, view: Rect, now = performance.now(), budget = this.options.budget ?? 4, previewed: boolean | ((cx: number, cy: number) => boolean) = true) {
+    this.previewAt = typeof previewed === "function" ? previewed : undefined;
     const { below } = this.options;
     const on = this.active ? zoom < below * HYSTERESIS : zoom < below;
     this.closing = on && zoom >= below;
@@ -343,6 +365,8 @@ export class FarBake {
       });
     }
     this.active = true;
+    const detailZoom = this.options.roofDetailZoom;
+    this.detailOpacity = detailZoom ? Math.max(0, Math.min(1, (zoom / detailZoom - 0.75) * 4)) : 1;
     this.root.visible = true;
     this.root.alpha = 1;
     const size = this.chunkSize;
@@ -354,36 +378,52 @@ export class FarBake {
     // The frame's numbers in fields, for the bound per-tile callbacks (a closure per frame, and a point per tile, were garbage).
     const at = this.at;
     (at[0] = x0), (at[1] = x1), (at[2] = y0), (at[3] = y1), (at[4] = cx), (at[5] = cy), (at[6] = res), (at[7] = zoom * renderer.resolution), (at[8] = now);
-    this.hold(view, x0, x1, y0, y1);
+    this.hold(view, x0, x1, y0, y1, previewed);
     this.tiles.forEach(this.cullTile);
     this.evict();
     const wanted = this.wanted;
     empty(wanted);
     // A ring past the view too: a chunk's instances overhang it (a tall building rises up the
     // screen into the next), and left as they are they would stack out of order with the pictures.
-    let holes = 0;
+    const gaps = this.gaps;
+    empty(gaps);
     for (let y = y0 - 1; y <= y1 + 1; y++) {
       for (let x = x0 - 1; x <= x1 + 1; x++) {
-        if (!this.members.hasAt(x, y) || this.held.hasAt(x, y)) continue;
+        const members = this.members.getAt(x, y);
+        if (!members || this.held.hasAt(x, y)) continue;
         const tile = this.tiles.getAt(x, y);
-        if (!tile || (tile.dirty && now - tile.at >= REBAKE_MS)) wanted.push(chunkKey(x, y));
-        // No picture, or one hidden while its chunk changes (the live instances show, unbuilt ones as nothing).
-        if ((!tile?.sprite || tile.open || tile.changed) && x >= x0 && x <= x1 && y >= y0 && y <= y1) holes++;
+        if (tile && (!tile.dirty || now - tile.at < REBAKE_MS)) continue;
+        const key = chunkKey(x, y);
+        // A stale picture still shows until replaced. Opening a cutaway intentionally shows live instances.
+        if (!tile?.sprite && x >= x0 && x <= x1 && y >= y0 && y <= y1) {
+          if (this.detailOpacity === 0 && this.glowLevel <= 0.02 && this.previewAt?.(x, y)) {
+            // The colour pass is invisible here. Trees and other non-previewed objects still need it.
+            let roofsOnly = true;
+            for (const item of members) if (!item.spec?.roofInPreview) { roofsOnly = false; break; }
+            if (roofsOnly) {
+              wanted.push(key);
+              continue;
+            }
+          }
+          gaps.push(key);
+        } else wanted.push(key);
       }
     }
-    if (!wanted.length) return true;
+    if (!gaps.length && !wanted.length) return true;
+    gaps.sort(this.byNear);
     // Missing pictures first (their buildings are live vector art, the costly kind), then stale ones.
     wanted.sort(this.byWant);
     // Shared with the frame's other deferrable work; with nothing left, a bake waits for the frame's
     // one floor (FrameBudget.frameFloor) rather than always taking a picture's worth.
     this.bakeRenderer = renderer;
-    this.floorUs = holes ? frameUs(this.options.holeFloor ?? 0) : 0;
+    this.floorUs = gaps.length ? frameUs(this.options.holeFloor ?? 0) : 0;
     withinFrameUs(frameUs(budget), this.bakeWithin, "far-bake", 1);
     this.bakeRenderer = null;
     return true;
   }
 
   /** The bake's comparator and budgeted step, bound once (a closure a frame with pictures pending was garbage). */
+  private readonly byNear = (a: number, b: number) => this.distance(a) - this.distance(b);
   private readonly byWant = (a: number, b: number) => this.missing(a) - this.missing(b) || this.distance(a) - this.distance(b);
   private missing(key: number) { return this.tiles.get(key)?.sprite ? 1 : 0; }
   private bakeRenderer: PIXI.Renderer | null = null;
@@ -392,11 +432,14 @@ export class FarBake {
   private readonly bakeWithin = (givenUs: number) => {
     const renderer = this.bakeRenderer, allowedUs = Math.max(givenUs, this.floorUs);
     if (allowedUs <= 0 || !renderer) return;
-    const allowed = allowedUs / 1000, wanted = this.wanted, now = this.at[8];
-    const started = performance.now();
-    for (let i = 0; i < wanted.length; i++) {
-      if (i > 0 && performance.now() - started >= allowed) break;
-      this.bake(renderer, wanted[i], now);
+    const now = this.at[8], started = performance.now();
+    for (let i = 0; i < this.gaps.length; i++) {
+      if (i > 0 && performance.now() - started >= allowedUs / 1000) return;
+      this.bake(renderer, this.gaps[i], now);
+    }
+    for (let i = 0; i < this.wanted.length; i++) {
+      if ((this.gaps.length || i > 0) && performance.now() - started >= givenUs / 1000) break;
+      this.bake(renderer, this.wanted[i], now);
     }
   };
 
@@ -406,6 +449,7 @@ export class FarBake {
 
   /** The resolution pictures are made at now. */
   private res = 0;
+  private detailOpacity = 1;
   /** When the pictures were last turned off (they go WARM_MS after). */
   private offAt = 0;
 
@@ -435,8 +479,7 @@ export class FarBake {
     for (const key of off) {
       if (bytes <= budget) break;
       const tile = this.tiles.get(key)!;
-      const texture = tile.sprite!.texture;
-      bytes -= texture.width * texture.height * 4 * (tile.glow ? 2 : 1);
+      bytes -= tileBytes(tile);
       this.drop(key);
     }
   }
@@ -467,11 +510,12 @@ export class FarBake {
     // made and swapped in. Hidden, the chunk flickered to what is under it (the map's footprints).
     tile.open = tile.faded;
     tile.opening = false;
+    const detail = tile.onlyPlanRoofs && this.detailOpacity < 1 && this.previewAt?.(x, y) ? this.detailOpacity : 1;
     let fade = 1;
     if (tile.sprite) {
       tile.sprite.visible = near && !tile.open;
       fade = faded(at[8], tile.fadeFrom, this.fadeMs);
-      tile.sprite.alpha = fade;
+      tile.sprite.alpha = fade * detail;
       if (tile.sprite.tint !== this.tint) tile.sprite.tint = this.tint;
       if (fade >= 1 && tile.prev) {
         tile.prev.destroy({ texture: true, baseTexture: true });
@@ -479,6 +523,7 @@ export class FarBake {
       }
     }
     if (tile.prev) {
+      tile.prev.alpha = detail;
       tile.prev.visible = near && !tile.open;
       if (tile.prev.tint !== this.tint) tile.prev.tint = this.tint;
     }
@@ -493,14 +538,14 @@ export class FarBake {
   private readonly off: number[] = [];
   private readonly measureTile = (tile: Tile, key: number) => {
     if (!tile.sprite) return;
-    this.evictBytes += tile.sprite.texture.width * tile.sprite.texture.height * 4 * (tile.glow ? 2 : 1);
+    this.evictBytes += tileBytes(tile);
     const at = this.at, x = chunkX(key), y = chunkY(key);
     if (x < at[0] - 1 || x > at[1] + 1 || y < at[2] - 1 || y > at[3] + 1) this.off.push(key);
   };
 
   get bytes() {
     let bytes = 0;
-    for (const tile of this.tiles.values()) if (tile.sprite) bytes += tile.sprite.texture.width * tile.sprite.texture.height * 4 * (tile.glow ? 2 : 1);
+    for (const tile of this.tiles.values()) bytes += tileBytes(tile);
     return bytes;
   }
 
@@ -514,12 +559,13 @@ export class FarBake {
     const left = x * size, top = y * size;
     const width = Math.ceil(size * res), height = width;
     let tile = this.tiles.get(key);
-    if (!tile) this.tiles.set(key, (tile = { sprite: null, prev: null, fadeFrom: -Infinity, depth: null, glow: null, dirty: true, res, reshaped: true, baked: new Set(), at: 0, open: false, changed: false, faded: false, opening: false }));
+    if (!tile) this.tiles.set(key, (tile = { onlyPlanRoofs: false, sprite: null, prev: null, fadeFrom: -Infinity, depth: null, glow: null, dirty: true, res, reshaped: true, baked: new Set(), previousAppearance: new Set(), at: 0, open: false, faded: false, opening: false }));
     // What shows there now: its picture, or (none yet, or hidden while stale) the instances as they are.
     const showing = !!tile.sprite && tile.sprite.visible && !tile.open;
-    if (tile.sprite && (tile.sprite.texture.width !== width || tile.sprite.texture.height !== height)) {
-      // Another size: the old picture stays under the new one while it fades in (one at a time: a
-      // fade still running finishes now).
+    // A preview may already have a partial bake over it. When more roofs finish, replacing
+    // that bake in place reveals a whole square of detail in one frame.
+    const refined = showing && tile.reshaped && this.fadeMs > 0 && this.previewAt?.(x, y);
+    if (tile.sprite && (refined || tile.sprite.texture.width !== width || tile.sprite.texture.height !== height)) {
       if (tile.prev) tile.prev.destroy({ texture: true, baseTexture: true });
       tile.prev = null;
       if (showing && tile.sprite.alpha >= 1 && this.fadeMs > 0) {
@@ -572,12 +618,9 @@ export class FarBake {
     };
     // In the scene's order: under parts as listed, over parts by depth (ties as listed).
     const listed = [...items];
-    const ordered = listed.map((item, i) => ({ item, i })).sort((a, b) => a.item.over.zIndex - b.item.over.zIndex || a.i - b.i).map((o) => o.item);
+    const ordered = listed.slice().sort((a, b) => a.over.zIndex - b.over.zIndex);
     picture.render = () => {
-      for (const item of listed) {
-        this.drawnAs.set(item, shownPieces(item));
-        draw(item.under, item);
-      }
+      for (const item of listed) draw(item.under, item);
       for (const item of ordered) draw(item.over, item);
     };
     // Unlit (the sprite takes the tint as it shows) and with the night-lit windows out (their own picture).
@@ -585,6 +628,8 @@ export class FarBake {
     empty(lit);
     empty(other);
     for (const item of listed) {
+      // Compare against the live scene, before either light pass overrides visibility.
+      this.drawnAs.set(item, shownPieces(item));
       findLights(item.under, lit, other);
       findLights(item.over, lit, other);
     }
@@ -640,20 +685,24 @@ export class FarBake {
     if (tile.reshaped) this.bakeDepth(tile, ordered.filter(home));
     tile.reshaped = false;
     tile.dirty = false;
-    tile.changed = false;
     // Shown from this frame (it is in the view's ring), unless faded.
     tile.open = tile.faded;
     tile.sprite.visible = !tile.open;
-    tile.sprite.alpha = faded(now, tile.fadeFrom, this.fadeMs);
+    tile.onlyPlanRoofs = ordered.every(item => item.spec?.roofInPreview);
+    const fade = faded(now, tile.fadeFrom, this.fadeMs);
+    const detail = tile.onlyPlanRoofs && this.detailOpacity < 1 && this.previewAt?.(x, y) ? this.detailOpacity : 1;
+    tile.sprite.alpha = fade * detail;
+    if (tile.prev) tile.prev.alpha = detail;
     tile.sprite.tint = this.tint;
     if (tile.glow) {
       tile.glow.visible = !tile.open && this.glowLevel > 0.02;
-      tile.glow.alpha = this.glowLevel * tile.sprite.alpha;
+      tile.glow.alpha = this.glowLevel * fade;
     }
     if (tile.depth) tile.depth.visible = !tile.open;
     tile.res = res;
     tile.at = now;
     // An instance with nothing built yet isn't in the picture: built, it shows as it is until the next.
+    tile.previousAppearance.clear();
     tile.baked = new Set(ordered.filter((item) => item.under.children.length || item.over.children.length));
   }
 

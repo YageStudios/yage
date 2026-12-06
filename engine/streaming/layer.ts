@@ -2560,13 +2560,15 @@ export class ChunkScene {
     this.viewSeq.delete(key);
   }
 
+  private readonly hasRoofPreview = (cx: number, cy: number) => !!this.viewOf(cx, cy)?.farOver;
+
   /**
    * Culls chunks outside `view` (world units, expanded by one chunk for strays) and sets each
    * layer's interpolation point. With `farBake`, `far` gives the zoom and the renderer that makes
    * the far-off chunks' pictures, and `far.budget` (ms) overrides the pictures' frame budget for this frame.
    */
-  update(view: { minX: number; minY: number; maxX: number; maxY: number }, now = performance.now(), far?: { zoom: number; renderer: PIXI.Renderer; budget?: number }) {
-    if (this.far && far) this.far.update(far.renderer, far.zoom, view, now, far.budget);
+  update(view: { minX: number; minY: number; maxX: number; maxY: number }, now = performance.now(), far?: { zoom: number; renderer: PIXI.Renderer; budget?: number; previewed?: boolean }) {
+    if (this.far && far) this.far.update(far.renderer, far.zoom, view, now, far.budget, far.previewed ? this.hasRoofPreview : false);
     const size = this.options.chunkSize;
     this.origin.x = Math.floor((view.minX + view.maxX) / 2 / size) * size;
     this.origin.y = Math.floor((view.minY + view.maxY) / 2 / size) * size;
@@ -2618,7 +2620,7 @@ export class ChunkScene {
         this.placeInView(placedCandidate, placedCandidate.layer!);
       }
     }
-    this.statics.cull(view);
+    this.statics.cull(view, far?.previewed);
     return drawn;
   }
 

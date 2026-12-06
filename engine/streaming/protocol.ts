@@ -304,8 +304,8 @@ export const encodeGenerate = (cx: number, cy: number, seed: number, space = 0, 
 export const encodeLoad = (cx: number, cy: number, bytes: Uint8Array, space = 0) =>
   new ByteWriter(bytes.byteLength + 12).u8(Op.Load).u8(0).u16(space).i32(cx).i32(cy).raw(bytes).finish();
 
-export const encodeUnload = (cx: number, cy: number, space = 0) =>
-  new ByteWriter(12).u8(Op.Unload).u8(0).u16(space).i32(cx).i32(cy).finish();
+export const encodeUnload = (cx: number, cy: number, space = 0, summary = false) =>
+  new ByteWriter(12).u8(Op.Unload).u8(+summary).u16(space).i32(cx).i32(cy).finish();
 
 export const encodeTier = (cx: number, cy: number, tier: Tier, snapshotEvery: number, space = 0) =>
   new ByteWriter(16).u8(Op.Tier).u8(0).u16(space).i32(cx).i32(cy).u8(tier).u8(snapshotEvery).finish();
@@ -987,8 +987,12 @@ export const encodeStatsAt = (writer: ByteWriter, tick: number, busy: Float64Arr
 /** encodeStats writes here, then copies out exactly what it wrote. */
 const STATS_WRITER = new ByteWriter(1024);
 
-export const encodeUnloaded = (cx: number, cy: number, bytes: Uint8Array, space = 0) =>
-  new ByteWriter(bytes.byteLength + 12).u8(Op.Unloaded).u8(0).u16(space).i32(cx).i32(cy).raw(bytes).finish();
+export const encodeUnloaded = (cx: number, cy: number, bytes: Uint8Array, space = 0, summary?: Uint8Array) => {
+  const writer = new ByteWriter(12 + bytes.length + (summary ? 4 + summary.length : 0));
+  writer.u8(Op.Unloaded).u8(summary ? 1 : 0).u16(space).i32(cx).i32(cy);
+  if (summary) writer.block(summary);
+  return writer.raw(bytes).finish();
+};
 
 export type LocateEntry = { gid: number; cx: number; cy: number; x: number; y: number; tint: number; space?: number };
 
@@ -1092,7 +1096,7 @@ export type Message =
   | { op: Op.Hello; version: number }
   | { op: Op.Generate; space: number; cx: number; cy: number; seed: number; init: Uint8Array }
   | { op: Op.Load; space: number; cx: number; cy: number; bytes: Uint8Array }
-  | { op: Op.Unload; space: number; cx: number; cy: number }
+  | { op: Op.Unload; summary?: boolean; space: number; cx: number; cy: number }
   | { op: Op.Tier; space: number; cx: number; cy: number; tier: Tier; snapshotEvery: number }
   | { op: Op.Config; bytes: Uint8Array }
   | { op: Op.Input; gid: number; bytes: Uint8Array }
@@ -1115,7 +1119,7 @@ export type Message =
   | { op: Op.Arrived; txn: number; space: number; cx: number; cy: number; count: number }
   | { op: Op.Snapshot; snapshot: Snapshot }
   | { op: Op.Stats; tick: number; busyMs: number; entries: StatsEntry[] }
-  | { op: Op.Unloaded; space: number; cx: number; cy: number; bytes: Uint8Array }
+  | { op: Op.Unloaded; summary?: Uint8Array; space: number; cx: number; cy: number; bytes: Uint8Array }
   | { op: Op.Locate; tick: number; entries: LocateEntry[] }
   | { op: Op.Static; space: number; cx: number; cy: number; bytes: Uint8Array }
   | { op: Op.Log; level: number; text: string }
@@ -1160,7 +1164,7 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
       return { op, space: atSpace, cx: atCx, cy: atCy, bytes: reader.rest() };
     case Op.Unload:
       address(reader);
-      return { op, space: atSpace, cx: atCx, cy: atCy };
+      return { op, ...(bytes[1] ? { summary: true } : {}), space: atSpace, cx: atCx, cy: atCy };
     case Op.Tier:
       address(reader);
       return { op, space: atSpace, cx: atCx, cy: atCy, tier: reader.u8() as Tier, snapshotEvery: reader.u8() };
@@ -1287,7 +1291,7 @@ export const decodeMessage = (bytes: Uint8Array): Message => {
     }
     case Op.Unloaded:
       address(reader);
-      return { op, space: atSpace, cx: atCx, cy: atCy, bytes: reader.rest() };
+      return { op, space: atSpace, cx: atCx, cy: atCy, ...(bytes[1] ? { summary: reader.block() } : {}), bytes: reader.rest() };
     case Op.Exited: {
       reader.u8();
       const space = reader.u16();

@@ -47,6 +47,8 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
   private static options: PixiViewportOptions = {};
   private static gpuTimer?: GpuTimer;
   private static diagnostics = false;
+  private static nextGpuSample = 0;
+  private static samplingGpu = false;
   private static releasePackedBatchColors?: () => void;
 
   /** Configure the shared Pixi app. Call before the first PixiViewport entity is created. */
@@ -341,11 +343,10 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
       const original = child.render;
       child.render = (renderer: PIXI.Renderer) => {
         const gpu = PixiViewportSystem.gpuTimer;
-        if (!gpu) {
+        if (!PixiViewportSystem.samplingGpu || !gpu?.begin(label)) {
           original.call(child, renderer);
           return;
         }
-        gpu.begin(label);
         original.call(child, renderer);
         // Push this subtree's queued geometry inside the query's span.
         renderer.batch.flush();
@@ -367,6 +368,10 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
       return;
     }
     const started = performance.now();
+    // Querying every subtree breaks sprite batches. Four sampled frames per second
+    // keep the five-second GPU report current while ordinary frames batch normally.
+    PixiViewportSystem.samplingGpu = started >= PixiViewportSystem.nextGpuSample;
+    if (PixiViewportSystem.samplingGpu) PixiViewportSystem.nextGpuSample = started + 250;
     try {
       if (!PixiViewportSystem.wrapped.length) PixiViewportSystem.patchTree(stage, "stage", 3);
       renderer.render(stage);
@@ -379,6 +384,7 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
       PixiViewportSystem.diagnostics = false;
       renderer.render(stage);
     }
+    PixiViewportSystem.samplingGpu = false;
     timer.cpuSample(performance.now() - started);
   }
 
