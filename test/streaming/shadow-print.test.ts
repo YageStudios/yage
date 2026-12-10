@@ -1,7 +1,7 @@
 import * as PIXI from "pixi.js";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { FramePrint } from "yage/streaming/frame-print";
-import { printObject, sendsAhead, ShadowPass } from "yage/streaming/shadow-pass";
+import { printObject, sendsAhead, shadowFrameSize, ShadowPass } from "yage/streaming/shadow-pass";
 vi.unmock("pixi.js");
 
 beforeAll(() => {
@@ -135,4 +135,12 @@ it("redraws moving casts and establishes a fresh comparison when the camera stop
     pass.destroy({ children: true });
     vi.restoreAllMocks();
   }
+});
+
+
+it("keeps height storage stable across fractional zoom steps and covers the final pixel", () => {
+  expect(shadowFrameSize(3257)).toBe(3264);
+  expect(shadowFrameSize(3264)).toBe(3264);
+  expect(shadowFrameSize(3264.01)).toBe(3328);
+  expect(shadowFrameSize(3313)).toBe(3328);
 });

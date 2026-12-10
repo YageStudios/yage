@@ -790,8 +790,11 @@ export class ShadowPass extends PIXI.Container {
     frame.y = -toward;
     // A px or two of the shade's grid past the screen's edge marches too.
     const edge = Math.ceil(2 / SHADE_SCALE);
-    frame.width = Math.ceil(width) + toward + edge;
-    frame.height = Math.ceil(height) + toward + below + edge;
+    // Resizing a screen-sized GPU attachment for every pixel of zoom padding
+    // stalls the next draw. Extend the right and bottom margins in coarse-block
+    // multiples, preserving the origin and one screen pixel per height texel.
+    frame.width = shadowFrameSize(width + toward + edge);
+    frame.height = shadowFrameSize(height + toward + below + edge);
     size(this.heightBuffer, frame.width, frame.height);
     size(this.topBuffer, width, height);
     size(this.castBuffer, width, height);
@@ -1033,6 +1036,8 @@ export class ShadowPass extends PIXI.Container {
     }
   }
 }
+
+export const shadowFrameSize = (extent: number) => Math.ceil(extent / (COARSE * COARSE)) * COARSE * COARSE;
 
 const size = (buffer: PIXI.RenderTexture, width: number, height: number) => {
   if (buffer.width !== Math.ceil(width) || buffer.height !== Math.ceil(height)) buffer.resize(Math.ceil(width), Math.ceil(height));
