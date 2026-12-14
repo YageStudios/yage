@@ -19,10 +19,19 @@ export const gpuOnly = <T extends PIXI.Texture>(texture: T, release?: () => void
       resource.unbind(base);
       base.resource = null as never;
       resource.destroy();
-      release?.();
     });
     return done;
   };
+  // `release` runs once, as the source goes: after its upload, or unsent (replaced by gpuReplace before it
+  // went up, or the texture destroyed undrawn), so a pooled source always comes back.
+  if (release) {
+    const destroy = resource.destroy.bind(resource);
+    resource.destroy = () => {
+      destroy();
+      resource.destroy = destroy;
+      release();
+    };
+  }
   return texture;
 };
 

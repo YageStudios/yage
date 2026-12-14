@@ -59,4 +59,17 @@ describe("gpuReplace", () => {
     expect(release).toHaveBeenCalledOnce();
     expect([texture.width, texture.height]).toEqual([4, 2]);
   });
+
+  it("releases a source replaced before it went up, once, so a pooled source always comes back", async () => {
+    const releases = [vi.fn(), vi.fn()];
+    const texture = gpuOnly(new PIXI.Texture(new PIXI.BaseTexture(uploaded(buffer(1)))), releases[0]);
+    const base = texture.baseTexture;
+    gpuReplace(texture, uploaded(buffer(2)), releases[1]);
+    expect(releases[0]).toHaveBeenCalledOnce();
+    expect(releases[1]).not.toHaveBeenCalled();
+    base.resource.upload({} as PIXI.Renderer, base, {} as PIXI.GLTexture);
+    await Promise.resolve();
+    expect(releases[1]).toHaveBeenCalledOnce();
+    expect(releases[0]).toHaveBeenCalledOnce();
+  });
 });
