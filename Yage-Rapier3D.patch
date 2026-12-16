@@ -1,0 +1,2180 @@
+diff --git a/docs/3d.md b/docs/3d.md
+new file mode 100644
+index 0000000..b089392
+--- /dev/null
++++ b/docs/3d.md
+@@ -0,0 +1,110 @@
++# Yage 3D
++
++Use the same GameModel, EntityFactory and Minecs decorators as a 2D scene.
++The 3D backend uses @dimforge/rapier3d-deterministic-compat 0.19.3.
++It initializes on demand. Yage's 2D API remains available.
++
++## Create a world
++
++Register game schemas and systems before creating a world. Configure the
++entity factory once, including a core template. Use one Minecs installation
++for the game and the engine. The Vite plugin selects Yage's source exports.
++
++```ts
++import {
++  EntityFactory, InputManager, ModelRunner, createGameModel3D,
++  Transform3D, RigidBody3D, Collider3D, Mesh3D,
++  attachRenderer3D, drawFrame3D, getPhysics3D
++} from "yage";
++import { PlayerEventManager } from "yage/inputs/PlayerEventManager";
++
++EntityFactory.configureEntityFactory([{name: "core", components: []}]);
++const model = await createGameModel3D({
++  roomId: "demo",
++  inputManager: new InputManager(),
++  playerEventManager: new PlayerEventManager(),
++  gravity: {x: 0, y: -9.81, z: 0}
++});
++const cube = model.addEntity();
++model.addComponent(Transform3D, cube, {y: 4});
++model.addComponent(RigidBody3D, cube, {kind: "dynamic"});
++model.addComponent(Collider3D, cube, {hx: 0.5, hy: 0.5, hz: 0.5});
++model.addComponent(Mesh3D, cube, {asset: "cube"});
++
++const floor = model.addEntity();
++getPhysics3D(model).addStaticCuboids(floor, [
++  {x: 0, y: -0.5, z: 0, hx: 10, hy: 0.5, hz: 10}
++]);
++const runner = new ModelRunner(model, 1000 / 120);
++runner.advance(1000 / 60);
++```
++
++For synchronous room creation, await initPhysics3D once and call
++createReadyModel3D for each subsequent room. Each room owns its physics
++world, event queue, model resources and asset cache. Call model.destroy()
++when a room ends. A model that is only parked can keep its state by
++stopping calls to advance and resetting the runner's remainder.
++
++## Physics
++
++The core carries Physics3D, Collisions3D and Camera3D. Coordinates are in
++metres with positive Y up. Orientations use quaternion fields qx, qy, qz,
++qw. Velocities are in metres per second and radians per second.
++
++A body requires Transform3D, RigidBody3D and Collider3D on one entity.
++Removing any of the three releases the corresponding Rapier body. Choose
++dynamic, fixed or kinematic. A cuboid uses half extents. A ball uses radius.
++Collider configuration includes offsets, sensor, friction, restitution,
++density, contact events and packed collision groups. BodySync3DSystem
++runs at depth 5. Physics3DSystem steps at depth 70 using model.frameDt
++in milliseconds. It publishes dynamic poses and the current step's
++Collisions3D.events. Enable events on at least one participant. Read
++events in a later system before the next step overwrites them.
++
++getPhysics3D(model) exposes queryCuboid, castCuboid and raycast. Hits carry
++the source entity and collider handle. Static batches may additionally
++supply a numeric tag per shape. Returned ray distances are in metres and
++sweep times are fractions of the displacement. Filtering accepts an owner
++predicate and packed Rapier groups. Call sync(model, entity) for a pose
++changed and queried in the same step. The query layer checks dirty shapes
++until Rapier's spatial index is current. flush() updates that index with a
++zero-duration step after a large batch. Retain handles only in world-local
++resources. Removing the owning entity also removes its static fixtures.
++
++serializeState captures the native Rapier snapshot and ownership metadata.
++deserializeState initializes the backend if required. Renderer objects,
++input devices and decoder functions stay outside serialized state. Recreate
++game resources and register decoders before restoring into a fresh model.
++An application still owns its save compatibility and random number policy.
++
++## Input, loading and rendering
++
++- Add PlayerInput and InputActions to the local player. Bind device changes
++  with bindInputActions(manager, () => ({world: model, player})). Unbind on
++  scene exit. InputActionsSystem samples held keys, edges and pointer state at
++  depth 7. Edges also record a complete tap between updates.
++- Decorate one InputCommandSystem subclass with a query containing
++  InputActions and the game's required intent component. Consume records with
++  takeInputActions(model, player). Use queueInputAction for fixed updates or
++  dispatchInputAction for a synchronous gesture such as entering fullscreen.
++  The latter runs the matching ECS consumer without stepping the world.
++- AssetLoader.forWorld(model) returns the ECS asset system. Call
++  request(model, {key, url, format}) to create an AssetRequest. Built-in
++  formats are binary, text and json. Register custom decoders with register.
++  A request without a URL can combine other loaded assets. Repeated
++  identical requests share a promise. Call release(model, key) to cancel or
++  evict a request, including a failed one before retrying. The request stores
++  status, byte count and error. Decoded data stays in the per-model cache.
++- Attach a render backend with attachRenderer3D(model, backend). Supply
++  render(world, camera, items, cameraId). Render3DSystem collects visible
++  Mesh3D and Transform3D pairs for each enabled camera. Items are borrowed
++  for the current call. Pass view, width, height and dt in seconds to
++  drawFrame3D once per display frame. The backend owns projection, geometry,
++  materials and GPU cleanup. Call the returned detach function on exit.
++
++## Verify
++
++Run npm ci, npm run typecheck, npm test -- --run, npm run test:tooling
++and npm run build from the engine project. Tests under test/physics3d use
++the real WebAssembly module. Tests under test/actions and test/assets
++cover input dispatch, cancellation, restore, draw queries and fixed steps.
+diff --git a/engine/game/GameModel.ts b/engine/game/GameModel.ts
+index 4704f76..cddfa49 100644
+--- a/engine/game/GameModel.ts
++++ b/engine/game/GameModel.ts
+@@ -27,6 +27,9 @@ import {
+ import { Random } from "yage/schemas/core/Random";
+ import type { Random as RandomType } from "yage/utils/rand";
+ import "yage/systems";
++import { getPhysics3D, initPhysics3D, type Physics3DSaveState } from "yage/systems/physics3d/index";
++import { assetsFor } from "yage/systems/assets/AssetSystem";
++import { ModelResources } from "./Resources";
+ import type { PhysicsSaveState } from "yage/systems/physics/Physics";
+ import { PhysicsSystem } from "yage/systems/physics/Physics";
+ import { MapSystem } from "yage/systems/map/Map";
+@@ -55,6 +58,7 @@ export type GameModelState = {
+   world: SerializedWorld | string;
+   jsonWorld?: SerializedWorld;
+   physics?: PhysicsSaveState;
++  physics3d?: Physics3DSaveState;
+ };
+ 
+ export type EjectedEntity = {
+@@ -68,6 +72,7 @@ export type EjectedEntity = {
+ };
+ 
+ export type GameModel = World & {
++  readonly resources: ModelResources;
+   inputManager: InputManager;
+   roomId: string;
+   seed: string;
+@@ -419,10 +424,12 @@ export const GameModel = ({
+   let sortedSystemsByComponent: Record<string, SystemImpl<any>[]>;
+   let componentsBySystem: Record<string, string[]>;
+   const refreshSystemLookups = () => {
++    // Minecs 0.1 groups systems by query. Normalize those groups before
++    // sorting and testing individual queries for entity membership.
+     sortedSystemsByCategory = Object.entries(componentsByCategory).reduce((acc, [category, components]) => {
+       acc[parseInt(category)] = components
+         .map((component) =>
+-          getSystemsByType(world, component.type).sort(
++          getSystemsByType(world, component.type).flat().sort(
+             (a, b) => (a.constructor as typeof SystemImpl).depth - (b.constructor as typeof SystemImpl).depth
+           )
+         )
+@@ -432,7 +439,7 @@ export const GameModel = ({
+     }, {} as Record<number, SystemImpl<any>[]>);
+ 
+     sortedSystemsByComponent = componentList.reduce((acc, component) => {
+-      acc[component.type] = getSystemsByType(world, component.type).sort(
++      acc[component.type] = getSystemsByType(world, component.type).flat().sort(
+         (a, b) => (a.constructor as typeof SystemImpl).depth - (b.constructor as typeof SystemImpl).depth
+       );
+       return acc;
+@@ -449,6 +456,7 @@ export const GameModel = ({
+   refreshSystemLookups();
+ 
+   const gameModel = Object.assign(world, {
++    resources: new ModelResources(),
+     inputManager,
+     roomId: roomId ?? "",
+     seed: seed ?? "",
+@@ -748,7 +756,11 @@ export const GameModel = ({
+       if (entity === undefined) {
+         return sortedSystemsByComponent[type] || [];
+       }
+-      return sortedSystemsByComponent[type].filter((system) => system.query.has(gameModel, entity));
++      return (sortedSystemsByComponent[type] || []).filter((system) => {
++        // Membership is lazy. Commit pending exits before dispatching between ticks.
++        system.query(gameModel);
++        return system.query.has(gameModel, entity);
++      });
+     },
+     runGlobalMods: (
+       category: ComponentCategory,
+@@ -903,6 +915,9 @@ export const GameModel = ({
+       return allocateEntity();
+     },
+     removeEntity: (entity: number) => {
++      if (entityExists(world, entity) && gameModel.hasComponent("Physics3D", gameModel.coreEntity)) {
++        getPhysics3D(gameModel).removeEntity(entity);
++      }
+       if (
+         entityExists(world, entity) &&
+         gameModel.hasComponent("Physics", gameModel.coreEntity) &&
+@@ -928,9 +943,14 @@ export const GameModel = ({
+           : serializeWorld(SerialMode.JSON, world),
+         jsonWorld: flags.SERIALIZE_TO_BUFFER ? serializeWorld(SerialMode.JSON, world) : undefined,
+         physics: physicsSystem?.save(),
++        ...(gameModel.hasComponent("Physics3D", gameModel.coreEntity)
++          ? { physics3d: getPhysics3D(gameModel).save() } : {}),
+       };
+     },
+     deserializeState: async (state: GameModelState) => {
++      if (state.physics3d) await initPhysics3D();
++      if (gameModel.hasComponent("Physics3D", gameModel.coreEntity)) getPhysics3D(gameModel).cleanup();
++      assetsFor(gameModel)?.clear(gameModel);
+       gameModel.coreEntity = state.core;
+       gameModel.timeElapsed = state.timeElapsed;
+       gameModel.frame = state.frame;
+@@ -938,6 +958,12 @@ export const GameModel = ({
+       deleteWorld(world);
+ 
+       deserializeWorld(state.world, world);
++      if (state.physics3d && gameModel.hasComponent("Physics3D", state.core)) {
++        const physics3d = getPhysics3D(gameModel);
++        physics3d.init(gameModel, state.core);
++        await physics3d.restore(state.physics3d);
++      }
++      assetsFor(gameModel)?.reload(gameModel);
+ 
+       if (state.physics && gameModel.hasComponent("Physics", state.core)) {
+         const physicsSystem = getSystem(gameModel, PhysicsSystem);
+@@ -953,12 +979,16 @@ export const GameModel = ({
+       if (gameModel.hasComponent("Physics", gameModel.coreEntity)) {
+         gameModel.getSystem(PhysicsSystem).cleanup?.();
+       }
++      const physics3d = gameModel.hasComponent("Physics3D", gameModel.coreEntity)
++        ? getPhysics3D(gameModel) : undefined;
+       const entities = [...world.entitySparseSet.dense].sort((a, b) => b - a);
+       for (const entity of entities) {
+         if (entityExists(world, entity)) {
+           gameModel.removeEntity(entity);
+         }
+       }
++      physics3d?.cleanup();
++      gameModel.resources.clear();
+       deleteWorld(world);
+       gameModel.destroyed = true;
+     },
+diff --git a/engine/game/GameModel3D.ts b/engine/game/GameModel3D.ts
+new file mode 100644
+index 0000000..06a0661
+--- /dev/null
++++ b/engine/game/GameModel3D.ts
+@@ -0,0 +1,50 @@
++import { GameModel } from "./GameModel";
++import { initPhysics3D } from "../systems/physics3d/index";
++import { Physics3D, Collisions3D } from "../schemas/physics3d/index";
++import { Camera3D } from "../schemas/render3d/Camera3D";
++import { Render3DSystem, type RenderBackend3D } from "../systems/render3d/Render3DSystem";
++
++export type ModelOptions3D = Parameters<typeof GameModel>[0] & {
++  gravity?: { x: number; y: number; z: number };
++};
++
++/** Await once during startup. Additional rooms use the same loaded WASM,
++ * with independent physics, resource and draw-system instances. */
++export async function createGameModel3D(options: ModelOptions3D) {
++  await initPhysics3D();
++  return createReadyModel3D(options);
++}
++export function createReadyModel3D({ gravity, ...options }: ModelOptions3D) {
++  const model = GameModel(options);
++  const core = model.coreEntity;
++  if (!model.hasComponent(Collisions3D, core)) model.addComponent(Collisions3D, core);
++  if (!model.hasComponent(Physics3D, core)) {
++    model.addComponent(
++      Physics3D,
++      core,
++      gravity
++        ? {
++            gravityX: gravity.x,
++            gravityY: gravity.y,
++            gravityZ: gravity.z,
++          }
++        : {}
++    );
++  }
++  if (!model.hasComponent(Camera3D, core)) model.addComponent(Camera3D, core);
++  return model;
++}
++
++export function attachRenderer3D(model: GameModel, renderer: RenderBackend3D) {
++  const system = model.getSystem(Render3DSystem);
++  system.attach(renderer);
++  return () => system.detach();
++}
++export function drawFrame3D(
++  model: GameModel,
++  frame: Pick<Camera3D, "view" | "width" | "height" | "dt">,
++  cameraId = model.coreEntity
++) {
++  Object.assign(model.getTypedUnsafe(Camera3D, cameraId), frame);
++  model.stepDraw();
++}
+diff --git a/engine/game/ModelRunner.ts b/engine/game/ModelRunner.ts
+new file mode 100644
+index 0000000..f664ba2
+--- /dev/null
++++ b/engine/game/ModelRunner.ts
+@@ -0,0 +1,30 @@
++import type { GameModel } from "./GameModel";
++import { FIXED_TIMESTEP_MS } from "./Timing";
++
++/** One accumulator per model, independent of the presentation clock.
++ * Freeze or switch models without advancing either on a menu frame. */
++export class ModelRunner {
++  private remainder = 0;
++  constructor(readonly model: GameModel, readonly stepMs = FIXED_TIMESTEP_MS, readonly maxMs = 250) {
++    if (!Number.isFinite(stepMs) || stepMs <= 0 || !Number.isFinite(maxMs) || maxMs <= 0)
++      throw new RangeError("Invalid fixed step or catch-up budget");
++  }
++  reset() {
++    this.remainder = 0;
++  }
++  advance(elapsedMs: number, stop?: () => boolean) {
++    if (this.model.destroyed || this.model.paused || !Number.isFinite(elapsedMs)) return 0;
++    this.remainder += Math.min(this.maxMs, Math.max(0, elapsedMs));
++    let count = 0;
++    while (this.remainder + 1e-8 >= this.stepMs) {
++      if (this.model.destroyed || this.model.paused || stop?.()) {
++        this.reset();
++        break;
++      }
++      this.remainder -= this.stepMs;
++      this.model.step(this.stepMs);
++      count++;
++    }
++    return count;
++  }
++}
+diff --git a/engine/game/Resources.ts b/engine/game/Resources.ts
+new file mode 100644
+index 0000000..300f93b
+--- /dev/null
++++ b/engine/game/Resources.ts
+@@ -0,0 +1,24 @@
++/** Typed, world-local services for nonserializable resources like render targets.
++ * Put simulation state in schemas. Resources are disposed with their model. */
++export class Resource<T> {
++  constructor(readonly name: string, readonly dispose?: (value: T) => void) {}
++}
++export class ModelResources {
++  private values = new Map<Resource<any>, unknown>();
++  set<T>(key: Resource<T>, value: T): T {
++    if (this.values.has(key)) throw Error("Duplicate world resource " + key.name);
++    this.values.set(key, value);
++    return value;
++  }
++  get<T>(key: Resource<T>): T {
++    if (!this.values.has(key)) throw Error("Missing world resource " + key.name);
++    return this.values.get(key) as T;
++  }
++  has<T>(key: Resource<T>) {
++    return this.values.has(key);
++  }
++  clear() {
++    for (const [key, value] of [...this.values].reverse()) key.dispose?.(value);
++    this.values.clear();
++  }
++}
+diff --git a/engine/index.ts b/engine/index.ts
+index 8c425cc..cf06753 100644
+--- a/engine/index.ts
++++ b/engine/index.ts
+@@ -12,3 +12,17 @@ export { ComponentCategory } from "./constants/enums";
+ 
+ /** Fine-grained retained UI; authoring primitives are exported from `yage/ui/final`. */
+ export { UIFinal, type UIFinalOptions } from "./ui/final/runtime";
++
++/** Optional 3D backend. Rapier 3D WASM initializes on demand. */
++export { createGameModel3D, createReadyModel3D, attachRenderer3D, drawFrame3D } from "./game/GameModel3D";
++export { ModelRunner } from "./game/ModelRunner";
++export { ModelResources, Resource } from "./game/Resources";
++export { AssetRequest } from "./schemas/assets/AssetRequest";
++export { AssetSystem, assetsFor } from "./systems/assets/AssetSystem";
++export * from "./schemas/physics3d/index";
++export * from "./systems/physics3d/index";
++export { Camera3D } from "./schemas/render3d/Camera3D";
++export { Mesh3D } from "./schemas/render3d/Mesh3D";
++export { Render3DSystem, type RenderBackend3D, type RenderItem3D } from "./systems/render3d/Render3DSystem";
++export * from "./systems/actions/index";
++export * from "./schemas/actions/index";
+diff --git a/engine/inputs/InputManager.ts b/engine/inputs/InputManager.ts
+index f8e3a28..8072e23 100644
+--- a/engine/inputs/InputManager.ts
++++ b/engine/inputs/InputManager.ts
+@@ -76,6 +76,10 @@ export class InputManager {
+     this.pointerState.active = true;
+   }
+ 
++  public clearPointerState(): void {
++    this.pointerState = { mousePosition: { x: 0, y: 0 }, buttons: 0, active: false };
++  }
++
+   public getPointerState(): PointerState {
+     return {
+       mousePosition: { ...this.pointerState.mousePosition },
+diff --git a/engine/loader/AssetLoader.ts b/engine/loader/AssetLoader.ts
+index 3c47ee8..4654e7f 100644
+--- a/engine/loader/AssetLoader.ts
++++ b/engine/loader/AssetLoader.ts
+@@ -1,3 +1,4 @@
++import { assetsFor } from "yage/systems/assets/AssetSystem";
+ import type { ImageOptions, ImageObj } from "./ImageLoader";
+ import ImageLoader from "./ImageLoader";
+ import type { Sprite, SpriteOptions } from "./SpriteLoader";
+@@ -12,7 +13,6 @@ enum AssetType {
+   UI,
+ }
+ import RAPIER from "@dimforge/rapier2d-deterministic-compat";
+-import { PixiSpineLoader } from "./PixiSpineLoader";
+ import type { UIConfig } from "yage/ui/UiConfigs";
+ import { assignGlobalSingleton, setGlobalSingleton } from "yage/global";
+ import * as PIXI from "pixi.js";
+@@ -29,6 +29,9 @@ setGlobalSingleton("RAPIER", RAPIER);
+ setGlobalSingleton("PIXI", PIXI);
+ 
+ export default class AssetLoader {
++  /** ECS-backed resources owned by the supplied world. */
++  static forWorld = assetsFor;
++
+   static getInstance(): AssetLoader {
+     return assignGlobalSingleton("assetLoader", () => new AssetLoader());
+   }
+@@ -98,8 +101,8 @@ export default class AssetLoader {
+     const assetPath = `assets/spine/${url}`;
+     this.assetCache[n(name)] = {
+       type: AssetType.SPINE,
+-      promise: PixiSpineLoader.getInstance()
+-        .loadSpine(n(name), assetPath)
++      promise: import("./PixiSpineLoader")
++        .then(({ PixiSpineLoader }) => PixiSpineLoader.getInstance().loadSpine(n(name), assetPath))
+         .then(() => n(name)),
+     };
+     return this.assetCache[n(name)].promise;
+diff --git a/engine/schemas/actions/InputActions.ts b/engine/schemas/actions/InputActions.ts
+new file mode 100644
+index 0000000..32be366
+--- /dev/null
++++ b/engine/schemas/actions/InputActions.ts
+@@ -0,0 +1,25 @@
++import { Component, Schema, defaultValue, type } from "minecs";
++
++// Only values cross the input boundary. Native events, callbacks and browser nodes
++// remain with the platform adapter. A system can consume the same records in replay.
++export class InputAction extends Schema {
++  @type("string") name: string;
++  @type("string") value: string;
++  @type("number") pointer: number;
++  @type("number") x: number;
++  @type("number") y: number;
++  @type("number") at: number;
++}
++
++// Presence of InputActions opts a PlayerInput into the local input pipeline.
++// Network-driven players can keep using PlayerInput without this component.
++@Component()
++export class InputActions extends Schema {
++  @type(["string"]) @defaultValue([]) presses: string[];
++  @type(["string"]) @defaultValue([]) releases: string[];
++  @type(["string"]) @defaultValue([]) pressed: string[];
++  @type(["string"]) @defaultValue([]) released: string[];
++  @type([InputAction]) @defaultValue([]) pending: InputAction[];
++  @type("string") @defaultValue("") lastAction: string;
++  @type("number") @defaultValue(0) sequence: number;
++}
+diff --git a/engine/schemas/actions/index.ts b/engine/schemas/actions/index.ts
+new file mode 100644
+index 0000000..9a90e83
+--- /dev/null
++++ b/engine/schemas/actions/index.ts
+@@ -0,0 +1 @@
++export { InputAction, InputActions } from "./InputActions";
+diff --git a/engine/schemas/assets/AssetRequest.ts b/engine/schemas/assets/AssetRequest.ts
+new file mode 100644
+index 0000000..41d2be5
+--- /dev/null
++++ b/engine/schemas/assets/AssetRequest.ts
+@@ -0,0 +1,12 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++/** Serializable intent and progress. Decoded data and promises never enter a snapshot. */
++@Component()
++export class AssetRequest extends Schema {
++  @type("string") @defaultValue("") key: string;
++  @type("string") @defaultValue("") url: string;
++  @type("string") @defaultValue("binary") format: string;
++  @type("string") @defaultValue("queued") status: "queued" | "loading" | "ready" | "failed";
++  @type("string") @defaultValue("") error: string;
++  @type("number") @defaultValue(0) bytes: number;
++}
+diff --git a/engine/schemas/physics3d/Collider3D.ts b/engine/schemas/physics3d/Collider3D.ts
+new file mode 100644
+index 0000000..1246b9a
+--- /dev/null
++++ b/engine/schemas/physics3d/Collider3D.ts
+@@ -0,0 +1,22 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++/** Cuboid half-extents and body-local offsets in metres. Groups use Rapier's
++ * upper 16 membership bits and lower 16 filter bits. */
++@Component()
++export class Collider3D extends Schema {
++  @type("string") @defaultValue("cuboid") shape: "cuboid" | "ball";
++  @type("number") @defaultValue(0.5) hx: number;
++  @type("number") @defaultValue(0.5) hy: number;
++  @type("number") @defaultValue(0.5) hz: number;
++  @type("number") @defaultValue(0.5) radius: number;
++  @type("number") @defaultValue(0) offsetX: number;
++  @type("number") @defaultValue(0) offsetY: number;
++  @type("number") @defaultValue(0) offsetZ: number;
++  @type("boolean") @defaultValue(false) sensor: boolean;
++  @type("number") @defaultValue(0xffffffff) groups: number;
++  @type("boolean") @defaultValue(false) events: boolean;
++  @type("number") @defaultValue(0.5) friction: number;
++  @type("number") @defaultValue(0) restitution: number;
++  @type("number") @defaultValue(1) density: number;
++  @type("boolean") @defaultValue(true) enabled: boolean;
++}
+diff --git a/engine/schemas/physics3d/Collisions3D.ts b/engine/schemas/physics3d/Collisions3D.ts
+new file mode 100644
+index 0000000..c93209a
+--- /dev/null
++++ b/engine/schemas/physics3d/Collisions3D.ts
+@@ -0,0 +1,15 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++export class CollisionEvent3D extends Schema {
++  @type("number") a: number;
++  @type("number") b: number;
++  @type("number") handleA: number;
++  @type("number") handleB: number;
++  @type("boolean") started: boolean;
++}
++
++/** Collision and sensor transitions for the most recent step, on the core entity. */
++@Component()
++export class Collisions3D extends Schema {
++  @type([CollisionEvent3D]) @defaultValue([]) events: CollisionEvent3D[];
++}
+diff --git a/engine/schemas/physics3d/Physics3D.ts b/engine/schemas/physics3d/Physics3D.ts
+new file mode 100644
+index 0000000..da4cbab
+--- /dev/null
++++ b/engine/schemas/physics3d/Physics3D.ts
+@@ -0,0 +1,9 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++/** Attach once to the core entity of each model using Rapier 3D. */
++@Component()
++export class Physics3D extends Schema {
++  @type("number") @defaultValue(0) gravityX: number;
++  @type("number") @defaultValue(-9.81) gravityY: number;
++  @type("number") @defaultValue(0) gravityZ: number;
++}
+diff --git a/engine/schemas/physics3d/RigidBody3D.ts b/engine/schemas/physics3d/RigidBody3D.ts
+new file mode 100644
+index 0000000..51a1e61
+--- /dev/null
++++ b/engine/schemas/physics3d/RigidBody3D.ts
+@@ -0,0 +1,14 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++/** Linear velocity in metres per second, angular velocity in radians per second. */
++@Component()
++export class RigidBody3D extends Schema {
++  @type("string") @defaultValue("dynamic") kind: "dynamic" | "kinematic" | "fixed";
++  @type("number") @defaultValue(0) vx: number;
++  @type("number") @defaultValue(0) vy: number;
++  @type("number") @defaultValue(0) vz: number;
++  @type("number") @defaultValue(0) wx: number;
++  @type("number") @defaultValue(0) wy: number;
++  @type("number") @defaultValue(0) wz: number;
++  @type("boolean") @defaultValue(false) ccd: boolean;
++}
+diff --git a/engine/schemas/physics3d/Transform3D.ts b/engine/schemas/physics3d/Transform3D.ts
+new file mode 100644
+index 0000000..6b27405
+--- /dev/null
++++ b/engine/schemas/physics3d/Transform3D.ts
+@@ -0,0 +1,13 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++/** World-space translation in metres and unit quaternion, with Y up. */
++@Component()
++export class Transform3D extends Schema {
++  @type("number") @defaultValue(0) x: number;
++  @type("number") @defaultValue(0) y: number;
++  @type("number") @defaultValue(0) z: number;
++  @type("number") @defaultValue(0) qx: number;
++  @type("number") @defaultValue(0) qy: number;
++  @type("number") @defaultValue(0) qz: number;
++  @type("number") @defaultValue(1) qw: number;
++}
+diff --git a/engine/schemas/physics3d/index.ts b/engine/schemas/physics3d/index.ts
+new file mode 100644
+index 0000000..e990a26
+--- /dev/null
++++ b/engine/schemas/physics3d/index.ts
+@@ -0,0 +1,5 @@
++export { Transform3D } from "./Transform3D";
++export { Physics3D } from "./Physics3D";
++export { RigidBody3D } from "./RigidBody3D";
++export { Collider3D } from "./Collider3D";
++export { Collisions3D, CollisionEvent3D } from "./Collisions3D";
+diff --git a/engine/schemas/render3d/Camera3D.ts b/engine/schemas/render3d/Camera3D.ts
+new file mode 100644
+index 0000000..627bbee
+--- /dev/null
++++ b/engine/schemas/render3d/Camera3D.ts
+@@ -0,0 +1,11 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++/** The viewport is independent of any specific renderer. */
++@Component()
++export class Camera3D extends Schema {
++  @type("string") @defaultValue("default") view: string;
++  @type("number") @defaultValue(0) width: number;
++  @type("number") @defaultValue(0) height: number;
++  @type("number") @defaultValue(0) dt: number;
++  @type("boolean") @defaultValue(true) enabled: boolean;
++}
+diff --git a/engine/schemas/render3d/Mesh3D.ts b/engine/schemas/render3d/Mesh3D.ts
+new file mode 100644
+index 0000000..1d8b537
+--- /dev/null
++++ b/engine/schemas/render3d/Mesh3D.ts
+@@ -0,0 +1,7 @@
++import { Component, defaultValue, Schema, type } from "minecs";
++
++@Component()
++export class Mesh3D extends Schema {
++  @type("string") @defaultValue("") asset: string;
++  @type("boolean") @defaultValue(true) visible: boolean;
++}
+diff --git a/engine/systems/actions/InputActionsSystem.ts b/engine/systems/actions/InputActionsSystem.ts
+new file mode 100644
+index 0000000..75ad61f
+--- /dev/null
++++ b/engine/systems/actions/InputActionsSystem.ts
+@@ -0,0 +1,82 @@
++import { System, SystemImpl } from "minecs";
++import type { InputManager } from "yage/inputs/InputManager";
++import type { GameModel } from "yage/game/GameModel";
++import { InputActions, type InputAction } from "yage/schemas/actions/InputActions";
++import { PlayerInput } from "yage/schemas/core/PlayerInput";
++
++export type ActionMessage = Pick<InputAction, "name"> &
++  Partial<Pick<InputAction, "value" | "pointer" | "x" | "y" | "at">>;
++
++// InputManager keeps device states. These helpers address one ECS player so
++// changing scenes cannot leak momentary presses or queued actions between worlds.
++export function captureButton(model: GameModel, player: number, key: string, down: boolean) {
++  const state = model.getTypedUnsafe(InputActions, player);
++  const events = down ? state.presses : state.releases;
++  if (!events.includes(key)) events.push(key);
++}
++
++export function bindInputActions(
++  manager: InputManager,
++  target: () => { world: GameModel; player: number } | undefined
++): () => void {
++  return manager.onInputStateChanged((map, keys) => {
++    const selected = target();
++    if (!selected || selected.world.destroyed || !selected.world.hasComponent(InputActions, selected.player))
++      return;
++    for (const key of keys) captureButton(selected.world, selected.player, key, map.has(key));
++  });
++}
++
++export function queueInputAction(model: GameModel, player: number, message: ActionMessage) {
++  const state = model.getTypedUnsafe(InputActions, player);
++  const { name, value = "", pointer = -1, x = 0, y = 0, at = 0 } = message;
++  state.pending.push({ name, value, pointer, x, y, at } as InputAction);
++  state.lastAction = name;
++  state.sequence++;
++}
++
++// A paused scene can explicitly drain discrete commands without advancing
++// its game clock, physics or held-button samples.
++export function takeInputActions(model: GameModel, player: number): InputAction[] {
++  const state = model.getTypedUnsafe(InputActions, player);
++  const queue = state.pending;
++  if (queue.length) state.pending = [];
++  return queue;
++}
++
++export function resetInputActions(model: GameModel, player: number) {
++  const state = model.getTypedUnsafe(InputActions, player);
++  state.presses = [];
++  state.releases = [];
++  state.pressed = [];
++  state.released = [];
++  state.pending = [];
++  const current = model.getTypedUnsafe(PlayerInput, player);
++  current.keyMap = new Map();
++  current.prevKeyMap = new Map();
++  current.mouseActive = false;
++  current.buttons = 0;
++  current.mousePosition = { x: 0, y: 0 };
++}
++
++@System(PlayerInput, InputActions)
++export class InputActionsSystem extends SystemImpl<GameModel> {
++  static depth = 7;
++
++  run = (model: GameModel, entity: number) => {
++    const state = model.getTypedUnsafe(InputActions, entity);
++    const current = model.getTypedUnsafe(PlayerInput, entity);
++    const manager = model.inputManager;
++    current.prevKeyMap = current.keyMap instanceof Map ? current.keyMap : new Map();
++    current.keyMap = manager.getKeyMap();
++    const pointer = manager.getPointerState();
++    current.mousePosition = pointer.mousePosition;
++    current.mouseActive = pointer.active;
++    current.buttons = pointer.buttons;
++    // A complete press and release can occur between simulation ticks.
++    state.pressed = state.presses;
++    state.released = state.releases;
++    state.presses = [];
++    state.releases = [];
++  };
++}
+diff --git a/engine/systems/actions/InputCommandSystem.ts b/engine/systems/actions/InputCommandSystem.ts
+new file mode 100644
+index 0000000..411d99d
+--- /dev/null
++++ b/engine/systems/actions/InputCommandSystem.ts
+@@ -0,0 +1,25 @@
++import { SystemImpl } from "minecs";
++import type { GameModel } from "../../game/GameModel";
++import { InputActions } from "../../schemas/actions/InputActions";
++import { queueInputAction, type ActionMessage } from "./InputActionsSystem";
++
++/**
++ * Extend this with a query containing InputActions and any game-specific
++ * intent. One matching command consumer owns a player's queue. Unlike held
++ * inputs, commands may also be dispatched while a scene is paused.
++ */
++export class InputCommandSystem extends SystemImpl<GameModel> {
++  static depth = 8;
++}
++
++/** Run the matching ECS consumer during the browser's user-activation window.
++ * If no consumer is active the action remains available for a later tick.
++ * Do not sample hardware, step physics, or advance the simulation clock. */
++export function dispatchInputAction(model: GameModel, player: number, action: ActionMessage) {
++  if (model.destroyed || !model.hasComponent(InputActions, player)) return;
++  queueInputAction(model, player, action);
++  const handler = model
++    .getSystemsByType(InputActions.type, player)
++    .find((system) => system instanceof InputCommandSystem);
++  handler?.run?.(model, player);
++}
+diff --git a/engine/systems/actions/index.ts b/engine/systems/actions/index.ts
+new file mode 100644
+index 0000000..591f464
+--- /dev/null
++++ b/engine/systems/actions/index.ts
+@@ -0,0 +1,10 @@
++export {
++  InputActionsSystem,
++  bindInputActions,
++  captureButton,
++  queueInputAction,
++  resetInputActions,
++  takeInputActions,
++} from "./InputActionsSystem";
++export type { ActionMessage } from "./InputActionsSystem";
++export { InputCommandSystem, dispatchInputAction } from "./InputCommandSystem";
+diff --git a/engine/systems/assets/AssetSystem.ts b/engine/systems/assets/AssetSystem.ts
+new file mode 100644
+index 0000000..3810e9d
+--- /dev/null
++++ b/engine/systems/assets/AssetSystem.ts
+@@ -0,0 +1,130 @@
++import { addComponent, addEntity, getSystem, removeEntity, System, SystemImpl, type World } from "minecs";
++import { AssetRequest } from "../../schemas/assets/AssetRequest";
++
++export type AssetSpec = { key: string; url?: string; format?: string };
++export type AssetDecoder<T = unknown> = (
++  data: ArrayBuffer,
++  signal: AbortSignal,
++  spec: AssetSpec
++) => T | Promise<T>;
++type Job = {
++  controller: AbortController;
++  promise: Promise<unknown>;
++  entity: number;
++  spec: Required<AssetSpec>;
++  value?: unknown;
++};
++
++/** Manual system: component insertion starts I/O, even with simulation paused.
++ * Component removal cancels its job. Each world owns its decoders and cache. */
++@System(AssetRequest)
++export class AssetSystem extends SystemImpl<World> {
++  static depth = -1;
++  private jobs = new Map<number, Job>();
++  private keys = new Map<string, Job>();
++  private decoders = new Map<string, AssetDecoder>([
++    ["binary", (bytes) => bytes],
++    ["text", (bytes) => new TextDecoder().decode(bytes)],
++    ["json", (bytes) => JSON.parse(new TextDecoder().decode(bytes))],
++  ]);
++
++  register(format: string, decoder: AssetDecoder) {
++    this.decoders.set(format, decoder);
++    return this;
++  }
++
++  request<T>(world: World, { key, url = "", format = "binary" }: AssetSpec): Promise<T> {
++    const cached = this.keys.get(key);
++    if (cached) {
++      if (cached.spec.url !== url || cached.spec.format !== format) {
++        throw new Error("Conflicting asset definition for " + key);
++      }
++      return cached.promise as Promise<T>;
++    }
++    const entity = addEntity(world);
++    try {
++      addComponent(world, AssetRequest, entity, { key, url, format });
++      return this.jobs.get(entity)!.promise as Promise<T>;
++    } catch (e) {
++      removeEntity(world, entity);
++      throw e;
++    }
++  }
++
++  init(world: World, entity: number) {
++    const request = world(AssetRequest, entity);
++    const { key, url, format } = request;
++    if (!key || this.keys.has(key)) throw new Error("Missing or duplicate asset key: " + key);
++    const controller = new AbortController();
++    const spec = { key, url, format };
++    const decoder = this.decoders.get(format);
++    request.status = "loading";
++    request.error = "";
++    request.bytes = 0;
++    const job: Job = {
++      entity,
++      controller,
++      spec,
++      promise: Promise.resolve()
++        .then(async () => {
++          const { signal } = controller;
++          signal.throwIfAborted();
++          if (!decoder) throw new Error("Unknown asset format: " + format);
++          let data = new ArrayBuffer(0);
++          if (url) {
++            const response = await fetch(url, { signal });
++            if (!response.ok) throw new Error("Could not load " + url + " (" + response.status + ")");
++            data = await response.arrayBuffer();
++          }
++          signal.throwIfAborted();
++          const size = data.byteLength;
++          const value = await decoder(data, signal, spec);
++          signal.throwIfAborted();
++          if (this.jobs.get(entity) !== job) throw new Error("Asset request was superseded");
++          request.bytes = size;
++          request.status = "ready";
++          job.value = value;
++          return value;
++        })
++        .catch((error) => {
++          if (this.jobs.get(entity) === job) {
++            request.status = "failed";
++            request.error = error instanceof Error ? error.message : String(error);
++          }
++          throw error;
++        }),
++    };
++    this.jobs.set(entity, job);
++    this.keys.set(key, job);
++    // Requests created from a template can have no immediate awaiter.
++    void job.promise.catch(() => undefined);
++  }
++
++  entity(key: string) {
++    return this.keys.get(key)?.entity;
++  }
++  read<T>(key: string) {
++    return this.keys.get(key)?.value as T | undefined;
++  }
++  release(world: World, key: string) {
++    const job = this.keys.get(key);
++    if (job) removeEntity(world, job.entity);
++  }
++  cleanup(_world: World, entity: number) {
++    const job = this.jobs.get(entity);
++    if (!job) return;
++    this.jobs.delete(entity);
++    this.keys.delete(job.spec.key);
++    job.controller.abort();
++  }
++  reload(world: World) {
++    for (const entity of this.query(world)) if (!this.jobs.has(entity)) this.init(world, entity);
++  }
++  clear(world: World) {
++    for (const id of this.jobs.keys()) this.cleanup(world, id);
++  }
++}
++
++export function assetsFor(world: World): AssetSystem {
++  return getSystem(world, AssetSystem);
++}
+diff --git a/engine/systems/physics3d/Body3D.ts b/engine/systems/physics3d/Body3D.ts
+new file mode 100644
+index 0000000..a1d858a
+--- /dev/null
++++ b/engine/systems/physics3d/Body3D.ts
+@@ -0,0 +1,146 @@
++import type { RigidBody, World } from "@dimforge/rapier3d-deterministic-compat";
++import type { Collider3D, RigidBody3D, Transform3D } from "../../schemas/physics3d";
++import { rapier3D } from "./Rapier3D";
++
++type Kind = RigidBody3D["kind"];
++
++export interface BodyRecord {
++  body: RigidBody;
++  kind: Kind;
++  collider: number;
++  shape: Collider3D;
++  ccd: boolean;
++  // Comparisons use the last ECS values, not rounded Rapier float32 results.
++  // This also lets callers apply impulses without the next sync undoing them.
++  pose: number[];
++  motion: number[];
++}
++
++// Check configuration without allocating arrays or strings in the hot path.
++export function sameShape(a: Collider3D, b: Collider3D): boolean {
++  return (
++    a.shape === b.shape &&
++    a.hx === b.hx &&
++    a.hy === b.hy &&
++    a.hz === b.hz &&
++    a.radius === b.radius &&
++    a.offsetX === b.offsetX &&
++    a.offsetY === b.offsetY &&
++    a.offsetZ === b.offsetZ &&
++    a.enabled === b.enabled &&
++    a.groups === b.groups &&
++    a.sensor === b.sensor &&
++    a.events === b.events &&
++    a.friction === b.friction &&
++    a.restitution === b.restitution &&
++    a.density === b.density
++  );
++}
++
++export function makeBody(world: World, entity: number, t: Transform3D, b: RigidBody3D, c: Collider3D): BodyRecord {
++  const R = rapier3D();
++  const desc =
++    b.kind === "fixed"
++      ? R.RigidBodyDesc.fixed()
++      : b.kind === "kinematic"
++      ? R.RigidBodyDesc.kinematicPositionBased()
++      : R.RigidBodyDesc.dynamic();
++  desc
++    .setTranslation(t.x, t.y, t.z)
++    .setRotation({ x: t.qx, y: t.qy, z: t.qz, w: t.qw })
++    .setCcdEnabled(b.ccd)
++    .setUserData({ entity });
++  if (b.kind === "dynamic") {
++    desc.setLinvel(b.vx, b.vy, b.vz).setAngvel({ x: b.wx, y: b.wy, z: b.wz });
++  }
++  const body = world.createRigidBody(desc);
++  const shape = c.shape === "ball" ? R.ColliderDesc.ball(c.radius) : R.ColliderDesc.cuboid(c.hx, c.hy, c.hz);
++  shape
++    .setTranslation(c.offsetX, c.offsetY, c.offsetZ)
++    .setEnabled(c.enabled)
++    .setSensor(c.sensor)
++    .setCollisionGroups(c.groups >>> 0)
++    .setFriction(c.friction)
++    .setRestitution(c.restitution)
++    .setDensity(c.density);
++  if (c.events) {
++    shape.setActiveEvents(R.ActiveEvents.COLLISION_EVENTS);
++    // Rapier skips kinematic/static contacts by default.
++    shape.setActiveCollisionTypes(R.ActiveCollisionTypes.ALL);
++  }
++  const collider = world.createCollider(shape, body);
++  return {
++    body,
++    kind: b.kind,
++    collider: collider.handle,
++    shape: { ...c },
++    ccd: b.ccd,
++    pose: [t.x, t.y, t.z, t.qx, t.qy, t.qz, t.qw],
++    motion: [b.vx, b.vy, b.vz, b.wx, b.wy, b.wz],
++  };
++}
++
++export function updateBody(entry: BodyRecord, t: Transform3D, b: RigidBody3D, immediate: boolean): boolean {
++  const { body, pose: p, motion: m } = entry;
++  if (entry.ccd !== b.ccd) {
++    entry.ccd = b.ccd;
++    body.enableCcd(b.ccd);
++  }
++  if (entry.kind === "dynamic") {
++    if (b.vx !== m[0] || b.vy !== m[1] || b.vz !== m[2]) {
++      body.setLinvel({ x: b.vx, y: b.vy, z: b.vz }, true);
++      m[0] = b.vx;
++      m[1] = b.vy;
++      m[2] = b.vz;
++    }
++    if (b.wx !== m[3] || b.wy !== m[4] || b.wz !== m[5]) {
++      body.setAngvel({ x: b.wx, y: b.wy, z: b.wz }, true);
++      m[3] = b.wx;
++      m[4] = b.wy;
++      m[5] = b.wz;
++    }
++  }
++  const next = !immediate && entry.kind === "kinematic";
++  let moved = false;
++  if (t.x !== p[0] || t.y !== p[1] || t.z !== p[2]) {
++    const translation = { x: t.x, y: t.y, z: t.z };
++    if (next) body.setNextKinematicTranslation(translation);
++    else body.setTranslation(translation, true);
++    p[0] = t.x;
++    p[1] = t.y;
++    p[2] = t.z;
++    moved = true;
++  }
++  if (t.qx !== p[3] || t.qy !== p[4] || t.qz !== p[5] || t.qw !== p[6]) {
++    const rotation = { x: t.qx, y: t.qy, z: t.qz, w: t.qw };
++    if (next) body.setNextKinematicRotation(rotation);
++    else body.setRotation(rotation, true);
++    p[3] = t.qx;
++    p[4] = t.qy;
++    p[5] = t.qz;
++    p[6] = t.qw;
++    moved = true;
++  }
++  return moved && !next;
++}
++
++export function publishBody(entry: BodyRecord, t: Transform3D, b: RigidBody3D): void {
++  const { body, pose: p, motion: m } = entry;
++  const pos = body.translation(),
++    q = body.rotation(),
++    v = body.linvel(),
++    av = body.angvel();
++  p[0] = t.x = pos.x;
++  p[1] = t.y = pos.y;
++  p[2] = t.z = pos.z;
++  p[3] = t.qx = q.x;
++  p[4] = t.qy = q.y;
++  p[5] = t.qz = q.z;
++  p[6] = t.qw = q.w;
++  m[0] = b.vx = v.x;
++  m[1] = b.vy = v.y;
++  m[2] = b.vz = v.z;
++  m[3] = b.wx = av.x;
++  m[4] = b.wy = av.y;
++  m[5] = b.wz = av.z;
++}
+diff --git a/engine/systems/physics3d/BodySyncSystem.ts b/engine/systems/physics3d/BodySyncSystem.ts
+new file mode 100644
+index 0000000..a3f4805
+--- /dev/null
++++ b/engine/systems/physics3d/BodySyncSystem.ts
+@@ -0,0 +1,20 @@
++import { System, SystemImpl } from "minecs";
++import type { GameModel } from "../../game/GameModel";
++import { Transform3D, RigidBody3D, Collider3D } from "../../schemas/physics3d";
++import { getPhysics3D } from "./Physics3DSystem";
++
++/** Attach and release the Rapier body on entry to and exit from this query. */
++@System(Transform3D, RigidBody3D, Collider3D)
++export class BodySync3DSystem extends SystemImpl<GameModel> {
++  static depth = 5;
++
++  init = (model: GameModel, entity: number): void => {
++    getPhysics3D(model).sync(model, entity);
++  };
++
++  run = this.init;
++
++  cleanup = (model: GameModel, entity: number): void => {
++    getPhysics3D(model).removeBody(entity);
++  };
++}
+diff --git a/engine/systems/physics3d/Physics3DSystem.ts b/engine/systems/physics3d/Physics3DSystem.ts
+new file mode 100644
+index 0000000..5102685
+--- /dev/null
++++ b/engine/systems/physics3d/Physics3DSystem.ts
+@@ -0,0 +1,263 @@
++import type { EventQueue, RigidBody, World } from "@dimforge/rapier3d-deterministic-compat";
++import { System, SystemImpl } from "minecs";
++import { Base64 } from "js-base64";
++import type { GameModel } from "../../game/GameModel";
++import {
++  Physics3D,
++  Transform3D,
++  RigidBody3D,
++  Collider3D,
++  Collisions3D,
++  type CollisionEvent3D,
++} from "../../schemas/physics3d";
++import { makeBody, publishBody, sameShape, updateBody, type BodyRecord } from "./Body3D";
++import { Queries3D, rotationOf, type StaticCuboid3D, type Hit3D } from "./Queries3D";
++import { rapier3D } from "./Rapier3D";
++
++export interface Physics3DSaveState {
++  data: string;
++  bodies: [number, Omit<BodyRecord, "body"> & { handle: number }][];
++  colliders: Hit3D[];
++  dirty: [number, number][];
++  pending: CollisionEvent3D[];
++}
++
++/** One Rapier world per Yage GameModel. No WASM references are stored in an ECS column. */
++@System(Physics3D)
++export class Physics3DSystem extends SystemImpl<GameModel> {
++  static depth = 70;
++  private engine?: World;
++  private queue: EventQueue;
++  private queries: Queries3D;
++  private readonly bodies = new Map<number, BodyRecord>();
++  private readonly handles = new Map<number, Set<number>>();
++  private pending: CollisionEvent3D[] = [];
++
++  get world(): World {
++    if (!this.engine) throw new Error("Attach Physics3D to the model's core entity first.");
++    return this.engine;
++  }
++
++  init = (model: GameModel, entity: number): void => {
++    if (model.coreEntity >= 0 && model.coreEntity !== entity) {
++      throw new Error("Physics3D belongs on the core entity.");
++    }
++    if (!model.hasComponent(Collisions3D, entity)) model.addComponent(Collisions3D, entity);
++    if (!this.engine) {
++      const gravity = model.getTypedUnsafe(Physics3D, entity);
++      const R = rapier3D();
++      this.allocate(new R.World({ x: gravity.gravityX, y: gravity.gravityY, z: gravity.gravityZ }));
++    }
++  };
++
++  private allocate(world: World): void {
++    this.engine = world;
++    this.queue = new (rapier3D().EventQueue)(false);
++    this.queries = new Queries3D(world);
++  }
++
++  getBody(entity: number): RigidBody | undefined {
++    return this.bodies.get(entity)?.body;
++  }
++
++  getOwner(handle: number): Hit3D | undefined {
++    return this.queries.owners.get(handle);
++  }
++
++  private track(owner: Hit3D): void {
++    const { entity, handle } = owner;
++    let handles = this.handles.get(entity);
++    if (!handles) this.handles.set(entity, (handles = new Set()));
++    handles.add(handle);
++    this.queries.owners.set(handle, owner);
++  }
++
++  /** Synchronize a pose immediately for queries in the same tick. The step
++   * uses continuous kinematic motion for poses left to automatic sync. */
++  sync(model: GameModel, entity: number, immediate = true): void {
++    if (!this.engine) return;
++    const t = model.getTyped(Transform3D, entity);
++    const b = model.getTyped(RigidBody3D, entity);
++    const c = model.getTyped(Collider3D, entity);
++    if (!t || !b || !c) {
++      this.removeBody(entity);
++      return;
++    }
++    const entry = this.bodies.get(entity);
++    if (!entry || entry.kind !== b.kind || !sameShape(entry.shape, c)) {
++      if (entry) this.removeBody(entity);
++      const created = makeBody(this.engine, entity, t, b, c);
++      this.bodies.set(entity, created);
++      this.track({ entity, handle: created.collider });
++      this.queries.dirty.set(created.collider, c.groups);
++    } else if (updateBody(entry, t, b, immediate) && immediate) {
++      this.engine.propagateModifiedBodyPositionsToColliders();
++      this.queries.dirty.set(entry.collider, c.groups);
++    }
++  }
++
++  /** Attach many independently removable, world-space fixtures to one ECS
++   * entity. Tags are application IDs, preserved by snapshots and ray queries. */
++  addStaticCuboids(entity: number, boxes: readonly StaticCuboid3D[]): number[] {
++    const R = rapier3D();
++    return boxes.map((box) => {
++      const desc = R.ColliderDesc.cuboid(box.hx, box.hy, box.hz)
++        .setTranslation(box.x, box.y, box.z)
++        .setRotation(rotationOf(box))
++        .setCollisionGroups((box.groups ?? 0xffffffff) >>> 0)
++        .setSensor(box.sensor ?? false);
++      if (box.friction !== undefined) desc.setFriction(box.friction);
++      if (box.restitution !== undefined) desc.setRestitution(box.restitution);
++      if (box.events) {
++        desc.setActiveEvents(R.ActiveEvents.COLLISION_EVENTS);
++        desc.setActiveCollisionTypes(R.ActiveCollisionTypes.DEFAULT | R.ActiveCollisionTypes.KINEMATIC_FIXED);
++      }
++      const { handle } = this.world.createCollider(desc);
++      this.track({ entity, handle, tag: box.tag });
++      this.queries.dirty.set(handle, box.groups ?? 0xffffffff);
++      return handle;
++    });
++  }
++
++  private forget(handle: number): void {
++    const hit = this.queries.owners.get(handle);
++    if (!hit) return;
++    this.queries.dirty.delete(handle);
++    this.queries.owners.delete(handle);
++    const handles = this.handles.get(hit.entity)!;
++    handles.delete(handle);
++    if (!handles.size) this.handles.delete(hit.entity);
++  }
++
++  removeCollider(handle: number): void {
++    if (!this.engine) return;
++    const hit = this.queries.owners.get(handle);
++    if (!hit) return;
++    if (this.bodies.get(hit.entity)?.collider === handle) return this.removeBody(hit.entity);
++    this.forget(handle);
++    this.engine.removeCollider(this.engine.getCollider(handle), true);
++  }
++
++  removeBody(entity: number): void {
++    const entry = this.bodies.get(entity);
++    if (!this.engine || !entry) return;
++    this.forget(entry.collider);
++    this.bodies.delete(entity);
++    this.engine.removeRigidBody(entry.body);
++  }
++
++  removeEntity(entity: number): void {
++    this.removeBody(entity);
++    const handles = this.handles.get(entity);
++    if (handles) for (const handle of handles) this.removeCollider(handle);
++  }
++
++  queryCuboid(...args: Parameters<Queries3D["queryCuboid"]>) {
++    return this.queries.queryCuboid(...args);
++  }
++
++  raycast(...args: Parameters<Queries3D["raycast"]>) {
++    return this.queries.raycast(...args);
++  }
++
++  castCuboid(...args: Parameters<Queries3D["castCuboid"]>) {
++    return this.queries.castCuboid(...args);
++  }
++
++  private simulate(dt: number): void {
++    this.world.timestep = dt;
++    this.world.step(this.queue);
++    this.queries.dirty.clear();
++    this.queue.drainCollisionEvents((handleA, handleB, started) => {
++      const first = this.queries.owners.get(handleA);
++      const second = this.queries.owners.get(handleB);
++      if (first && second) this.pending.push({ a: first.entity, b: second.entity, handleA, handleB, started });
++    });
++  }
++
++  /** Refresh Rapier's broad phase once after streaming a batch. No game time
++   * elapses, and transitions remain queued for the next normal ECS tick. */
++  flush(): void {
++    const previous = this.world.timestep;
++    try {
++      this.simulate(0);
++    } finally {
++      this.world.timestep = previous;
++    }
++  }
++
++  run = (model: GameModel, entity: number): void => {
++    if (!this.engine) this.init(model, entity);
++    const { gravityX: x, gravityY: y, gravityZ: z } = model.getTypedUnsafe(Physics3D, entity);
++    this.world.gravity = { x, y, z };
++    // Shape changes were handled by BodySync3DSystem. At this point the
++    // gameplay systems may have changed a pose, applied an impulse or
++    // issued a velocity command since the start of this same tick.
++    for (const [id, entry] of this.bodies) {
++      updateBody(entry, model.getTypedUnsafe(Transform3D, id), model.getTypedUnsafe(RigidBody3D, id), false);
++    }
++    this.simulate(model.frameDt / 1000);
++    const collisions = model.getTypedUnsafe(Collisions3D, entity);
++    collisions.events = this.pending;
++    this.pending = [];
++    for (const [id, entry] of this.bodies) {
++      if (entry.kind === "dynamic") {
++        publishBody(entry, model.getTypedUnsafe(Transform3D, id), model.getTypedUnsafe(RigidBody3D, id));
++      }
++    }
++  };
++
++  save(): Physics3DSaveState {
++    return {
++      data: Base64.fromUint8Array(this.world.takeSnapshot()),
++      bodies: Array.from(this.bodies, ([id, record]) => [
++        id,
++        {
++          handle: record.body.handle,
++          kind: record.kind,
++          collider: record.collider,
++          shape: { ...record.shape },
++          ccd: record.ccd,
++          pose: record.pose.slice(),
++          motion: record.motion.slice(),
++        },
++      ]),
++      colliders: Array.from(this.queries.owners.values(), (hit) => ({ ...hit })),
++      dirty: Array.from(this.queries.dirty),
++      pending: this.pending.map((event) => ({ ...event })),
++    };
++  }
++
++  restore(state: Physics3DSaveState): void {
++    const world = rapier3D().World.restoreSnapshot(Base64.toUint8Array(state.data));
++    this.cleanup();
++    this.allocate(world);
++    for (const [entity, record] of state.bodies) {
++      const { handle, pose, motion, ...rest } = record;
++      const body = world.getRigidBody(handle);
++      body.userData = { entity };
++      this.bodies.set(entity, { ...rest, body, pose: pose.slice(), motion: motion.slice() });
++    }
++    for (const hit of state.colliders) this.track({ ...hit });
++    for (const [handle, groups] of state.dirty) this.queries.dirty.set(handle, groups);
++    this.pending = state.pending.map((event) => ({ ...event }));
++  }
++
++  cleanup = (): void => {
++    if (!this.engine) return;
++    this.queue.free();
++    this.engine.free();
++    this.engine = undefined;
++    this.bodies.clear();
++    this.handles.clear();
++    this.queries.owners.clear();
++    this.queries.dirty.clear();
++    this.pending = [];
++  };
++
++  destroy = this.cleanup;
++}
++
++export function getPhysics3D(model: GameModel): Physics3DSystem {
++  return model.getSystem(Physics3DSystem);
++}
+diff --git a/engine/systems/physics3d/Queries3D.ts b/engine/systems/physics3d/Queries3D.ts
+new file mode 100644
+index 0000000..02295cd
+--- /dev/null
++++ b/engine/systems/physics3d/Queries3D.ts
+@@ -0,0 +1,155 @@
++import type { Collider, Rotation, Vector, World } from "@dimforge/rapier3d-deterministic-compat";
++import { rapier3D } from "./Rapier3D";
++
++export interface Cuboid3D extends Vector {
++  hx: number;
++  hy: number;
++  hz: number;
++  yaw?: number;
++  rotation?: Rotation;
++}
++
++export interface StaticCuboid3D extends Cuboid3D {
++  sensor?: boolean;
++  groups?: number;
++  tag?: number;
++  events?: boolean;
++  friction?: number;
++  restitution?: number;
++}
++
++export interface Hit3D {
++  entity: number;
++  handle: number;
++  tag?: number;
++}
++
++export type Filter3D = (hit: Readonly<Hit3D>) => boolean;
++export interface RayHit3D extends Hit3D {
++  distance: number;
++}
++export interface SweepHit3D extends Hit3D {
++  toi: number;
++}
++
++const stationary = { x: 0, y: 0, z: 0 };
++
++export function rotationOf(box: Cuboid3D): Rotation {
++  if (box.rotation) return box.rotation;
++  const half = (box.yaw ?? 0) / 2;
++  return { x: 0, y: Math.sin(half), z: 0, w: Math.cos(half) };
++}
++
++/** Rapier updates its broad phase at step boundaries. Bodies moved by systems
++ * earlier in the same tick also need narrow-phase checks at their current pose.
++ * Exclude those handles from the tree lookup so each hit is returned once. */
++export class Queries3D {
++  readonly owners = new Map<number, Hit3D>();
++  // Handle -> groups. Reject unrelated layers before crossing the WASM boundary.
++  readonly dirty = new Map<number, number>();
++
++  constructor(private readonly world: World) {}
++
++  private accept(collider: Collider, filter?: Filter3D): boolean {
++    const owner = this.owners.get(collider.handle);
++    return !!owner && !this.dirty.has(collider.handle) && (!filter || filter(owner));
++  }
++
++  private visitDirty(
++    groups: number | undefined,
++    filter: Filter3D | undefined,
++    visit: (collider: Collider, hit: Hit3D) => void
++  ) {
++    for (const [handle, mask] of this.dirty) {
++      if (groups !== undefined && (!((mask >>> 16) & groups) || !((groups >>> 16) & mask))) continue;
++      const hit = this.owners.get(handle);
++      if (!hit || (filter && !filter(hit))) continue;
++      const collider = this.world.getCollider(handle);
++      if (!collider?.isEnabled()) continue;
++      visit(collider, hit);
++    }
++  }
++
++  queryCuboid(box: Cuboid3D, filter?: Filter3D, groups?: number): Hit3D[] {
++    const shape = new (rapier3D().Cuboid)(box.hx, box.hy, box.hz);
++    const rot = rotationOf(box);
++    const hits: Hit3D[] = [];
++    this.world.intersectionsWithShape(
++      box,
++      rot,
++      shape,
++      (collider) => {
++        if (this.accept(collider, filter)) hits.push(this.owners.get(collider.handle)!);
++        return true;
++      },
++      undefined,
++      groups
++    );
++    this.visitDirty(groups, filter, (c, hit) => {
++      if (c.intersectsShape(shape, box, rot)) hits.push(hit);
++    });
++    return hits;
++  }
++
++  /** Distances in metres, independent of input direction magnitude. */
++  raycast(
++    origin: Vector,
++    direction: Vector,
++    maxDistance: number,
++    filter?: Filter3D,
++    groups?: number
++  ): RayHit3D | null {
++    const length = Math.hypot(direction.x, direction.y, direction.z);
++    if (!length || maxDistance < 0) return null;
++    const ray = new (rapier3D().Ray)(origin, {
++      x: direction.x / length,
++      y: direction.y / length,
++      z: direction.z / length,
++    });
++    const cast = this.world.castRay(ray, maxDistance, true, undefined, groups, undefined, undefined, (c) =>
++      this.accept(c, filter)
++    );
++    let best: RayHit3D | null = cast
++      ? {
++          ...this.owners.get(cast.collider.handle)!,
++          distance: cast.timeOfImpact,
++        }
++      : null;
++    this.visitDirty(groups, filter, (c, hit) => {
++      const distance = c.castRay(ray, best?.distance ?? maxDistance, true);
++      if (distance >= 0 && distance <= (best?.distance ?? maxDistance)) best = { ...hit, distance };
++    });
++    return best;
++  }
++
++  /** Sweep the full displacement delta. Time of impact is a fraction in [0,1]. */
++  castCuboid(box: Cuboid3D, delta: Vector, filter?: Filter3D, groups?: number): SweepHit3D | null {
++    const shape = new (rapier3D().Cuboid)(box.hx, box.hy, box.hz);
++    const rot = rotationOf(box);
++    const cast = this.world.castShape(
++      box,
++      rot,
++      delta,
++      shape,
++      0,
++      1,
++      true,
++      undefined,
++      groups,
++      undefined,
++      undefined,
++      (c) => this.accept(c, filter)
++    );
++    let best: SweepHit3D | null = cast
++      ? {
++          ...this.owners.get(cast.collider.handle)!,
++          toi: cast.time_of_impact,
++        }
++      : null;
++    this.visitDirty(groups, filter, (c, hit) => {
++      const sweep = c.castShape(stationary, shape, box, rot, delta, 0, best?.toi ?? 1, true);
++      if (sweep) best = { ...hit, toi: sweep.time_of_impact };
++    });
++    return best;
++  }
++}
+diff --git a/engine/systems/physics3d/Rapier3D.ts b/engine/systems/physics3d/Rapier3D.ts
+new file mode 100644
+index 0000000..e7734ca
+--- /dev/null
++++ b/engine/systems/physics3d/Rapier3D.ts
+@@ -0,0 +1,22 @@
++import type RAPIER from "@dimforge/rapier3d-deterministic-compat";
++
++let api: typeof RAPIER | undefined;
++let pending: Promise<void> | undefined;
++
++/** Called before creating the first 3D game model. 2D games never load this WASM. */
++export function initPhysics3D(): Promise<void> {
++  return (pending ??= import("@dimforge/rapier3d-deterministic-compat")
++    .then(async ({ default: rapier }) => {
++      await rapier.init();
++      api = rapier;
++    })
++    .catch((error) => {
++      pending = undefined;
++      throw error;
++    }));
++}
++
++export function rapier3D(): typeof RAPIER {
++  if (!api) throw new Error("Await initPhysics3D() before adding Physics3D to a game model.");
++  return api;
++}
+diff --git a/engine/systems/physics3d/index.ts b/engine/systems/physics3d/index.ts
+new file mode 100644
+index 0000000..6497cc7
+--- /dev/null
++++ b/engine/systems/physics3d/index.ts
+@@ -0,0 +1,4 @@
++export { initPhysics3D } from "./Rapier3D";
++export { getPhysics3D, Physics3DSystem, type Physics3DSaveState } from "./Physics3DSystem";
++export { BodySync3DSystem } from "./BodySyncSystem";
++export type { Cuboid3D, StaticCuboid3D, Hit3D, Filter3D, RayHit3D, SweepHit3D } from "./Queries3D";
+diff --git a/engine/systems/render3d/Render3DSystem.ts b/engine/systems/render3d/Render3DSystem.ts
+new file mode 100644
+index 0000000..7cc4dfd
+--- /dev/null
++++ b/engine/systems/render3d/Render3DSystem.ts
+@@ -0,0 +1,45 @@
++import { System, DrawSystemImpl, defineQuery } from "minecs";
++import type { ReadOnlyGameModel } from "../../game/GameModel";
++import { Camera3D } from "../../schemas/render3d/Camera3D";
++import { Mesh3D } from "../../schemas/render3d/Mesh3D";
++import { Transform3D } from "../../schemas/physics3d/index";
++
++export type RenderItem3D = {
++  entity: number;
++  transform: Readonly<Transform3D>;
++  mesh: Readonly<Mesh3D>;
++};
++export interface RenderBackend3D {
++  render(
++    world: ReadOnlyGameModel,
++    camera: Readonly<Camera3D>,
++    items: readonly RenderItem3D[],
++    cameraId: number
++  ): void;
++}
++
++/** Renderer backends are per model, never serialized. Query the scene once per draw. */
++@System(Camera3D)
++export class Render3DSystem extends DrawSystemImpl<ReadOnlyGameModel> {
++  private meshes = defineQuery([Transform3D, Mesh3D]);
++  private items: RenderItem3D[] = [];
++  private backend?: RenderBackend3D;
++  attach(backend: RenderBackend3D) {
++    this.backend = backend;
++  }
++  detach() {
++    this.backend = undefined;
++    this.items.length = 0;
++  }
++  run(world: ReadOnlyGameModel, cameraId: number) {
++    const camera = world.getTypedUnsafe(Camera3D, cameraId);
++    if (!this.backend || !camera.enabled || !camera.width || !camera.height) return;
++    const list = this.items;
++    list.length = 0;
++    for (const entity of this.meshes(world)) {
++      const mesh = world.getTypedUnsafe(Mesh3D, entity);
++      if (mesh.visible) list.push({ entity, mesh, transform: world.getTypedUnsafe(Transform3D, entity) });
++    }
++    this.backend.render(world, camera, list, cameraId);
++  }
++}
+diff --git a/package-lock.json b/package-lock.json
+index 73d0805..fb12c61 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -10,6 +10,7 @@
+       "license": "LicenseRef-LICENSE.txt",
+       "dependencies": {
+         "@dimforge/rapier2d-deterministic-compat": "^0.19.3",
++        "@dimforge/rapier3d-deterministic-compat": "0.19.3",
+         "@json-editor/json-editor": "^2.9.0-beta.0",
+         "@pixi/sound": "^5.2.3",
+         "@rollup/pluginutils": "^5.1.0",
+@@ -45,7 +46,7 @@
+         "eslint-plugin-unused-imports": "^2.0.0",
+         "express": "^4.21.2",
+         "jsdom": "^29.0.0",
+-        "minecs": "^0.1.0",
++        "minecs": "0.1.0",
+         "nodemon": "^3.0.2",
+         "pixi.js": "7.4.2",
+         "playwright-core": "^1.52.0",
+@@ -60,7 +61,7 @@
+         "node": "^22.13.0 || >=24.0.0"
+       },
+       "peerDependencies": {
+-        "minecs": "^0.1.0",
++        "minecs": "0.1.0",
+         "pixi.js": "7.4.2",
+         "playwright-core": "^1.52.0",
+         "vite": "^7.3.1"
+@@ -417,6 +418,12 @@
+       "integrity": "sha512-1NEi9rcsscmG5cv5SmC+bR0CrPK55zW5zvCUWXv7U4TBPA3Iv7lAR+IrbZhQU8AqipPW+8J47zb+BxX+owdvWA==",
+       "license": "Apache-2.0"
+     },
++    "node_modules/@dimforge/rapier3d-deterministic-compat": {
++      "version": "0.19.3",
++      "resolved": "https://registry.npmjs.org/@dimforge/rapier3d-deterministic-compat/-/rapier3d-deterministic-compat-0.19.3.tgz",
++      "integrity": "sha512-peuD6Cq4ePNW+awx9zzB20nUJ6qNWuf1brPk2bU8o1eV8LDgBqcZ/jz3w8Stuy7KVIhWZCeVkGheiGDIWvjE8Q==",
++      "license": "Apache-2.0"
++    },
+     "node_modules/@esbuild/aix-ppc64": {
+       "version": "0.27.3",
+       "resolved": "https://registry.npmjs.org/@esbuild/aix-ppc64/-/aix-ppc64-0.27.3.tgz",
+diff --git a/package.json b/package.json
+index 2f2b5ef..23cd88b 100644
+--- a/package.json
++++ b/package.json
+@@ -160,7 +160,7 @@
+     "eslint-plugin-unused-imports": "^2.0.0",
+     "express": "^4.21.2",
+     "jsdom": "^29.0.0",
+-    "minecs": "^0.1.0",
++    "minecs": "0.1.0",
+     "nodemon": "^3.0.2",
+     "pixi.js": "7.4.2",
+     "playwright-core": "^1.52.0",
+@@ -173,6 +173,7 @@
+   },
+   "dependencies": {
+     "@dimforge/rapier2d-deterministic-compat": "^0.19.3",
++    "@dimforge/rapier3d-deterministic-compat": "0.19.3",
+     "@json-editor/json-editor": "^2.9.0-beta.0",
+     "@pixi/sound": "^5.2.3",
+     "@rollup/pluginutils": "^5.1.0",
+@@ -214,7 +215,7 @@
+   ],
+   "sideEffects": true,
+   "peerDependencies": {
+-    "minecs": "^0.1.0",
++    "minecs": "0.1.0",
+     "pixi.js": "7.4.2",
+     "playwright-core": "^1.52.0",
+     "vite": "^7.3.1"
+diff --git a/test/actions/InputActions.test.ts b/test/actions/InputActions.test.ts
+new file mode 100644
+index 0000000..995055a
+--- /dev/null
++++ b/test/actions/InputActions.test.ts
+@@ -0,0 +1,135 @@
++import { System, createWorld } from "minecs";
++import { test, expect } from "vitest";
++import { GameModel } from "yage/game/GameModel";
++import { InputManager, InputEventType } from "yage/inputs/InputManager";
++import { PlayerEventManager } from "yage/inputs/PlayerEventManager";
++import { InputActions } from "yage/schemas/actions/InputActions";
++import { PlayerInput } from "yage/schemas/core/PlayerInput";
++import {
++  InputCommandSystem,
++  dispatchInputAction,
++  bindInputActions,
++  queueInputAction,
++  resetInputActions,
++  takeInputActions,
++} from "yage/systems/actions/index";
++
++function fixture(inputManager = new InputManager()) {
++  const world = GameModel({
++    roomId: "actions",
++    world: createWorld(64),
++    inputManager,
++    playerEventManager: new PlayerEventManager(),
++  });
++  const player = world.addEntity();
++  world.addComponent(PlayerInput, player);
++  world.addComponent(InputActions, player);
++  return {
++    world,
++    player,
++    manager: inputManager,
++    actions: world.getTypedUnsafe(InputActions, player),
++    input: world.getTypedUnsafe(PlayerInput, player),
++  };
++}
++
++test("held buttons and pointer state advance with the ECS while subframe taps survive once", () => {
++  const local = fixture();
++  const { world, manager, actions, input } = local;
++  const detach = bindInputActions(manager, () => local);
++  manager.dispatchEvent("tap", true, InputEventType.KEYBOARD);
++  manager.dispatchEvent("tap", false, InputEventType.KEYBOARD);
++  manager.dispatchEvent("gas", true, InputEventType.TOUCH);
++  manager.setPointerState(14, 28, 1);
++  expect(world.frame).toBe(0);
++  expect(actions.pressed).toEqual([]);
++  world.step();
++  expect(actions.pressed).toEqual(["tap", "gas"]);
++  expect(actions.released).toEqual(["tap"]);
++  expect(input.keyMap.has("tap")).toBe(false);
++  expect(input.keyMap.has("gas")).toBe(true);
++  expect(input.mousePosition).toMatchObject({ x: 14, y: 28 });
++  expect(input.buttons).toBe(1);
++  expect(input.mouseActive).toBe(true);
++  manager.clearPointerState();
++  manager.dispatchEvent("gas", false, InputEventType.TOUCH);
++  expect(input.keyMap.has("gas")).toBe(true);
++  world.step();
++  expect(actions.pressed).toEqual([]);
++  expect(actions.released).toEqual(["gas"]);
++  expect(input.prevKeyMap.has("gas")).toBe(true);
++  expect(input.keyMap.has("gas")).toBe(false);
++  expect(input.mouseActive).toBe(false);
++  expect(input.buttons).toBe(0);
++  detach();
++  world.destroy();
++});
++
++test("paused commands drain in order without advancing time or consuming a newly queued action", () => {
++  const { world, player, actions } = fixture();
++  queueInputAction(world, player, { name: "camera", value: "cab" });
++  queueInputAction(world, player, {
++    name: "point",
++    pointer: 4,
++    x: 0.33,
++    y: 0.8,
++    at: 32,
++  });
++  const batch = takeInputActions(world, player);
++  queueInputAction(world, player, { name: "resume" });
++  expect(batch.map((item) => item.name)).toEqual(["camera", "point"]);
++  expect(batch[1]).toMatchObject({ pointer: 4, x: 0.33, y: 0.8, at: 32 });
++  expect(actions.lastAction).toBe("resume");
++  expect(actions.sequence).toBe(3);
++  expect(takeInputActions(world, player).map((item) => item.name)).toEqual(["resume"]);
++  expect(takeInputActions(world, player)).toEqual([]);
++  expect(world.timeElapsed).toBe(0);
++  world.destroy();
++});
++
++test("input delivery follows the active room and ignores detached or destroyed targets", () => {
++  const manager = new InputManager();
++  const a = fixture(manager),
++    b = fixture(manager);
++  let active = a;
++  const detach = bindInputActions(manager, () => active);
++  manager.dispatchEvent("steer", true, InputEventType.KEYBOARD);
++  active = b;
++  manager.dispatchEvent("steer", false, InputEventType.KEYBOARD);
++  expect(a.actions.presses).toEqual(["steer"]);
++  expect(a.actions.releases).toEqual([]);
++  expect(b.actions.presses).toEqual([]);
++  expect(b.actions.releases).toEqual(["steer"]);
++  resetInputActions(b.world, b.player);
++  expect(b.actions.releases).toEqual([]);
++  b.world.destroy();
++  manager.dispatchEvent("resume", true, InputEventType.KEYBOARD);
++  active = a;
++  detach();
++  manager.dispatchEvent("again", true, InputEventType.KEYBOARD);
++  expect(a.actions.presses).toEqual(["steer"]);
++  a.world.destroy();
++});
++
++@System(InputActions, PlayerInput)
++class TestCommands extends InputCommandSystem {
++  received: string[] = [];
++  run = (model: ReturnType<typeof GameModel>, id: number) => {
++    this.received.push(...takeInputActions(model, id).map((message) => message.name));
++  };
++}
++
++test("dispatch uses the active ECS query even with the simulation clock stopped", () => {
++  const { world, player, actions } = fixture();
++  world.paused = true;
++  const commands = world.getSystem(TestCommands);
++  dispatchInputAction(world, player, { name: "press" });
++  expect(commands.received).toEqual(["press"]);
++  expect(actions.pending).toEqual([]);
++  expect(world.frame).toBe(0);
++  world.removeComponent(PlayerInput, player);
++  dispatchInputAction(world, player, { name: "later" });
++  expect(commands.received).toEqual(["press"]);
++  expect(actions.pending.map((m) => m.name)).toEqual(["later"]);
++  world.destroy();
++});
+diff --git a/test/assets/ModelAssets.test.ts b/test/assets/ModelAssets.test.ts
+new file mode 100644
+index 0000000..981909d
+--- /dev/null
++++ b/test/assets/ModelAssets.test.ts
+@@ -0,0 +1,125 @@
++import { afterEach, expect, test, vi } from "vitest";
++import { makeTestGame, setupRealPhysicsGlobals } from "../helpers/realPhysics";
++import { assetsFor } from "yage/systems/assets/AssetSystem";
++import { AssetRequest } from "yage/schemas/assets/AssetRequest";
++import { Camera3D } from "yage/schemas/render3d/Camera3D";
++import { Mesh3D } from "yage/schemas/render3d/Mesh3D";
++import { Transform3D } from "yage/schemas/physics3d/index";
++import { ModelRunner } from "yage/game/ModelRunner";
++import { Resource } from "yage/game/Resources";
++import { drawFrame3D, attachRenderer3D } from "yage/game/GameModel3D";
++
++setupRealPhysicsGlobals();
++const rooms: ReturnType<typeof makeTestGame>[] = [];
++function room() {
++  const model = makeTestGame("loader-" + rooms.length);
++  rooms.push(model);
++  return model;
++}
++afterEach(() => {
++  while (rooms.length) rooms.pop()!.destroy();
++  vi.restoreAllMocks();
++});
++
++test("asset requests deduplicate within a model, update ECS status, and release", async () => {
++  const a = room(),
++    b = room();
++  const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("sky"));
++  const spec = { key: "clouds", url: "./sky", format: "text" };
++  const files = assetsFor(a);
++  const first = files.request(a, spec);
++  const id = files.entity(spec.key)!;
++  expect(a.getTypedUnsafe(AssetRequest, id).status).toBe("loading");
++  expect(files.request(a, spec)).toBe(first);
++  expect(() => files.request(a, { ...spec, url: "other" })).toThrow(/Conflicting/);
++  expect(await first).toBe("sky");
++  expect(files.read(spec.key)).toBe("sky");
++  expect(a.getTypedUnsafe(AssetRequest, id)).toMatchObject({ status: "ready", bytes: 3 });
++  expect(assetsFor(b).read(spec.key)).toBeUndefined();
++  expect(fetcher).toHaveBeenCalledTimes(1);
++  files.release(a, spec.key);
++  expect(a.isActive(id)).toBe(false);
++  expect(files.entity(spec.key)).toBeUndefined();
++});
++
++test("failed decodes can be retried and pending work is canceled on removal", async () => {
++  const a = room(),
++    files = assetsFor(a),
++    spec = { key: "wheels", format: "mesh" };
++  await expect(files.request(a, spec)).rejects.toThrow(/Unknown asset format/);
++  expect(a.getTypedUnsafe(AssetRequest, files.entity("wheels")!).status).toBe("failed");
++  files.release(a, "wheels");
++  files.register("mesh", () => 37);
++  expect(await files.request(a, spec)).toBe(37);
++  const pending = files.request(a, { key: "car", format: "mesh" });
++  a.removeComponent(AssetRequest, files.entity("car")!);
++  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
++  expect(files.entity("car")).toBeUndefined();
++});
++
++test("model destruction aborts decoders and disposes only its own resources", async () => {
++  const a = room(),
++    b = room(),
++    dispose = vi.fn(),
++    key = new Resource<string>("sky", dispose);
++  a.resources.set(key, "first");
++  b.resources.set(key, "second");
++  const files = assetsFor(a);
++  files.register(
++    "slow",
++    (_, signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))
++  );
++  const pending = files.request(a, { key: "catalog", format: "slow" });
++  await Promise.resolve();
++  a.destroy();
++  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
++  expect(dispose).toHaveBeenCalledWith("first");
++  expect(b.resources.get(key)).toBe("second");
++});
++
++test("the draw pass filters meshes independently of fixed updates and pause", () => {
++  const a = room(),
++    runner = new ModelRunner(a, 10, 30);
++  a.addComponent(Camera3D, a.coreEntity);
++  const id = a.addEntity(),
++    hidden = a.addEntity();
++  for (const e of [id, hidden]) {
++    a.addComponent(Transform3D, e, { x: 3 });
++    a.addComponent(Mesh3D, e, { asset: "cab", visible: e === id });
++  }
++  expect(runner.advance(16)).toBe(1);
++  expect(runner.advance(4)).toBe(1);
++  expect(runner.advance(1000)).toBe(3);
++  a.paused = true;
++  expect(runner.advance(100)).toBe(0);
++  const frames: number[][] = [];
++  const detach = attachRenderer3D(a, {
++    render(_model, camera, items) {
++      expect(camera.width).toBe(1200);
++      frames.push(items.map((item) => item.entity));
++    },
++  });
++  const camera = { view: "chase", width: 1200, height: 600, dt: 0.01 };
++  drawFrame3D(a, camera);
++  detach();
++  drawFrame3D(a, camera);
++  expect(frames).toEqual([[id]]);
++  expect(a.frame).toBe(5);
++});
++
++test("restoring a model requests asset contents again without serializing cached engine objects", async () => {
++  const model = room();
++  const spec = { key: "truck", format: "vehicle" };
++  let loads = 0;
++  const loader = assetsFor(model).register("vehicle", () => ({ geometry: new Float32Array([++loads]) }));
++  await loader.request(model, spec);
++  const id = loader.entity(spec.key);
++  const saved = model.serializeState();
++  loader.release(model, spec.key);
++  await model.deserializeState(saved);
++  const current = assetsFor(model);
++  expect(current.entity(spec.key)).toBe(id);
++  const truck = await current.request<{ geometry: Float32Array }>(model, spec);
++  expect(truck.geometry[0]).toBe(2);
++  expect(model.getTypedUnsafe(AssetRequest, id!).status).toBe("ready");
++});
+diff --git a/test/dev/hotReload.test.ts b/test/dev/hotReload.test.ts
+index 1cc4a82..e794dc0 100644
+--- a/test/dev/hotReload.test.ts
++++ b/test/dev/hotReload.test.ts
+@@ -187,13 +187,15 @@ describe("hot system runtime", () => {
+     hotSystem(file, Description)(makeDrawSystem("old"));
+     const world = createWorld();
+     const entity = addDescribedEntity(world);
+-    const instance = world.drawSystems.find(system => system.constructor.name === "ReloadableDrawSystem")!;
++    const position = world.drawSystems.findIndex(system => system.constructor.name === "ReloadableDrawSystem");
++    expect(position).toBeGreaterThanOrEqual(0);
++    const instance = world.drawSystems[position];
+     beginHotSystems(file);
+     hotSystem(file, Description)(makeDrawSystem("new"));
+     expect(finishHotSystems(file, true)).toBe(true);
+ 
+     applyHotReload(world);
+-    expect(world.drawSystems[0]).toBe(instance);
++    expect(world.drawSystems[position]).toBe(instance);
+     expect(calls.slice(-2)).toEqual([`old:cleanup:${entity}`, `new:init:${entity}`]);
+     (instance as any).run(world, entity);
+     expect(calls.at(-1)).toBe("new:run");
+diff --git a/test/physics3d/Physics3D.test.ts b/test/physics3d/Physics3D.test.ts
+new file mode 100644
+index 0000000..7c9c0d5
+--- /dev/null
++++ b/test/physics3d/Physics3D.test.ts
+@@ -0,0 +1,142 @@
++import { beforeAll, afterEach, expect, test } from "vitest";
++import { makeTestGame, setupRealPhysicsGlobals } from "../helpers/realPhysics";
++import { Collider3D, Collisions3D, Physics3D, RigidBody3D, Transform3D } from "yage/schemas/physics3d/index";
++import { getPhysics3D, initPhysics3D } from "yage/systems/physics3d/index";
++import type { GameModel } from "yage/game/GameModel";
++
++setupRealPhysicsGlobals();
++beforeAll(async () => { await Promise.all([initPhysics3D(), initPhysics3D()]); });
++
++const active: GameModel[] = [];
++function room(name = "physics3d") {
++  const model = makeTestGame(name);
++  model.addComponent(Physics3D, model.coreEntity);
++  active.push(model);
++  return model;
++}
++
++afterEach(() => {
++  while (active.length) active.pop()!.destroy();
++});
++
++function spawn(model: GameModel, y: number, kind: RigidBody3D["kind"] = "dynamic") {
++  const id = model.addEntity();
++  model.addComponent(Transform3D, id, { y });
++  model.addComponent(RigidBody3D, id, { kind });
++  model.addComponent(Collider3D, id, { events: true });
++  return id;
++}
++
++test("dynamic bodies fall under gravity, collide, write back and release on component removal", () => {
++  const model = room(), physics = getPhysics3D(model);
++  const floor = spawn(model, -0.5, "fixed"), box = spawn(model, 3);
++  expect(physics.world.bodies.len()).toBe(2);
++  const collisions = model.getTypedUnsafe(Collisions3D, model.coreEntity);
++  let starts = 0;
++  for (let i = 0; i < 240; ++i) {
++    model.step(1000 / 120);
++    for (const hit of collisions.events) {
++      expect([hit.a, hit.b].sort()).toEqual([box, floor].sort());
++      if (hit.started) ++starts;
++    }
++  }
++  expect(starts).toBeGreaterThan(0);
++  expect(model.getTypedUnsafe(Transform3D, box).y).toBeCloseTo(0.5, 1);
++  expect(physics.world.timestep).toBeCloseTo(1 / 120);
++  model.removeComponent(Collider3D, box);
++  expect(physics.getBody(box)).toBeUndefined();
++  model.addComponent(Collider3D, box, { shape: "ball", radius: 1 });
++  // Minecs defers query removal when removing and re-adding in one tick.
++  model.step();
++  expect(physics.getBody(box)?.collider(0).radius()).toBe(1);
++  model.removeEntity(floor);
++  expect(physics.world.colliders.len()).toBe(1);
++});
++
++test("kinematic synchronization updates overlap, ray and sweep before the next physics step", () => {
++  const model = room(), physics = getPhysics3D(model);
++  const car = spawn(model, 1, "kinematic");
++  const query = { x: 0, y: 1, z: 0, hx: 1, hy: 1, hz: 1 };
++  expect(physics.queryCuboid(query).map(h => h.entity)).toEqual([car]);
++  model.step();
++  const pose = model.getTypedUnsafe(Transform3D, car);
++  pose.x = 40;
++  physics.sync(model, car);
++  expect(physics.queryCuboid(query)).toHaveLength(0);
++  expect(physics.queryCuboid({ ...query, x: 40 })).toHaveLength(1);
++  const ray = { x: 10, y: 0, z: 0 };
++  expect(physics.raycast(query, ray, 45)?.distance).toBeCloseTo(39.5);
++  expect(physics.raycast(query, ray, 20)).toBeNull();
++  expect(physics.castCuboid(query, { x: 50, y: 0, z: 0 })?.toi).toBeCloseTo(38.5 / 50);
++  model.step();
++  expect(physics.queryCuboid({ ...query, x: 40 })).toHaveLength(1);
++  expect(physics.castCuboid(query, { x: 50, y: 0, z: 0 })?.toi).toBeCloseTo(38.5 / 50);
++  model.getTypedUnsafe(Collider3D, car).enabled = false;
++  physics.sync(model, car);
++  expect(physics.raycast(query, ray, 45)).toBeNull();
++});
++
++test("static subcolliders respect masks, rotation, predicates, individual damage and entity cleanup", () => {
++  const model = room(), physics = getPhysics3D(model);
++  const building = model.addEntity();
++  const shape = { x: 0, y: 0, z: 4, hx: 3, hy: 1, hz: 0.5, groups: (2 << 16) | 1 };
++  const groups = (1 << 16) | 2;
++  const [first] = physics.addStaticCuboids(building, [{ ...shape, tag: 18, yaw: Math.PI / 2 }]);
++  physics.addStaticCuboids(building, [{ ...shape, z: 15, tag: 19 }]);
++  const origin = { x: 0, y: 0, z: 0 }, direction = { x: 0, y: 0, z: 1 };
++  for (let i = 0; i < 2; ++i) {
++    if (i) physics.flush();
++    expect(physics.queryCuboid(shape, undefined, groups).map(h => h.tag)).toEqual([18]);
++    expect(physics.queryCuboid(shape, undefined, shape.groups)).toHaveLength(0);
++    expect(physics.raycast(origin, direction, 20, undefined, groups)?.distance).toBeCloseTo(1);
++    expect(physics.raycast(origin, direction, 20, h => h.tag === 19, groups)?.distance).toBeCloseTo(14.5);
++    expect(physics.raycast(origin, direction, 20, undefined, shape.groups)).toBeNull();
++  }
++  physics.removeCollider(first);
++  expect(physics.raycast(origin, direction, 20)?.tag).toBe(19);
++  model.removeEntity(building);
++  expect(physics.world.colliders.len()).toBe(0);
++});
++
++test("saved Rapier worlds restore independent body handles, fixture owners and deterministic motion", async () => {
++  const original = room("first"), copy = room("second");
++  const id = spawn(original, 9);
++  const owner = original.addEntity();
++  const [handle] = getPhysics3D(original).addStaticCuboids(owner, [
++    { x: 0, y: -1, z: 0, hx: 5, hy: 1, hz: 5, tag: 123 },
++  ]);
++  for (let i = 0; i < 10; ++i) original.step();
++  await copy.deserializeState(JSON.parse(JSON.stringify(original.serializeState())));
++  expect(getPhysics3D(copy).getOwner(handle)?.tag).toBe(123);
++  expect(getPhysics3D(copy).world).not.toBe(getPhysics3D(original).world);
++  for (let i = 0; i < 120; ++i) {
++    original.step();
++    copy.step();
++    expect(copy.getTypedUnsafe(Transform3D, id).y).toBe(original.getTypedUnsafe(Transform3D, id).y);
++  }
++  copy.destroy();
++  original.step();
++  expect(getPhysics3D(original).getBody(id)?.isValid()).toBe(true);
++});
++
++test("streaming fixtures neither advances the simulation clock nor loses sensor events", () => {
++  const model = room(), physics = getPhysics3D(model);
++  const box = spawn(model, 5);
++  const trigger = spawn(model, 0, "kinematic");
++  model.getTypedUnsafe(Collider3D, trigger).sensor = true;
++  const owner = model.addEntity();
++  physics.addStaticCuboids(owner, [{ x: 0, y: 0, z: 0, hx: 1, hy: 1, hz: 1 }]);
++  const time = model.timeElapsed;
++  physics.sync(model, trigger);
++  physics.flush();
++  expect(model.timeElapsed).toBe(time);
++  expect(physics.getBody(box)?.translation().y).toBe(5);
++  model.step();
++  const collisions = model.getTypedUnsafe(Collisions3D, model.coreEntity);
++  expect(collisions.events.some(e => e.started && [e.a,e.b].includes(trigger))).toBe(true);
++  model.getTypedUnsafe(Transform3D, trigger).x = 15;
++  model.step();
++  expect(collisions.events.some(e => !e.started && [e.a,e.b].includes(trigger))).toBe(true);
++  model.step();
++  expect(collisions.events).toHaveLength(0);
++});
+diff --git a/test/tooling/vite.test.mjs b/test/tooling/vite.test.mjs
+index ebf8a3a..3d85e9d 100644
+--- a/test/tooling/vite.test.mjs
++++ b/test/tooling/vite.test.mjs
+@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
+ import { yage, yageJson5 } from "../../tooling/vite.mjs";
+ 
+ const engineRoot = fileURLToPath(new URL("../../", import.meta.url));
+-function fixture(t, version = "0.0.24") {
++function fixture(t, version = "0.1.0") {
+   const root = mkdtempSync(join(tmpdir(), "yage game with spaces-"));
+   t.after(() => rmSync(root, { force: true, recursive: true }));
+   const packages = {
+@@ -56,6 +56,7 @@ test("source config uses exports, keeps caller settings, and dedupes transitive
+   assert.ok(config.server.fs.allow.includes("/explicit/shared"));
+   assert.deepEqual(config.optimizeDeps.exclude, ["another-lib", "yage"]);
+   assert.ok(config.optimizeDeps.include.includes("yage > lodash"));
++  assert.ok(config.optimizeDeps.include.includes("yage > @dimforge/rapier3d-deterministic-compat"));
+   assert.ok(config.optimizeDeps.include.includes("minecs"));
+ });
+ 
+@@ -75,7 +76,7 @@ test("compiled-package mode does not select source or add a source watcher", (t)
+ });
+ 
+ test("an incompatible ECS peer gives an actionable error", (t) => {
+-  assert.throws(() => yage()[0].config({ root: fixture(t, "0.0.22") }), /requires 0\.0\.24/);
++  assert.throws(() => yage()[0].config({ root: fixture(t, "0.0.22") }), /requires 0\.1\.0/);
+ });
+ 
+ test("missing game peers are not silently resolved from the engine's private dependencies", (t) => {
+diff --git a/tooling/vite.mjs b/tooling/vite.mjs
+index d1565f9..9abe511 100644
+--- a/tooling/vite.mjs
++++ b/tooling/vite.mjs
+@@ -10,7 +10,7 @@ const clientConditions = ["module", "browser", "development|production"];
+ // YAGE itself stays unoptimized so Vite can transform its globs. Its browser
+ // dependencies still need CJS conversion / shared optimized chunks.
+ const browserDependencies = [
+-  "@dimforge/rapier2d-deterministic-compat", "@json-editor/json-editor", "@pixi/sound",
++  "@dimforge/rapier2d-deterministic-compat", "@dimforge/rapier3d-deterministic-compat", "@json-editor/json-editor", "@pixi/sound",
+   "ajv", "deep-object-diff", "js-base64", "l1-path-finder", "lodash", "nanoid",
+   "ndarray", "peerjs", "pixi-spine", "pixi-viewport", "poly-decomp", "seedrandom",
+   "socket.io-client", "toastify-js", "toposort", "url",
+diff --git a/vite.config.js b/vite.config.js
+index 318afba..b2d5743 100644
+--- a/vite.config.js
++++ b/vite.config.js
+@@ -8,6 +8,7 @@ const manifest = JSON.parse(readFileSync(new URL("./package.json", import.meta.u
+ 
+ export default defineConfig({
+   test: {
++    server: { deps: { inline: ["minecs"] } },
+     environment: "node",
+     setupFiles: ["./test/setup.ts"],
+     alias: { yage: `${root}/engine` },

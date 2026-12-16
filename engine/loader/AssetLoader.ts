@@ -1,3 +1,4 @@
+import { assetsFor } from "yage/systems/assets/AssetSystem";
 import type { ImageOptions, ImageObj } from "./ImageLoader";
 import ImageLoader from "./ImageLoader";
 import type { Sprite, SpriteOptions } from "./SpriteLoader";
@@ -12,7 +13,6 @@ enum AssetType {
   UI,
 }
 import RAPIER from "@dimforge/rapier2d-deterministic-compat";
-import { PixiSpineLoader } from "./PixiSpineLoader";
 import type { UIConfig } from "yage/ui/UiConfigs";
 import { assignGlobalSingleton, setGlobalSingleton } from "yage/global";
 import * as PIXI from "pixi.js";
@@ -29,6 +29,9 @@ setGlobalSingleton("RAPIER", RAPIER);
 setGlobalSingleton("PIXI", PIXI);
 
 export default class AssetLoader {
+  /** ECS-backed resources owned by the supplied world. */
+  static forWorld = assetsFor;
+
   static getInstance(): AssetLoader {
     return assignGlobalSingleton("assetLoader", () => new AssetLoader());
   }
@@ -98,8 +101,8 @@ export default class AssetLoader {
     const assetPath = `assets/spine/${url}`;
     this.assetCache[n(name)] = {
       type: AssetType.SPINE,
-      promise: PixiSpineLoader.getInstance()
-        .loadSpine(n(name), assetPath)
+      promise: import("./PixiSpineLoader")
+        .then(({ PixiSpineLoader }) => PixiSpineLoader.getInstance().loadSpine(n(name), assetPath))
         .then(() => n(name)),
     };
     return this.assetCache[n(name)].promise;

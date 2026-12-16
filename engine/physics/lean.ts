@@ -20,6 +20,7 @@
  *   columns. It only steps on steps the game armed with armLeanPhysics, so other steps of the
  *   same world (cheaper tiers, tests) never touch Rapier.
  */
+import { createStepClock } from "./step-clock";
 import RAPIER from "@dimforge/rapier2d-deterministic-compat";
 import { Component, defaultValue, nullable, Schema, SystemImpl, type, type World } from "minecs";
 import { worldContext, worldContextSlot } from "../world/context";
@@ -33,43 +34,17 @@ let loaded = false;
 /** Loads Rapier once per process (safe to call again). Await it before arming any world. */
 export const loadRapier = (): Promise<typeof RAPIER> =>
   (loading ??= RAPIER.init().then(() => {
-    quietStepClock();
+    stepClock = createStepClock(() => {
+      const probe = new RAPIER.World({ x: 0, y: 0 });
+      probe.step();
+      probe.free();
+    });
     makeRawScratch();
     loaded = true;
     return RAPIER;
   }));
 
-/**
- * Rapier's step times its stages with performance.now (wasm-bindgen's `now` import), some 26
- * times a step: each a fresh boxed double, the largest garbage of a worker that steps many worlds.
- * Those timings only fill Rapier's profiling counters (never read here, and nothing the
- * deterministic build lets reach the simulation). Rapier takes its performance object once, on its
- * first step: quietStepClock steps a throwaway world while `performance` is STEP_CLOCK, then puts
- * the real one back, so Rapier keeps STEP_CLOCK, which answers 0 (a small integer: nothing boxed)
- * while stepWorld runs and the real clock otherwise. Every other caller keeps the real
- * performance.now untouched. If something stepped a Rapier world first, Rapier kept the real
- * object and this changes nothing.
- */
-let stepping = false;
-let quieted = false;
-const scope = globalThis as { performance?: Performance };
-let realClock: Performance | null = null;
-const STEP_CLOCK = { now: () => (stepping ? 0 : realClock!.now()) };
-const quietStepClock = () => {
-  if (quieted || !scope.performance) return;
-  quieted = true;
-  realClock = scope.performance;
-  const own = Object.getOwnPropertyDescriptor(scope, "performance");
-  Object.defineProperty(scope, "performance", { configurable: true, enumerable: true, writable: true, value: STEP_CLOCK });
-  try {
-    const probe = new RAPIER.World({ x: 0, y: 0 });
-    probe.step();
-    probe.free();
-  } finally {
-    if (own) Object.defineProperty(scope, "performance", own);
-    else delete scope.performance;
-  }
-};
+let stepClock: ReturnType<typeof createStepClock>;
 
 /** Whether loadRapier has finished. */
 export const rapierLoaded = (): boolean => loaded;
@@ -679,14 +654,14 @@ const inWall = (physics: RAPIER.World, core: RAPIER.Shape, at: Float64Array): bo
 let noGravity: any = null;
 const stepWorld = (physics: RAPIER.World) => {
   const w = physics as any;
-  stepping = true;
+  stepClock.stepping = true;
   try {
     if (w.gravity.x !== 0 || w.gravity.y !== 0) physics.step();
     else {
       w.physicsPipeline.raw.step(noGravity, w.integrationParameters.raw, w.islands.raw, w.broadPhase.raw, w.narrowPhase.raw, w.bodies.raw, w.colliders.raw, w.impulseJoints.raw, w.multibodyJoints.raw, w.ccdSolver.raw);
     }
   } finally {
-    stepping = false;
+    stepClock.stepping = false;
   }
 };
 

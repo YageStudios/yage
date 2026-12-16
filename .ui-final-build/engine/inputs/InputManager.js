@@ -74,6 +74,18 @@ export class InputManager {
         this.wheel.y = 0;
         return delta;
     }
+    clearPointerState() {
+        this.setPointerInactive();
+        this.pointerState.mousePosition.x = 0;
+        this.pointerState.mousePosition.y = 0;
+    }
+    copyPointerState(target) {
+        const { mousePosition, active, buttons } = this.pointerState;
+        target.mousePosition.x = mousePosition.x;
+        target.mousePosition.y = mousePosition.y;
+        target.mouseActive = active;
+        target.buttons = buttons;
+    }
     getPointerState() {
         return {
             mousePosition: { ...this.pointerState.mousePosition },

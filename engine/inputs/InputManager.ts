@@ -98,6 +98,20 @@ export class InputManager {
     return delta;
   }
 
+  public clearPointerState(): void {
+    this.setPointerInactive();
+    this.pointerState.mousePosition.x = 0;
+    this.pointerState.mousePosition.y = 0;
+  }
+
+  public copyPointerState(target: { mousePosition: { x: number; y: number }; buttons: number; mouseActive: boolean }) {
+    const { mousePosition, active, buttons } = this.pointerState;
+    target.mousePosition.x = mousePosition.x;
+    target.mousePosition.y = mousePosition.y;
+    target.mouseActive = active;
+    target.buttons = buttons;
+  }
+
   public getPointerState(): PointerState {
     return {
       mousePosition: { ...this.pointerState.mousePosition },

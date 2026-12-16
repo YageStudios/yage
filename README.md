@@ -1,13 +1,13 @@
 
 # YAGE (Yet Another Game Engine)
 
-YAGE is a fast, data-driven 2D game engine built on top of an Entity Component System (ECS). It focuses on seamless multiplayer capabilities, robust physics, and ease of use through data-driven entity and UI definitions.
+YAGE is a fast, data-driven 2D and 3D game engine built on top of an Entity Component System (ECS). It focuses on seamless multiplayer capabilities, robust physics, and ease of use through data-driven entity and UI definitions.
 
 ## Features
 
 - **Entity Component System (ECS):** Powered by [`minecs`](https://github.com/yagestudios/minecs), providing high-performance, data-oriented game logic.
 - **Rendering:** Built with **PixiJS**, supporting Sprites, Spritesheets, Spine animations, and custom graphics.
-- **Physics:** Integrated with **Rapier2D** for fast, deterministic 2D physics, rigid bodies, and collision detection.
+- **Physics:** Use Rapier2D, [Rapier3D](docs/3d.md), or both in one model. The 3D module loads on demand and accepts a game-supplied renderer.
 - **Multiplayer Ready:** Write game logic once and run it in singleplayer, local co-op, or online multiplayer (via **Socket.io** or **PeerJS**). Includes a robust frame-syncing and replay system.
 - **Tiled Map Support:** Load maps created in [Tiled](https://www.mapeditor.org/), with full support for both Orthogonal and Isometric perspectives, complete with collision extraction and dynamic Z-sorting.
 - **Pathfinding:** Built-in fast 2D pathfinding using `l1-path-finder`.
@@ -44,7 +44,7 @@ This backend uses browser CSS, text and native editing; it does not claim a nati
 - **TypeScript** - Core language.
 - **Minecs** - Entity Component System.
 - **Pixi.js** - WebGL 2D Rendering.
-- **Rapier2D** - Physics Engine.
+- **Rapier2D and Rapier3D** - Deterministic physics engines.
 - **PeerJS / Socket.io** - Networking.
 - **Vite** - Build tool and dev server.
 

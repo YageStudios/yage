@@ -14,6 +14,8 @@
  * with their own atlas, so people walk behind and in front of them correctly.
  */
 import * as PIXI from "pixi.js";
+import { SIT_GLSL, SEAT_CORNER_GLSL } from "./seated";
+export { SIT_DROP } from "./seated";
 import { glowUniforms, MAX_GLOW_RAMP, MAX_GLOWS, MAX_PALETTE, paletteArray, type GlowRange } from "./tint";
 import { CHUNK_COORD_MAX, CHUNK_COORD_MIN, chunkKey } from "./coord";
 import { PAIR_ALPHA, SnapshotPair } from "./interp";
@@ -31,9 +33,6 @@ const GL_SHORT = 5122;
 const GL_UNSIGNED_BYTE = 5121;
 const GL_UNSIGNED_SHORT = 5123;
 export { glowOf, glowUniforms, MAX_PALETTE, paletteArray, tintIndices, type GlowRange } from "./tint";
-/** A sitter's height (fraction of standing) and how far its feet drop below the seat (of its height). */
-const SIT_HEIGHT = 0.82;
-const SIT_DROP = 0.12;
 /**
  * A kneeler's cut (of its height above the feet, at its middle), half its art's width (of the quad's),
  * how far its top leans forward over its knees and a rigged kneeler's head hangs forward about its
@@ -116,8 +115,9 @@ export type ChunkOwner = { key: number; cx: number; cy: number; layer: ChunkLaye
  * RaisedLie: lying (as Lie, tucked in) on a floor above the ground: `turn`'s whole part the storey, its
  * fraction the lying angle in turns (`raisedLieTurn`).
  * RaisedSit: sitting (as Sit) on a floor above the ground: `turn` the storey, negative facing left (as SitLeft).
+ * Translucent: standing at ground level, blended at the opacity supplied in `turn`.
  */
-export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10, RaisedSit: 11 } as const;
+export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10, RaisedSit: 11, Translucent: 12 } as const;
 /** A RaisedLie pose's turn: lying at `angle` (radians, as Lie's turn) `storey` floors up. */
 export const raisedLieTurn = (storey: number, angle: number) => {
   const t = angle / (2 * Math.PI);
@@ -193,6 +193,7 @@ vec2 groundOf() {
 vec2 footOf() {
   vec2 foot = groundOf();
   float kind = floor(aPose.x + 0.5);
+  if (kind == 12.0) return foot;
   return kind > 10.5 ? foot + uStorey * abs(aPose.y) : kind > 9.5 ? foot + uStorey * floor(aPose.y) : kind > 8.5 ? foot + uStorey * aPose.y : foot;
 }
 // Lying (Lie, or RaisedLie up a floor): tucked in, no blob.
@@ -214,6 +215,8 @@ float saltOf() {
   return mod(aCurX * 7.0 + aCurY * 13.0, 254.0);
 }
 ${KNEEL_GLSL}
+${SIT_GLSL}
+bool sitting() { return aPose.x == 2.0 || aPose.x == 3.0 || aPose.x == 11.0; }
 bool kneeling() {
   float kind = floor(aPose.x + 0.5);
   return kind > 7.5 && kind < 8.5;
@@ -258,7 +261,8 @@ bool mirroredOf() {
 // looking at the viewer (else all at the feet, drawing nothing).
 vec2 cornerOf() {
   if (aPiece < 0.5) return aCorner;
-  if (aPiece > 2.5 ? !rigged() || lookOf() > 0.5 : aPiece > 1.5 ? !rigged() : !kneeling()) return vec2(0.0);
+  if (aPiece == 1.0 && sitting() && lookOf() == 2.0) return vec2(0.0);
+  if (aPiece > 2.5 ? !rigged() || lookOf() > 0.5 : aPiece > 1.5 ? !rigged() : !(kneeling() || sitting())) return vec2(0.0);
   return aCorner;
 }
 // A rig part's cell in the rig's atlas (part 0 the hair behind, 1 the body, 2 the head). A range of
@@ -295,6 +299,11 @@ vec2 uvOf(vec2 corner, vec2 grid) {
 }
 // How far past its piece's side of the cut a corner is (see kneelCut): never, standing, nor a head.
 float cutOf(vec2 corner, vec2 size) {
+  if (sitting() && aPiece < 1.5) {
+    float cut = seatCut(corner * vec2(size.x / size.y, 1.0), lookOf());
+    if (lookOf() == 2.0) return cut - 0.118;
+    return aPiece < 0.5 ? cut : -cut;
+  }
   return kneeling() && aPiece < 1.5 ? kneelCut(corner, size.x / size.y, aPiece) : -1.0;
 }
 // Which way a piece is nudged in depth: a rigged head over its body, the hair behind it under.
@@ -303,7 +312,7 @@ float depthOf() {
 }
 // A pose (see ChunkLayer.setPoses) moves the sprite's corners about its feet: lying, the quad
 // turns by aPose.y about its middle, which lands on the feet (a sleeper centred on the bed);
-// sitting (RaisedSit too, a storey up), it is shortened onto the seat, mirrored when it faces left; fallen, it turns like a
+// sitting (RaisedSit too, a storey up), its legs extend rigidly from the hips, mirrored when it faces left; fallen, it turns like a
 // sleeper but nothing covers it; hunched, it tilts rigidly about its feet by aPose.y radians;
 // rolling, it turns by aPose.y about its middle, which stays where it stands; hidden, it is a point;
 // kneeling, it is cut in two (see KNEEL_GLSL), the bottom mirrored to lie behind, a rigged head hung
@@ -311,9 +320,11 @@ float depthOf() {
 vec2 posedOf(vec2 corner, vec2 size) {
   vec2 p = corner * size;
   float kind = floor(aPose.x + 0.5);
-  if (kind > 10.5) {
-    p.y = p.y * ${SIT_HEIGHT.toFixed(2)} + ${SIT_DROP.toFixed(2)} * size.y;
-    if (aPose.y < 0.0) p.x = -p.x;
+  if (kind == 12.0) return p;
+  if (kind == 2.0 || kind == 3.0 || kind == 11.0) {
+    if (aPiece == 1.0) p = size.y * seatLeg(p / size.y, lookOf());
+    p.y += size.y * SIT_DROP;
+    if (kind == 3.0 || (kind == 11.0 && aPose.y < 0.0)) p.x = -p.x;
     return p;
   }
   if (kind > 9.5) {
@@ -357,10 +368,6 @@ vec2 posedOf(vec2 corner, vec2 size) {
     float k = cos(aPose.y);
     return vec2(k * c.x - s * c.y, s * c.x + k * c.y);
   }
-  if (kind == 2.0 || kind == 3.0) {
-    p.y = p.y * ${SIT_HEIGHT.toFixed(2)} + ${SIT_DROP.toFixed(2)} * size.y;
-    if (kind == 3.0) p.x = -p.x;
-  }
   return p;
 }
 float growOf() {
@@ -377,20 +384,24 @@ varying vec2 vUv;
 varying vec3 vColor;
 varying vec3 vColor2;
 varying vec3 vColor3;
+varying float vOpacity;
 varying float vTucked;
 varying float vSalt;
 varying vec2 vUp;
 varying float vCut;
+varying vec3 vSeatCorner;
 varying float vRig;
 
 void main() {
   // A sleeper is tucked in: the bed covers it below the chest (see the fragment shader).
   vTucked = lyingOf() ? aCorner.y + 1.0 : -1.0;
+  vOpacity = aPose.x == 12.0 ? clamp(aPose.y, 0.0, 1.0) : 1.0;
   vSalt = saltOf();
   if (aTint > ${EMPTY_SLOT - 0.5}) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vUv = vUp = vec2(0.0);
     vColor = vColor2 = vColor3 = vec3(0.0);
+    vSeatCorner = vec3(0.0);
     vCut = 1.0;
     vRig = 0.0;
     return;
@@ -402,6 +413,7 @@ void main() {
   vec2 size = uSize * (grow * scaleOf());
   vCut = cutOf(corner, size);
   vec2 posed = posedOf(corner, size);
+  vSeatCorner = sitting() ? seatCorner(posed / size.y, lookOf()) : vec3(0.0);
   // How far up the screen from its feet (world px), and how high that stands.
   vUp = vec2(-posed.y, -posed.y / grow);
   vec3 clip = m * vec3(foot + posed, 1.0);
@@ -433,8 +445,11 @@ varying vec2 vUv;
 varying vec3 vColor;
 varying vec3 vColor2;
 varying vec3 vColor3;
+varying float vOpacity;
 varying float vTucked;
 varying float vCut;
+varying vec3 vSeatCorner;
+${SEAT_CORNER_GLSL}
 varying float vRig;
 uniform sampler2D uAtlas;
 uniform sampler2D uMask;
@@ -447,12 +462,12 @@ uniform sampler2D uLights;
 uniform vec2 uLightScreen;
 
 void main() {
-  if (vTucked > ${TUCKED.toFixed(2)} || vCut > 0.0) discard;
+  if (vTucked > ${TUCKED.toFixed(2)} || vCut > 0.0 || seatCornerCut(vSeatCorner)) discard;
   vec4 texel = vRig > 0.5 ? texture2D(uRigAtlas, vUv) : texture2D(uAtlas, vUv);
   // The opaque pass draws solid cores; the edge pass blends the soft rims over them.
   if (uEdges > 0.5) {
-    if (texel.a >= 0.97 || texel.a < 0.03) discard;
-  } else if (texel.a < 0.97) {
+    if ((texel.a >= 0.97 && vOpacity >= 1.0) || texel.a < 0.03) discard;
+  } else if (texel.a < 0.97 || vOpacity < 1.0) {
     discard;
   }
   vec3 raw = texel.rgb / texel.a;
@@ -467,9 +482,13 @@ void main() {
     float tinted = clamp((texel.a - 0.7) / 0.25, 0.0, 1.0);
     color = mix(raw, raw * vColor, tinted);
   }
+  if (vSeatCorner.y > 0.0) {
+    float rim = smoothstep(0.059, 0.072, seatCornerRadius(vSeatCorner));
+    color = mix(color, vec3(0.12), rim);
+  }
   // The ambient, and the lamps and lit windows on the ground the sprite stands over (window-light.ts).
   color *= uLight + texture2D(uLights, vec2(gl_FragCoord.x, uLightScreen.y - gl_FragCoord.y) / uLightScreen).rgb;
-  float alpha = uEdges > 0.5 ? texel.a : 1.0;
+  float alpha = uEdges > 0.5 ? texel.a * vOpacity : 1.0;
   gl_FragColor = vec4(color * alpha, alpha);
 }
 `;
@@ -484,6 +503,8 @@ varying float vTucked;
 varying float vSalt;
 varying vec2 vUp;
 varying float vCut;
+varying vec3 vSeatCorner;
+${SEAT_CORNER_GLSL}
 varying float vRig;
 uniform sampler2D uAtlas;
 uniform sampler2D uRigAtlas;
@@ -492,7 +513,7 @@ uniform float uSurfaced;
 ${SUN_SOLID_ID}
 
 void main() {
-  if (vTucked > ${TUCKED.toFixed(2)} || vCut > 0.0 || (vRig > 0.5 ? texture2D(uRigAtlas, vUv) : texture2D(uAtlas, vUv)).a < 0.5) discard;
+  if (vTucked > ${TUCKED.toFixed(2)} || vCut > 0.0 || seatCornerCut(vSeatCorner) || (vRig > 0.5 ? texture2D(uRigAtlas, vUv) : texture2D(uAtlas, vUv)).a < 0.5) discard;
   if (uSurfaced > 0.5) {
     vec4 surface = floor(texture2D(uSurface, vUv) * 255.0 + 0.5);
     gl_FragColor = vec4(surface.rgb, surface.a < 254.5 ? sunSolidId(surface.a, vSalt) : 255.0) / 255.0;
@@ -552,6 +573,7 @@ varying vec2 vUv;
 varying vec2 vCell;
 varying float vUp;
 varying float vCut;
+varying vec3 vSeatCorner;
 varying float vRig;
 
 void main() {
@@ -559,6 +581,7 @@ void main() {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vUv = vCell = vec2(0.0);
     vUp = 0.0;
+    vSeatCorner = vec3(0.0);
     vCut = 1.0;
     vRig = 0.0;
     return;
@@ -570,6 +593,7 @@ void main() {
   vec2 size = uSize * (grow * scale);
   vCut = cutOf(corner, size);
   vec2 p = posedOf(corner, size);
+  vSeatCorner = sitting() ? seatCorner(p / size.y, lookOf()) : vec3(0.0);
   float feet = uCastFeet * grow * scale;
   // Below the feet (the art's margin) lies nothing.
   vUp = -p.y - feet;
@@ -588,13 +612,15 @@ varying vec2 vUv;
 varying vec2 vCell;
 varying float vUp;
 varying float vCut;
+varying vec3 vSeatCorner;
+${SEAT_CORNER_GLSL}
 varying float vRig;
 uniform sampler2D uAtlas;
 uniform sampler2D uRigAtlas;
 uniform sampler2D uCasting;
 
 void main() {
-  if (vUp < 0.0 || vCut > 0.0 || texture2D(uCasting, vCell).a < 0.5 || (vRig > 0.5 ? texture2D(uRigAtlas, vUv) : texture2D(uAtlas, vUv)).a < 0.5) discard;
+  if (vUp < 0.0 || vCut > 0.0 || seatCornerCut(vSeatCorner) || texture2D(uCasting, vCell).a < 0.5 || (vRig > 0.5 ? texture2D(uRigAtlas, vUv) : texture2D(uAtlas, vUv)).a < 0.5) discard;
   gl_FragColor = vec4(1.0);
 }
 `;
@@ -701,7 +727,8 @@ void main() {
   float reach = max(uGlowRadius * grow, uGlowMinPixels / max(pixelsPerUnit, 0.0001)) * shape.y * (1.0 + 0.35 * throb);
   vec2 margin = vec2(reach) / size;
   mat3 m = projectionMatrix * translationMatrix;
-  if (kneeling() || rigged()) {
+  bool seated = sitting();
+  if (kneeling() || rigged() || seated) {
     // A kneeler's or a rig's halo is one, round all its pieces as posed (see glowFragment): on the first
     // piece, a quad its height (and the reach) about its feet each way, in its art's frame in vUv (posed px
     // over its height); its body's cell; how it is drawn (x: 1 kneeling, 2 rigged, 3 both, 4 more mirrored),
@@ -713,7 +740,9 @@ void main() {
       return;
     }
     vec2 local = vec2(aCorner.x * 2.0, aCorner.y) * (size.y + 2.0 * reach) + vec2(0.0, reach);
-    vec3 clipAt = m * vec3(foot + vec2(kneeling() && aPose.y < 0.0 ? -local.x : local.x, local.y), 1.0);
+    if (seated) local.y += SIT_DROP;
+    bool mirror = (kneeling() && aPose.y < 0.0) || aPose.x == 3.0 || (aPose.x == 11.0 && aPose.y < 0.0);
+    vec3 clipAt = m * vec3(foot + vec2(mirror ? -local.x : local.x, local.y), 1.0);
     vec3 clipFeet = m * vec3(foot, 1.0);
     gl_Position = vec4(clipAt.xy, clamp(clipFeet.y * 0.5, -0.999, 0.999), 1.0);
     vUv = local / size.y;
@@ -723,7 +752,7 @@ void main() {
       (kneeling() ? 1.0 : 0.0) + (rig ? 2.0 : 0.0) + (rig && mirroredOf() ? 4.0 : 0.0),
       rig ? rigCellOf(2.0) : 0.0,
       rig && lookOf() < 0.5 ? rigCellOf(0.0) : -1.0,
-      0.0);
+      seated ? lookOf() + 1.0 : 0.0);
     vCell = cellOf(uGrid);
     return;
   }
@@ -751,6 +780,7 @@ uniform sampler2D uRigAtlas;
 uniform highp float uRigNeck;
 uniform highp vec2 uRigGrid;
 ${KNEEL_GLSL}
+${SIT_GLSL}
 
 float coverage(vec2 uv) {
   if (uv.x < vCell.x || uv.y < vCell.y || uv.x > vCell.z || uv.y > vCell.w) return 0.0;
@@ -773,12 +803,29 @@ float partCoverage(vec2 c, vec4 cell, bool rig) {
 
 // A kneeler's or a rig's coverage at l (posed px over its height, in its art's frame): each piece's, its
 // pose undone (posedOf), a kneeler's body within its side of the cut.
+${SEAT_CORNER_GLSL}
 float kneelCoverage(vec2 l) {
   float aspect = vReach.y;
   bool kneel = mod(vKneel.x, 2.0) > 0.5;
   bool rig = mod(vKneel.x, 4.0) > 1.5;
   float flip = vKneel.x > 3.5 ? -1.0 : 1.0;
   vec2 toCorner = vec2(1.0 / aspect, 1.0);
+  if (vKneel.w > 0.5) {
+    float look = vKneel.w - 1.0;
+    if (seatCornerCut(seatCorner(l, look))) return 0.0;
+    vec2 torso = l - vec2(0.0, SIT_DROP);
+    vec2 scale = vec2(flip / aspect, 1.0);
+    float a = seatCut(torso, look) <= (look == 2.0 ? 0.118 : 0.0) ? partCoverage(torso * scale, vCell, rig) : 0.0;
+    if (look != 2.0) {
+      vec2 leg = look == 0.0 ? vec2(torso.x, -SIT_HIP + (torso.y + SIT_HIP) / 0.60) : seatLeg(torso, look);
+      if (seatCut(leg, look) >= 0.0) a = max(a, partCoverage(leg * scale, vCell, rig));
+    }
+    if (rig) {
+      a = max(a, partCoverage(torso * scale, rigCell(vKneel.y), true));
+      if (vKneel.z >= 0.0) a = max(a, partCoverage(torso * scale, rigCell(vKneel.z), true));
+    }
+    return a;
+  }
   vec2 q = kneel ? l - vec2(0.0, KNEEL_CUT - KNEEL_HALF * aspect) : l;
   vec2 m = vec2(0.0, -KNEEL_CUT);
   // The top's pose undone: its lean (kneeling).
@@ -799,7 +846,7 @@ float kneelCoverage(vec2 l) {
 }
 
 float sampled(vec2 at) {
-  return vKneel.x > 0.5 ? kneelCoverage(at) : coverage(at);
+  return (vKneel.x > 0.5 || vKneel.w > 0.5) ? kneelCoverage(at) : coverage(at);
 }
 
 void main() {
@@ -807,7 +854,7 @@ void main() {
   float a = sampled(vUv);
   float ring = 0.0;
   float near = 0.0;
-  vec2 reach = vKneel.x > 0.5 ? vec2(vReach.x) : vReach;
+  vec2 reach = (vKneel.x > 0.5 || vKneel.w > 0.5) ? vec2(vReach.x) : vReach;
   for (int i = 0; i < 10; i++) {
     float t = float(i) * 0.6283;
     vec2 d = vec2(cos(t), sin(t));
@@ -1835,6 +1882,21 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
     empty(ats);
   }
 
+  private companionGid = -1;
+  private companionDX = 0;
+  private companionDY = 0;
+
+  /** Shift a second visible entity relative to its streamed position, e.g. two sleepers
+   * sharing one bed. A gid of -1 restores its streamed position. */
+  offsetCompanion(gid: number, dx = 0, dy = 0) {
+    const x = Math.round(dx * POSITION_SCALE), y = Math.round(dy * POSITION_SCALE);
+    if (gid === this.companionGid && x === this.companionDX && y === this.companionDY) return;
+    this.companionGid = gid;
+    this.companionDX = x;
+    this.companionDY = y;
+    if (this.pair.current) this.writePlaced();
+  }
+
   /** The current snapshot's instances, the placed entity's slot (or its carried one past them) at its placed spot. */
   private writePlaced() {
     const snapshot = this.pair.current!;
@@ -1846,7 +1908,8 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       this.carryTick = snapshot.tick;
     }
     const carried = slot < 0 && this.placedGid >= 0 && this.placedShown && snapshot.tick - this.carryTick <= CARRY_TICKS;
-    if (slot < 0 && !carried) {
+    const companion = this.companionGid >= 0 ? this.slotOf(this.companionGid) : -1;
+    if (slot < 0 && !carried && companion < 0) {
       this.prevViews(count);
       this.prevX.update(this.prevXView);
       this.prevY.update(this.prevYView);
@@ -1880,15 +1943,21 @@ export class ChunkLayer extends PIXI.Mesh<PIXI.Shader> {
       sprite[i] = ss[i];
       tint[i] = st[i];
     }
+    if (companion >= 0) {
+      prevX[companion] += this.companionDX;
+      curX[companion] += this.companionDX;
+      prevY[companion] += this.companionDY;
+      curY[companion] += this.companionDY;
+    }
     const at = carried ? count : slot;
     if (carried) {
       sprite[at] = this.carrySprite;
       tint[at] = this.carryTint;
     }
-    if (this.placedShown) {
+    if (at >= 0 && this.placedShown) {
       prevX[at] = curX[at] = x;
       prevY[at] = curY[at] = y;
-    } else tint[at] = EMPTY_SLOT;
+    } else if (at >= 0) tint[at] = EMPTY_SLOT;
     this.prevX.update(prevX);
     this.prevY.update(prevY);
     this.curX.update(curX);
@@ -1968,6 +2037,11 @@ export type ChunkSceneOptions = {
    * camera reaches it.
    */
   buildStatics?: "listed" | "seen";
+  /**
+   * Built static instances kept (detached) after no chunk lists them, up to this many, oldest destroyed
+   * first: a zoom out and back in finds them built (StaticSet.keepReleased). Default 0: destroyed at once.
+   */
+  keepStatics?: number;
   /** With `buildStatics: "seen"`, milliseconds an update may spend building them (nearest first); default unbounded. */
   staticBudget?: number;
   /** With `staticBudget`, milliseconds an update always gets for them, whatever the frame's shared budget has left. */
@@ -1976,6 +2050,8 @@ export type ChunkSceneOptions = {
   farBake?: FarBakeOptions;
   /** How dark the sun's shadows from static instances (`StaticParts.heights`) lie, 0–1 at full light (default 0.2); scaled by `setLight`'s sun. */
   castShadow?: number;
+  /** Composite sunlight onto the ground and roads before drawing buildings. */
+  groundShadowsOnly?: boolean;
   /** Zoom (screen px per world px) the sun's shadows fade out between, gone below the first (ShadowPass `fade`); default at every zoom. */
   castFade?: [number, number];
   /**
@@ -2085,8 +2161,9 @@ export class ChunkScene {
 
   constructor(options: ChunkSceneOptions) {
     this.options = options;
-    this.castRoot = new ShadowPass(!!options.roofDepth);
+    this.castRoot = new ShadowPass(!!options.roofDepth, !!options.groundShadowsOnly);
     this.statics = new StaticSet(this.staticRoot, this.overRoot, !!options.roofDepth, options.buildStatics === "seen", options.staticBudget, options.staticFloor, this.castRoot, options.roofReach ?? 0);
+    this.statics.keepReleased = options.keepStatics ?? 0;
     this.castRoot.darkness = options.castShadow ?? 0.2;
     if (options.castFade) this.castRoot.fade = options.castFade;
     this.entities = new LayerKind(options.style);
@@ -2102,6 +2179,10 @@ export class ChunkScene {
     // the sun's shadows over all of it.
     if (options.roofDepth) this.root.addChild(...under, this.overRoot, this.statics.occluders, this.statics.aboveRoot, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.statics.seeThrough, this.castRoot);
     else this.root.addChild(...under, ...far, this.shadowRoot, this.entityRoot, this.edgeRoot, this.overRoot, this.statics.aboveRoot, this.castRoot);
+    if (options.groundShadowsOnly) {
+      this.root.setChildIndex(this.castRoot, this.root.getChildIndex(this.farOverRoot));
+      this.root.setChildIndex(this.shadowRoot, this.root.getChildIndex(this.farOverRoot));
+    }
     // Named for render diagnostics (PixiViewport's subtree report prefers pixi labels): the panel's
     // package-prebundle mangles class names, so unlabeled layers show up as `_Container2#0` etc.
     // yage's pixi typings predate display-object labels, so set them structurally.

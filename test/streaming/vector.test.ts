@@ -53,6 +53,17 @@ describe("strokePolyline", () => {
 });
 
 describe("clipMesh", () => {
+  it("preserves winding, boundary points and attributes after skipping a fully external triangle", () => {
+    const mesh = clipMesh({
+      positions: [-4, 0, -2, 1, -2, 0, 0, 0, 2, 0, 0, 2],
+      indices: [0, 1, 2, 5, 3, 4],
+      attributes: { uv: { size: 2, data: [0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6] } },
+    }, { minX: 0, minY: 0, maxX: 2, maxY: 2 });
+    expect(mesh.indices).toEqual([0, 1, 2]);
+    expect(mesh.positions).toEqual([0, 2, 0, 0, 2, 0]);
+    expect(mesh.attributes.uv.data).toEqual([5, 6, 1, 2, 3, 4]);
+  });
+
   it("splits a line crossing a chunk border into pieces that meet exactly", () => {
     const line = strokePolyline([{ x: -30, y: 7 }, { x: 50, y: 13 }], 3, { cap: "round" });
     const left = clipMesh(line, { minX: -100, minY: -100, maxX: 20, maxY: 100 });

@@ -58,6 +58,7 @@ test("source config uses exports, keeps caller settings, and dedupes transitive 
   assert.ok(config.server.fs.allow.includes("/explicit/shared"));
   assert.deepEqual(config.optimizeDeps.exclude, ["another-lib", "yage"]);
   assert.ok(config.optimizeDeps.include.includes("yage > lodash"));
+  assert.ok(config.optimizeDeps.include.includes("yage > @dimforge/rapier3d-deterministic-compat"));
   assert.ok(config.optimizeDeps.include.includes("minecs"));
 });
 

@@ -471,9 +471,9 @@ export const snapshotSlots = (world: World) => {
   return top + 1;
 };
 
-/** Longest run of back-to-back due ticks a fast lockstep host steps in one timer callback (ms). */
+/** Longest run of back-to-back due ticks a lockstep host steps in one timer callback (ms). */
 const LOCKSTEP_SLICE_MS = 8;
-/** Clock speeds above this (none a player picks: a skip, e.g. a taxi fare's) step lockstep ticks back to back. */
+/** Fast skips also poll and flush peer traffic within the slice. */
 const FAST_SPEED = 16;
 
 export class ChunkHost {
@@ -639,14 +639,17 @@ export class ChunkHost {
     clock[DUE] = performance.now();
     clock[SPEED] = this.speed;
     // Held by lockstep: the Limit or Done that frees it wakes the loop at once (made once, not per park).
+    const boundDebt = (now: number) => {
+      clock[DUE] = Math.max(clock[DUE], now - Math.min(100, 8 * clock[INTERVAL]));
+    };
     const wake = () => {
       this.parked = null;
       if (this.timer) clearTimeout(this.timer);
-      clock[DUE] = Math.max(clock[DUE], performance.now());
+      boundDebt(performance.now());
       this.timer = setTimeout(loop, Math.max(0, clock[DUE] - performance.now()));
     };
     // Run due ticks in a batch. A blocked host yields so a message-port peer can deliver Done.
-    const fast = () => {
+    const lockstep = () => {
       const interval = clock[INTERVAL];
       let now = performance.now();
       const until = now + LOCKSTEP_SLICE_MS;
@@ -654,20 +657,29 @@ export class ChunkHost {
       while (now < until && clock[DUE] <= now && clock[SPEED] === this.speed) {
         if (!this.tick()) {
           // A ring peer can publish Done while this callback runs. Bound idle polls even if it stalls.
-          if (this.tickCount < this.limit && polls++ < 64 && this.peerLinks[0]?.poll) {
+          if (clock[SPEED] > FAST_SPEED && this.tickCount < this.limit && polls++ < 64 && this.peerLinks[0]?.poll) {
             now = performance.now();
             continue;
           }
-          clock[DUE] = now + interval;
+          boundDebt(now);
           this.parked = wake;
-          this.timer = setTimeout(loop, this.tickCount >= this.limit ? 50 : 4);
+          const atLimit = this.tickCount >= this.limit;
+          this.timer = setTimeout(loop, atLimit ? 50 : 4);
+          // A poll-only ring would otherwise wait for the fallback timer. Only the authority
+          // can extend the limit, and only peers can unblock an outstanding Done.
+          if (atLimit) {
+            for (let i = 0; i < this.connections.length; i++) this.connections[i].transport.poll?.(true);
+          } else {
+            for (let i = 0; i < this.peerLinks.length; i++) this.peerLinks[i].poll?.(true);
+          }
           return;
         }
         polls = 0;
         clock[DUE] += interval;
         now = performance.now();
       }
-      if (clock[DUE] < now - interval) clock[DUE] = now;
+      // Recover ordinary timer jitter over subsequent slices. Bound debt after a long suspension.
+      boundDebt(now);
       this.timer = setTimeout(loop, Math.max(0, clock[DUE] - now));
     };
     const loop = () => {
@@ -683,26 +695,19 @@ export class ChunkHost {
         return;
       }
       clock[INTERVAL] = 1000 / (this.module.tickRate * clock[SPEED]);
-      if (this.lead > 0 && clock[SPEED] > FAST_SPEED) {
-        fast();
+      if (this.lead > 0) {
+        lockstep();
         return;
       }
       if (!this.tick()) {
         // Held by the campaign clock: wait for the slow host instead of skipping ahead.
         clock[DUE] = performance.now() + clock[INTERVAL];
-        if (this.lead > 0) {
-          this.parked = wake;
-          this.timer = setTimeout(loop, 50);
-          return;
-        }
         this.timer = setTimeout(loop, clock[INTERVAL]);
         return;
       }
       const interval = clock[INTERVAL];
       clock[DUE] += interval;
       const now = performance.now();
-      // In lockstep a tick is never skipped: behind, the clock slows instead.
-      if (this.lead > 0 && clock[DUE] < now - interval) clock[DUE] = now;
       // Fall behind gracefully: never queue a burst of catch-up ticks. Skip the missed tick
       // numbers instead, so the clock keeps to wall time and hosts started together agree on it;
       // each chunk's next step covers the skipped ticks.

@@ -191,6 +191,18 @@ describe("ChunkScene static instances", () => {
     scene.destroy();
   });
 
+  it.each([true, false])("keeps floor shadows below every roof LOD (roofDepth=%s)", roofDepth => {
+    const scene = new ChunkScene({ chunkSize: 100, style, roofDepth, groundShadowsOnly: true });
+    const floor = scene.root.children.indexOf(scene.decalRoot);
+    for (const shadow of [scene.castRoot, scene.shadowRoot]) {
+      const index = scene.root.children.indexOf(shadow);
+      expect(index).toBeGreaterThan(floor);
+      for (const roof of [scene.farOverRoot, scene.staticRoot, scene.overRoot])
+        expect(index).toBeLessThan(scene.root.children.indexOf(roof));
+    }
+    scene.destroy();
+  });
+
   it("draws decals and static parts between the ground and sprites, roofs on top, the sun's shadows over all, all lit", () => {
     const scene = new ChunkScene({ chunkSize: 100, style });
     const roots = scene.root.children;

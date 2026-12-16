@@ -27,6 +27,9 @@ import {
 import { Random } from "yage/schemas/core/Random";
 import type { Random as RandomType } from "yage/utils/rand";
 import "yage/systems";
+import { getPhysics3D, initPhysics3D, type Physics3DSaveState } from "yage/systems/physics3d/index";
+import { assetsFor } from "yage/systems/assets/AssetSystem";
+import { ModelResources } from "./Resources";
 import type { PhysicsSaveState } from "yage/systems/physics/Physics";
 import { PhysicsSystem } from "yage/systems/physics/Physics";
 import { MapSystem } from "yage/systems/map/Map";
@@ -57,6 +60,7 @@ export type GameModelState = {
   world: SerializedWorld | string;
   jsonWorld?: SerializedWorld;
   physics?: PhysicsSaveState;
+  physics3d?: Physics3DSaveState;
 };
 
 export type EjectedEntity = {
@@ -70,6 +74,7 @@ export type EjectedEntity = {
 };
 
 export type GameModel = World & {
+  readonly resources: ModelResources;
   inputManager: InputManager;
   roomId: string;
   seed: string;
@@ -430,10 +435,12 @@ export const GameModel = ({
   let sortedSystemsByComponent: Record<string, SystemImpl<any>[]>;
   let componentsBySystem: Record<string, string[]>;
   const refreshSystemLookups = () => {
+    // Minecs groups systems by query. Normalize those groups before
+    // sorting and testing individual queries for entity membership.
     sortedSystemsByCategory = Object.entries(componentsByCategory).reduce((acc, [category, components]) => {
       acc[parseInt(category)] = components
         .map((component) =>
-          getSystemsByType(world, component.type).sort(
+          getSystemsByType(world, component.type).flat().sort(
             (a, b) => (a.constructor as typeof SystemImpl).depth - (b.constructor as typeof SystemImpl).depth
           )
         )
@@ -443,7 +450,7 @@ export const GameModel = ({
     }, {} as Record<number, SystemImpl<any>[]>);
 
     sortedSystemsByComponent = componentList.reduce((acc, component) => {
-      acc[component.type] = getSystemsByType(world, component.type).sort(
+      acc[component.type] = getSystemsByType(world, component.type).flat().sort(
         (a, b) => (a.constructor as typeof SystemImpl).depth - (b.constructor as typeof SystemImpl).depth
       );
       return acc;
@@ -460,6 +467,7 @@ export const GameModel = ({
   refreshSystemLookups();
 
   const gameModel = Object.assign(world, {
+    resources: new ModelResources(),
     inputManager,
     roomId: roomId ?? "",
     seed: seed ?? "",
@@ -759,7 +767,11 @@ export const GameModel = ({
       if (entity === undefined) {
         return sortedSystemsByComponent[type] || [];
       }
-      return sortedSystemsByComponent[type].filter((system) => system.query.has(gameModel, entity));
+      return (sortedSystemsByComponent[type] || []).filter((system) => {
+        // Membership is lazy. Commit pending exits before dispatching between ticks.
+        system.query(gameModel);
+        return system.query.has(gameModel, entity);
+      });
     },
     runGlobalMods: (
       category: ComponentCategory,
@@ -918,6 +930,9 @@ export const GameModel = ({
       return allocateEntity();
     },
     removeEntity: (entity: number) => {
+      if (entityExists(world, entity) && gameModel.hasComponent("Physics3D", gameModel.coreEntity)) {
+        getPhysics3D(gameModel).removeEntity(entity);
+      }
       if (
         entityExists(world, entity) &&
         gameModel.hasComponent("Physics", gameModel.coreEntity) &&
@@ -943,9 +958,14 @@ export const GameModel = ({
           : serializeWorld(SerialMode.JSON, world),
         jsonWorld: flags.SERIALIZE_TO_BUFFER ? serializeWorld(SerialMode.JSON, world) : undefined,
         physics: physicsSystem?.save(),
+        ...(gameModel.hasComponent("Physics3D", gameModel.coreEntity)
+          ? { physics3d: getPhysics3D(gameModel).save() } : {}),
       };
     },
     deserializeState: async (state: GameModelState) => {
+      if (state.physics3d) await initPhysics3D();
+      if (gameModel.hasComponent("Physics3D", gameModel.coreEntity)) getPhysics3D(gameModel).cleanup();
+      assetsFor(gameModel)?.clear(gameModel);
       gameModel.coreEntity = state.core;
       gameModel.timeElapsed = state.timeElapsed;
       gameModel.frame = state.frame;
@@ -953,6 +973,11 @@ export const GameModel = ({
       deleteWorld(world);
 
       deserializeWorld(state.world, world);
+      if (state.physics3d && gameModel.hasComponent("Physics3D", state.core)) {
+        const physics3d = getPhysics3D(gameModel);
+        physics3d.restore(state.physics3d);
+      }
+      assetsFor(gameModel)?.reload(gameModel);
 
       if (state.physics && gameModel.hasComponent("Physics", state.core)) {
         const physicsSystem = getSystem(gameModel, PhysicsSystem);
@@ -968,12 +993,16 @@ export const GameModel = ({
       if (gameModel.hasComponent("Physics", gameModel.coreEntity)) {
         gameModel.getSystem(PhysicsSystem).cleanup?.();
       }
+      const physics3d = gameModel.hasComponent("Physics3D", gameModel.coreEntity)
+        ? getPhysics3D(gameModel) : undefined;
       const entities = [...world.entitySparseSet.dense].sort((a, b) => b - a);
       for (const entity of entities) {
         if (entityExists(world, entity)) {
           gameModel.removeEntity(entity);
         }
       }
+      physics3d?.cleanup();
+      gameModel.resources.clear();
       deleteWorld(world);
       gameModel.destroyed = true;
     },

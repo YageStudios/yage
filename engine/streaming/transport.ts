@@ -34,9 +34,10 @@ export interface ChunkTransport {
   onMessageAt?(handler: (buffer: Uint8Array, offset: number, length: number) => void): void;
   /**
    * Reads what has arrived now (a ring's messages, see portTransport `ring`). An owner that calls
-   * it every frame is read then and posted nothing; one that doesn't is woken by a message event.
+   * it every frame is read then and posted nothing. Pass true on the last poll before sleeping
+   * to request a doorbell on the next publication.
    */
-  poll?(): void;
+  poll?(park?: boolean): void;
   /** Publishes what this task has sent so far now, not at the task's end (a host stepping several ticks in one task). */
   flush?(): void;
   close?(): void;
@@ -243,6 +244,7 @@ const H_W = 0;
 const H_R = 1;
 const H_BELL = 2;
 const H_POLLS = 3;
+const PARKED = -1;
 const H_BLOCKED = 4;
 /** A ring's record space; a message over half of it goes out of band. */
 const RING_BYTES = 1 << 20;
@@ -412,7 +414,7 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
       lastPolls = polls;
       quiet = 0;
     } else if (quiet < QUIET_FLUSHES) quiet++;
-    if ((quiet >= QUIET_FLUSHES || stalled.length) && Atomics.compareExchange(head, H_BELL, 0, 1) === 0) port.postMessage(BELL);
+    if ((polls === PARKED || quiet >= QUIET_FLUSHES || stalled.length) && Atomics.compareExchange(head, H_BELL, 0, 1) === 0) port.postMessage(BELL);
   };
   const ringSend = (source: Uint8Array, offset: number, length: number) => {
     if (!outHead) setupRing();
@@ -565,10 +567,11 @@ export const portTransport = (port: PortLike, onControl?: (data: unknown, event:
         if (outHead) flushRing();
       } else flush();
     },
-    poll() {
+    poll(park = false) {
       if (!inHead) return;
       polls = (polls + 1) & 0x3fffffff;
-      Atomics.store(inHead, H_POLLS, polls);
+      // Arm before reading W. A racing publication is either read here or sees PARKED.
+      Atomics.store(inHead, H_POLLS, park ? PARKED : polls);
       readRing();
     },
     onMessage(next) {

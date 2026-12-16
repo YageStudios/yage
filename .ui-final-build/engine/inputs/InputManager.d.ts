@@ -74,6 +74,15 @@ export declare class InputManager {
         x: number;
         y: number;
     };
+    clearPointerState(): void;
+    copyPointerState(target: {
+        mousePosition: {
+            x: number;
+            y: number;
+        };
+        buttons: number;
+        mouseActive: boolean;
+    }): void;
     getPointerState(): PointerState;
     constructor(combineKeyMaps?: boolean);
     toKeyMap(obj: {

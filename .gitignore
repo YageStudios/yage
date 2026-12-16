@@ -32,3 +32,5 @@ vite.config.js.timestamp*
 .local/
 
 .audio-build/
+tmp/
+.claude/worktrees/

@@ -220,6 +220,7 @@ void main() {
 `;
 const fragment = `
 precision highp float;
+uniform float uFloorOnly;
 uniform sampler2D uTops;
 uniform vec2 uView;
 uniform float uRes;
@@ -245,6 +246,10 @@ void main() {
     }
   }
   vec2 p = vec2(at.x, uView.y * uRes - at.y) / uRes;
+  if (uFloorOnly > 0.5) {
+    gl_FragColor = vec4(1.0, 0.0, 0.0, sunShade(p, 0.0, 0.5, -1.0));
+    return;
+  }
   // The G-buffer is upside down, as the screen is (its depth orders as the scene's does).
   vec4 top = floor(texture2D(uTops, vec2(p.x / uView.x, 1.0 - p.y / uView.y)) * 255.0 + 0.5);
   // A face turned from the sun: as its art draws it.
@@ -745,7 +750,7 @@ export class ShadowPass extends PIXI.Container {
   private readonly coarser: PIXI.Mesh<PIXI.Shader>;
 
   /** `roofsUnder`: the roofs draw under the sprites, depth-sorted (ChunkScene's `roofDepth`); else over them. */
-  constructor(private readonly roofsUnder = false) {
+  constructor(private readonly roofsUnder = false, readonly groundOnly = false) {
     super();
     this.eventMode = "none";
     this.addChild(this.heights, this.tops, this.surfaces, this.casts);
@@ -753,7 +758,7 @@ export class ShadowPass extends PIXI.Container {
     program ??= PIXI.Program.from(vertex, fragment, "yage-shadow-pass");
     // The whole screen, in clip space.
     const geometry = new PIXI.Geometry().addAttribute("aVertexPosition", [-1, -1, 1, -1, 1, 1, -1, 1], 2, false, GL_FLOAT as PIXI.TYPES).addIndex([0, 1, 2, 0, 2, 3]);
-    const shader = new PIXI.Shader(program, { uSunHeights: this.heightBuffer, uTops: this.topBuffer, uView: this.view, uRes: 1, uSunCoarse: this.coarseBuffer, uSunCoarseSize: this.coarseSize, uSunCoarser: this.coarserBuffer, uSunCoarserSize: this.coarserSize, uSunFrame: this.frame, uSunScale: 1, uSunReach: this.reach, uFrac: this.frac, uPrev: this.shades[1], uPrevSize: this.prevSize, uPrevFrac: this.prevFrac, uShift: this.shift, uReuse: 0 });
+    const shader = new PIXI.Shader(program, { uSunHeights: this.heightBuffer, uTops: this.topBuffer, uFloorOnly: groundOnly ? 1 : 0, uView: this.view, uRes: 1, uSunCoarse: this.coarseBuffer, uSunCoarseSize: this.coarseSize, uSunCoarser: this.coarserBuffer, uSunCoarserSize: this.coarserSize, uSunFrame: this.frame, uSunScale: 1, uSunReach: this.reach, uFrac: this.frac, uPrev: this.shades[1], uPrevSize: this.prevSize, uPrevFrac: this.prevFrac, uShift: this.shift, uReuse: 0 });
     this.quad = new PIXI.Mesh(geometry, shader);
     blurProgram ??= PIXI.Program.from(vertex, blurFragment, "yage-shadow-blur");
     this.blur = new PIXI.Mesh(geometry, new PIXI.Shader(blurProgram, { uShade: this.shades[0], uSize: this.shadeSize, uBlur: 1, uDir: this.blurDir }));
@@ -770,7 +775,7 @@ export class ShadowPass extends PIXI.Container {
   }
 
   render(renderer: PIXI.Renderer) {
-    if (!this.visible || this.darkness <= 0.002 || !(anyShown(this.heights.children) || anyShown(this.casts.children))) return;
+    if (!this.visible || this.worldAlpha <= 0 || this.darkness <= 0.002 || !(anyShown(this.heights.children) || anyShown(this.casts.children))) return;
     const { width, height } = renderer.screen;
     // Screen px per world px, where the camera and this pass's parents put the instances.
     const m = renderer.projection.projectionMatrix;
@@ -796,7 +801,7 @@ export class ShadowPass extends PIXI.Container {
     frame.width = shadowFrameSize(width + toward + edge);
     frame.height = shadowFrameSize(height + toward + below + edge);
     size(this.heightBuffer, frame.width, frame.height);
-    size(this.topBuffer, width, height);
+    if (!this.groundOnly) size(this.topBuffer, width, height);
     size(this.castBuffer, width, height);
     const bw = Math.ceil(width * SHADE_SCALE) + 1, bh = Math.ceil(height * SHADE_SCALE) + 1;
     size(this.blurredBuffer, bw, bh);
@@ -808,8 +813,8 @@ export class ShadowPass extends PIXI.Container {
     this.shadeScale[0] = scale;
     if (!this.printed(prints.heights, still, HEIGHTS)) this.heightsStale = true;
     const heightsContent = this.contentSame;
-    if (!this.printed(prints.tops, still, TOPS)) this.topsStale = true;
-    const topsContent = this.contentSame;
+    if (!this.groundOnly && !this.printed(prints.tops, still, TOPS)) this.topsStale = true;
+    const topsContent = this.groundOnly || this.contentSame;
     if (this.printed(prints.casts, still, CASTS)) this.drawn.kept.casts++;
     else {
       this.drawn.casts++;
@@ -838,10 +843,10 @@ export class ShadowPass extends PIXI.Container {
         this.heightsStale = false;
         this.drawHeights(renderer, frame);
       } else this.drawn.kept.heights++;
-      if (this.topsStale) {
+      if (!this.groundOnly && this.topsStale) {
         this.topsStale = false;
         this.drawTops(renderer, width, height);
-      } else this.drawn.kept.tops++;
+      } else if (!this.groundOnly) this.drawn.kept.tops++;
       const next = this.shades[1 - this.shadeAt];
       size(next, bw, bh);
       const uniforms = this.quad.shader.uniforms;
@@ -883,7 +888,7 @@ export class ShadowPass extends PIXI.Container {
     }
     const lay = this.lay.shader.uniforms;
     lay.uRes = renderer.view.width / width;
-    lay.uDarkness = this.darkness * faded;
+    lay.uDarkness = this.darkness * faded * this.worldAlpha;
     this.lay.render(renderer);
     renderer.batch.flush();
     this.renderer = null;

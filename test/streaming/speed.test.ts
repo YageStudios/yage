@@ -36,6 +36,46 @@ describe("host clock speed", () => {
     host.stop();
   });
 
+  test("a late normal-speed timer plays every due tick within the authority limit", () => {
+    vi.useFakeTimers();
+    const host = new ChunkHost({ ...testModule({}), tickRate: 60, lockstep: 1 });
+    const [client, side] = memoryTransportPair();
+    host.attach(side);
+    client.send(encodeLimit(4));
+    const wall = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      host.start();
+      vi.advanceTimersToNextTimer();
+      expect(host.tickCount).toBe(1);
+      wall.mockReturnValue(75);
+      vi.advanceTimersToNextTimer();
+      expect(host.tickCount).toBe(4);
+      vi.advanceTimersByTime(200);
+      expect(host.tickCount).toBe(4);
+    } finally { host.stop(); wall.mockRestore(); }
+  });
+
+  test("a short authority stall wakes the parked ring and recovers every due tick", () => {
+    vi.useFakeTimers();
+    const host = new ChunkHost({ ...testModule({}), tickRate: 60, lockstep: 1 });
+    const [client, side] = memoryTransportPair();
+    const poll = vi.fn();
+    host.attach({ ...side, poll });
+    client.send(encodeLimit(1));
+    const wall = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      host.start();
+      vi.advanceTimersToNextTimer();
+      wall.mockReturnValue(18);
+      vi.advanceTimersToNextTimer();
+      expect(poll).toHaveBeenLastCalledWith(true);
+      wall.mockReturnValue(75);
+      client.send(encodeLimit(6));
+      vi.advanceTimersToNextTimer();
+      expect(host.tickCount).toBe(5);
+    } finally { host.stop(); wall.mockRestore(); }
+  });
+
   test("a fast host parks until its stalled peer reports the next tick", () => {
     vi.useFakeTimers();
     const host = new ChunkHost(testModule({ "0,0": [] }));

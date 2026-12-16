@@ -10,7 +10,7 @@ const clientConditions = ["module", "browser", "development|production"];
 // YAGE itself stays unoptimized so Vite can transform its globs. Its browser
 // dependencies still need CJS conversion / shared optimized chunks.
 const browserDependencies = [
-  "@dimforge/rapier2d-deterministic-compat", "@json-editor/json-editor", "@pixi/sound",
+  "@dimforge/rapier2d-deterministic-compat", "@dimforge/rapier3d-deterministic-compat", "@json-editor/json-editor", "@pixi/sound",
   "ajv", "deep-object-diff", "js-base64", "l1-path-finder", "lodash", "nanoid",
   "ndarray", "peerjs", "pixi-spine", "pixi-viewport", "poly-decomp", "seedrandom",
   "socket.io-client", "toastify-js", "toposort", "url",

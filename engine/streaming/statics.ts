@@ -6,7 +6,8 @@
  *    and culled with the chunk;
  *  - static instances: objects placed at any world position and angle (building prefabs), built
  *    in their own local frame. An instance can be listed by every chunk it overlaps under one
- *    stable id: it is built once, on its first listing, and destroyed when no chunk lists it.
+ *    stable id: it is built once, on its first listing, and destroyed when no chunk lists it (or kept,
+ *    detached, for a relisting: ChunkScene's `keepStatics`).
  *    Each has an `under` part (floors, walls; under every sprite) and an optional `over` part
  *    (roofs; over every sprite, so it can fade when someone is inside).
  *
@@ -146,6 +147,19 @@ const place = (c: PIXI.Container, s: StaticSpec) => {
   c.position.set(s.x, s.y);
   c.rotation = s.angle;
 };
+
+/** Destroys an instance's built parts. */
+const destroyParts = (item: StaticInstance) => {
+  item.under.destroy({ children: true });
+  item.over.destroy({ children: true });
+  item.above?.destroy({ children: true });
+  item.occluder?.destroy();
+  item.heights.destroy({ children: true });
+  item.tops.destroy({ children: true });
+};
+
+/** Whether a listing puts an instance where a kept one stands (same place, size and turn). */
+const samePlace = (a: StaticSpec, b: StaticSpec) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h && a.angle === b.angle;
 
 const EMISSIVE = new WeakSet<PIXI.DisplayObject>();
 /** Marks what gives light (a lit window, neon, a lamp's glow): the scene's tint never dims it or what it holds. */
@@ -664,13 +678,13 @@ class SeeThrough extends PIXI.Container {
       const framebuffer = renderer.framebuffer.current;
       const width = framebuffer?.width ?? gl.drawingBufferWidth;
       const height = framebuffer?.height ?? gl.drawingBufferHeight;
-      if (!this.street) {
-        // WebGL 1 cannot copy an RGB default framebuffer into an RGBA texture.
-        const rgbScreen = renderer.context.webGLVersion === 1 && !gl.getContextAttributes()?.alpha;
-        this.street = PIXI.RenderTexture.create({
-          width, height, resolution: 1, scaleMode: PIXI.SCALE_MODES.NEAREST,
-          format: rgbScreen ? PIXI.FORMATS.RGB : PIXI.FORMATS.RGBA,
-        });
+      // A multisampled screen must resolve to its own color format. WebGL 1
+      // also requires a compatible target for the copy from an opaque screen.
+      const format = framebuffer?.colorTextures[0]?.format ??
+        (gl.getContextAttributes()?.alpha === false ? PIXI.FORMATS.RGB : PIXI.FORMATS.RGBA);
+      if (this.street?.baseTexture.format !== format) {
+        this.street?.destroy(true);
+        this.street = PIXI.RenderTexture.create({ width, height, resolution: 1, scaleMode: PIXI.SCALE_MODES.NEAREST, format });
       }
       if (this.street.width !== width || this.street.height !== height) this.street.resize(width, height);
       if (renderer.context.webGLVersion === 2) {
@@ -1132,6 +1146,14 @@ export class StaticSet {
   /** Zoomed out to sparse: `detail` instances are left out (ChunkScene `sparse`). */
   private sparse = false;
 
+  /**
+   * Built instances no chunk lists any more, kept whole (detached) for when a chunk lists them again, oldest
+   * first: a zoom out and back (every chunk let go, then listed again) finds its buildings still built instead
+   * of building them all again. At most `keepReleased`; past it the oldest are destroyed. 0 keeps none.
+   */
+  private readonly parked = new Map<string | number, StaticInstance>();
+  keepReleased = 0;
+
   /** Listed instances whose parts are not built yet (lazy only). */
   private readonly unbuilt = new Set<StaticInstance>();
   /** The instances listed and not built yet (FarBake holds a chunk's picture on them). */
@@ -1207,7 +1229,7 @@ export class StaticSet {
     const held = this.byChunk.get(key);
     if (held) for (const item of [...held]) if (!ids.has(item.spec.id)) this.release(item, key);
     for (const spec of specs) {
-      let item = this.items.get(spec.id);
+      let item = this.items.get(spec.id) ?? this.revive(spec);
       if (!item) {
         const under = new PIXI.Container();
         const over = new PIXI.Container();
@@ -1397,22 +1419,65 @@ export class StaticSet {
     const listed = this.byChunk.get(key);
     if (listed?.delete(item) && !listed.size) this.byChunk.delete(key);
     if (item.holders.size) return;
-    item.under.destroy({ children: true });
     this.seeThrough.drop(item);
-    item.over.destroy({ children: true });
-    item.above?.destroy({ children: true });
-    if (item.occluder) {
-      this.shadow?.occluders.delete(item.occluder);
-      item.occluder.destroy();
-    }
-    item.heights.destroy({ children: true });
-    item.tops.destroy({ children: true });
+    if (item.occluder) this.shadow?.occluders.delete(item.occluder);
+    if (this.keepReleased > 0 && !this.unbuilt.has(item)) this.park(item);
+    else destroyParts(item);
     this.far?.remove(item);
     this.items.delete(item.spec.id);
     this.index(item, false);
     this.unbuilt.delete(item);
     // Left in the cull's lists until they turn over: marked gone, they are passed by.
     (item as Looked).looked = GONE;
+  }
+
+  /** Detaches a built instance no chunk lists, keeping it for `revive`; the oldest past `keepReleased` go. */
+  private park(item: StaticInstance) {
+    for (const part of [item.under, item.over, item.heights, item.tops, item.above, item.occluder]) part?.parent?.removeChild(part);
+    this.parked.delete(item.spec.id);
+    this.parked.set(item.spec.id, item);
+    if (this.parked.size <= this.keepReleased) return;
+    for (const [id, old] of this.parked) {
+      this.parked.delete(id);
+      destroyParts(old);
+      if (this.parked.size <= this.keepReleased) break;
+    }
+  }
+
+  /** The kept instance `spec` lists again, put back as it was (null: none kept, or kept somewhere else). */
+  private revive(spec: StaticSpec): StaticInstance | undefined {
+    const item = this.parked.get(spec.id);
+    if (!item) return undefined;
+    this.parked.delete(spec.id);
+    if (!samePlace(item.spec, spec)) {
+      destroyParts(item);
+      return undefined;
+    }
+    (item as { spec: StaticSpec }).spec = spec;
+    (item as Looked).looked = 0;
+    this.items.set(spec.id, item);
+    this.index(item, true);
+    if (spec.z !== undefined) this.stackFresh.push(item);
+    this.fresh[this.freshCount++] = item as Looked;
+    this.attach(this.underRoot, item, "under");
+    this.attach(this.overRoot, item, "over");
+    if (this.shadow) {
+      this.attach(this.shadow.heights, item, "heights");
+      this.attach(this.shadow.tops, item, "tops");
+    }
+    if (item.above) this.aboveRoot.addChild(item.above);
+    if (item.occluder) {
+      this.occluders.addChild(item.occluder);
+      this.shadow?.occluders.add(item.occluder);
+    }
+    tintTree(item.under, this.tint);
+    tintTree(item.over, this.tint);
+    if (item.above) tintTree(item.above, this.tint);
+    if (!spec.detail) {
+      this.far?.add(item);
+      this.far?.changed(item);
+    }
+    return item;
   }
 
   /** Adds `item` to (or takes it from) every lookup cell its bounds reach. */
@@ -1821,13 +1886,10 @@ export class StaticSet {
     this.seeThrough.clearDrivingCorridor();
     for (const item of this.items.values()) {
       this.seeThrough.drop(item);
-      item.under.destroy({ children: true });
-      item.over.destroy({ children: true });
-      item.above?.destroy({ children: true });
-      item.occluder?.destroy();
-      item.heights.destroy({ children: true });
-      item.tops.destroy({ children: true });
+      destroyParts(item);
     }
+    for (const item of this.parked.values()) destroyParts(item);
+    this.parked.clear();
     this.items.clear();
     this.cells.clear();
     this.cellCount = 0;

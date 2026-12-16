@@ -319,6 +319,31 @@ describe("port ring", () => {
     receiver.close?.();
   });
 
+  it("wakes a parked poller on the very next limit, even if publication races the park", async () => {
+    const channel = new MessageChannel();
+    const sender = portTransport(channel.port1, undefined, { batch: true, ring: true });
+    const receiver = portTransport(channel.port2);
+    const received: number[] = [];
+    receiver.onMessage(bytes => received.push(bytes[0]));
+    try {
+      sender.send(Uint8Array.of(1));
+      await settle();
+      receiver.poll?.();
+      receiver.poll?.(true);
+      sender.send(Uint8Array.of(2));
+      await settle();
+      expect(received).toEqual([1, 2]);
+      receiver.poll?.();
+      sender.send(Uint8Array.of(3));
+      sender.flush?.();
+      receiver.poll?.(true);
+      expect(received).toEqual([1, 2, 3]);
+    } finally {
+      sender.close?.();
+      receiver.close?.();
+    }
+  });
+
   it("posts nothing to a receiver that polls", async () => {
     const channel = new MessageChannel();
     const posts = watchPosts(channel.port1);

@@ -28,6 +28,28 @@ describe("ChunkScene poses", () => {
     scene.destroy();
   });
 
+  it("offsets a companion in the draw buffers, follows its gid and restores the original coordinates", () => {
+    const scene = new ChunkScene({ chunkSize: 2048, style });
+    try {
+      const snap = createSnapshot(0, 0, 1, 2);
+      snap.gid.set([10,11]); snap.x.set([80,160]); snap.y.set([40,80]);
+      scene.push(snap,0);
+      const layer = scene.view(0,0).layer!;
+      const xs = () => Array.from(layer.geometry.getBuffer("aCurX").data as Int16Array);
+      layer.offsetCompanion(11,-2,0);
+      expect(xs()).toEqual([80,144]);
+      expect([...snap.x]).toEqual([80,160]);
+      scene.place(10,30,40);
+      expect(xs()).toEqual([240,144]);
+      const next = createSnapshot(0,0,2,2);
+      next.gid.set([11,10]); next.x.set([170,80]);
+      scene.push(next,50); layer.interpolate(Infinity);
+      expect(xs()).toEqual([154,240]);
+      layer.offsetCompanion(-1);
+      expect(xs()).toEqual([170,240]);
+    } finally { scene.destroy(); }
+  });
+
   it("poses one entity by gid wherever its slot is, over its slot pose, until let go", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style });
     const first = createSnapshot(0, 0, 1, 3);
@@ -47,6 +69,20 @@ describe("ChunkScene poses", () => {
     expect([...layer.poseArray]).toEqual([0, 0, 7, 0, 0, 0]);
     scene.poseEntity(-1);
     expect([...layer.poseArray]).toEqual([0, 0, 1, 0.5, 0, 0]);
+    scene.destroy();
+  });
+
+  it("applies and clears prop opacity without moving the prop to another floor", () => {
+    const scene = new ChunkScene({ chunkSize: 2048, style, props: style });
+    scene.setProps(0, 0, createSnapshot(0, 0, 1, 2));
+    const props = scene.view(0, 0).props!;
+    props.filterPoses = (_snapshot, data) => { data[0] = POSE.Translucent; data[1] = .9; };
+    props.invalidatePoses();
+    expect([...props.poseArray]).toEqual([POSE.Translucent, Math.fround(.9), POSE.Stand, 0]);
+    expect(poseStorey(POSE.Translucent, .9)).toBe(0);
+    props.filterPoses = undefined;
+    props.invalidatePoses();
+    expect([...props.poseArray]).toEqual([0, 0, 0, 0]);
     scene.destroy();
   });
 

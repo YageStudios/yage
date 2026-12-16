@@ -177,29 +177,49 @@ export const clipMesh = (mesh: VectorMesh, rect: Rect): VectorMesh => {
     [1, 1, rect.minY],
     [1, -1, rect.maxY],
   ];
+  // Only triangles crossing a boundary need temporary interpolation records.
+  const positions = mesh.positions;
+  const sources = names.map(name => mesh.attributes[name].data);
+  const targets = names.map(name => out.attributes[name].data);
   for (let t = 0; t < mesh.indices.length; t += 3) {
-    let poly = [vertex(mesh.indices[t]), vertex(mesh.indices[t + 1]), vertex(mesh.indices[t + 2])];
-    const inside = poly.every((v) => v[0] >= rect.minX && v[0] <= rect.maxX && v[1] >= rect.minY && v[1] <= rect.maxY);
-    if (!inside) {
-      for (const [axis, sign, bound] of planes) {
-        const next: number[][] = [];
-        for (let i = 0; i < poly.length; i++) {
-          const a = poly[i];
-          const b = poly[(i + 1) % poly.length];
-          const da = (a[axis] - bound) * sign;
-          const db = (b[axis] - bound) * sign;
-          if (da >= 0) next.push(a);
-          if ((da >= 0) !== (db >= 0)) {
-            const k = da / (da - db);
-            const v = new Array<number>(width);
-            for (let c = 0; c < width; c++) v[c] = a[c] + (b[c] - a[c]) * k;
-            v[axis] = bound;
-            next.push(v);
-          }
+    const a = mesh.indices[t], b = mesh.indices[t + 1], c = mesh.indices[t + 2];
+    const left = Math.min(positions[a * 2], positions[b * 2], positions[c * 2]);
+    const right = Math.max(positions[a * 2], positions[b * 2], positions[c * 2]);
+    const top = Math.min(positions[a * 2 + 1], positions[b * 2 + 1], positions[c * 2 + 1]);
+    const bottom = Math.max(positions[a * 2 + 1], positions[b * 2 + 1], positions[c * 2 + 1]);
+    if (right < rect.minX || bottom < rect.minY || left > rect.maxX || top > rect.maxY) continue;
+    if (left >= rect.minX && top >= rect.minY && right <= rect.maxX && bottom <= rect.maxY) {
+      const base = out.positions.length / 2;
+      for (let j = t; j < t + 3; j++) {
+        const index = mesh.indices[j];
+        out.positions.push(positions[index * 2], positions[index * 2 + 1]);
+        for (let n = 0; n < names.length; n++) {
+          const start = index * sizes[n];
+          for (let k = 0; k < sizes[n]; k++) targets[n].push(sources[n][start + k]);
         }
-        poly = next;
-        if (poly.length < 3) break;
       }
+      out.indices.push(base, base + 1, base + 2);
+      continue;
+    }
+    let poly = [vertex(a), vertex(b), vertex(c)];
+    for (const [axis, sign, bound] of planes) {
+      const next: number[][] = [];
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i];
+        const b = poly[(i + 1) % poly.length];
+        const da = (a[axis] - bound) * sign;
+        const db = (b[axis] - bound) * sign;
+        if (da >= 0) next.push(a);
+        if ((da >= 0) !== (db >= 0)) {
+          const k = da / (da - db);
+          const v = new Array<number>(width);
+          for (let c = 0; c < width; c++) v[c] = a[c] + (b[c] - a[c]) * k;
+          v[axis] = bound;
+          next.push(v);
+        }
+      }
+      poly = next;
+      if (poly.length < 3) break;
     }
     if (poly.length < 3) continue;
     const ids = poly.map(emit);
