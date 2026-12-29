@@ -1,6 +1,7 @@
 import { composedParent, composedContains, composedClosest, composedOrder } from "./dom";
 import type { Direction, NavigationAction } from "./nodes";
 import type { Dispose } from "./reactive";
+import { empty } from "../../utils/empty";
 
 export interface Rect { left: number; top: number; right: number; bottom: number; }
 export interface FocusEntry {
@@ -78,6 +79,8 @@ export class FocusManager {
   private virtuals = new Set<VirtualFocus>();
   private cancel?: () => void;
   private pendingRepair = new Set<number>();
+  /** The UI element holding native (player 0) focus, or undefined once focus left the UI. */
+  private domFocus?: HTMLElement;
   constructor(readonly host: HTMLElement, private beforeRead: () => void = () => {}, private externalAllowed: () => boolean = () => true) {}
   setCancelHandler(handler: () => void): void { this.cancel = handler; }
   register(entry: FocusEntry): Dispose {
@@ -86,10 +89,27 @@ export class FocusManager {
     entry.element.dataset.uifFocusId = entry.id;
     return () => {
       if (this.entries.get(entry.id) !== entry) return;
-      for (const [player, id] of [...this.focused]) if (id === entry.id) { this.setCurrent(player, undefined); this.pendingRepair.add(player); }
+      for (const [player, id] of [...this.focused]) if (id === entry.id) {
+        this.setCurrent(player, undefined);
+        if (this.refocuses(player, entry.element)) this.pendingRepair.add(player);
+      }
       this.entries.delete(entry.id);
       delete entry.element.dataset.uifFocusId;
     };
+  }
+  /** Runtime focusin: native focus is on `element` inside the UI. */
+  noteFocusIn(element: HTMLElement): void { this.domFocus = element; }
+  /** Runtime focusout: native focus moved to `next` (null when it left the document's focusable elements). */
+  noteFocusOut(next: Element | null): void { if (!next || !composedContains(this.host, next as HTMLElement)) this.domFocus = undefined; }
+  /** Drops `player`'s current control (and its focus marker) without moving focus anywhere. */
+  release(player = 0): void { this.setCurrent(player, undefined); }
+  /**
+   * Whether losing `element` should move player 0's native focus to another control. Only when
+   * native focus was on it (or inside it), or a modal holds focus: a game that blurred the UI to
+   * keep its keys must not get focus pulled back. Controller players (> 0) always repair.
+   */
+  private refocuses(player: number, element: HTMLElement): boolean {
+    return player !== 0 || this.modals.length > 0 || (!!this.domFocus && composedContains(element, this.domFocus));
   }
   registerVirtual(controller: VirtualFocus): Dispose { this.virtuals.add(controller); return () => this.virtuals.delete(controller); }
   get currentModal(): HTMLElement | undefined { return this.modals[this.modals.length - 1]?.element; }
@@ -145,15 +165,29 @@ export class FocusManager {
   }
   repair(): void {
     // No explicit geometry reads: run only after structural/property commits.
-    for (const player of [...this.pendingRepair]) { this.pendingRepair.delete(player); this.first(player); }
-    for (const [player, id] of [...this.focused]) {
-      const entry = this.entries.get(id);
+    // Stable copies in kept arrays (what's iterated may change under first/setCurrent): no spread per frame.
+    const players = this.repairPlayers, ids = this.repairIds;
+    if (this.pendingRepair.size) {
+      this.pendingRepair.forEach(this.takePlayer);
+      for (let i = 0; i < players.length; i++) { this.pendingRepair.delete(players[i]); this.first(players[i]); }
+      empty(players);
+    }
+    if (!this.focused.size) return;
+    this.focused.forEach(this.takeFocused);
+    for (let i = 0; i < players.length; i++) {
+      const player = players[i], entry = this.entries.get(ids[i]);
       if (!entry || !this.allows(entry.element, player)) {
         this.setCurrent(player, undefined);
-        this.first(player);
+        if (!entry || this.refocuses(player, entry.element)) this.first(player);
       }
     }
+    empty(players);
+    empty(ids);
   }
+  private readonly repairPlayers: number[] = [];
+  private readonly repairIds: string[] = [];
+  private readonly takePlayer = (player: number) => { this.repairPlayers.push(player); };
+  private readonly takeFocused = (id: string, player: number) => { this.repairPlayers.push(player); this.repairIds.push(id); };
   navigate(action: NavigationAction, player = 0): boolean {
     this.beforeRead();
     this.repair();
@@ -204,23 +238,29 @@ export class FocusManager {
     target.dispatchEvent(new EventClass(type, { bubbles: true, composed: true, cancelable: true, detail: { player } }));
     return true;
   }
-  pushModal(element: HTMLElement, autoFocus = true): Dispose {
+  /**
+   * Holds focus in `element` until the returned function pops it, which restores each player's
+   * previous control (or the first one). `restoreNative: false` leaves player 0 with no control:
+   * native focus was outside the UI when the modal opened and goes back there instead.
+   */
+  pushModal(element: HTMLElement, autoFocus = true): (restoreNative?: boolean) => void {
     const modal = { element, previous: new Map(this.focused) };
     this.modals.push(modal);
     if (autoFocus) for (const player of new Set([0, ...this.focused.keys()])) {
       this.setCurrent(player, undefined);
       this.first(player, element);
     }
-    return () => {
+    return (restoreNative = true) => {
       const top = this.modals[this.modals.length - 1] === modal;
       this.modals = this.modals.filter(item => item !== modal);
       if (!top) return;
       for (const player of new Set([0, ...this.focused.keys(), ...modal.previous.keys()])) {
         this.setCurrent(player, undefined);
+        if (player === 0 && !restoreNative) continue;
         const previous = modal.previous.get(player);
         if (!previous || !this.focus(previous, player)) this.first(player);
       }
     };
   }
-  dispose(): void { this.entries.clear(); this.focused.clear(); this.modals = []; this.virtuals.clear(); this.pendingRepair.clear(); }
+  dispose(): void { this.domFocus = undefined; this.entries.clear(); this.focused.clear(); this.modals = []; this.virtuals.clear(); this.pendingRepair.clear(); }
 }

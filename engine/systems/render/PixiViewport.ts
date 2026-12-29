@@ -6,6 +6,33 @@ import { PixiViewport, PixiViewportCleanup } from "yage/schemas/render/PixiViewp
 import * as PIXI from "pixi.js";
 import { DEPTHS } from "yage/constants/enums";
 import { setGlobalSingleton } from "yage/global";
+import { installPackedBatchColors } from "./packed-batch-colors";
+import { installRunnerAdd } from "./runner-add";
+import { installTaggedAlpha } from "./tagged-alpha";
+import { installColorNoGarbage, installPackNoGarbage } from "./color-no-garbage";
+import { installPixiNoGarbage } from "./pixi-no-garbage";
+import { GpuTimer, type GpuTimerReport } from "./gpu-timer";
+
+export interface PixiViewportOptions {
+  /** Hold scene drawing behind a loading screen while the model continues preparing. Default: render every frame. */
+  renderWhen?: (gameModel: ReadOnlyGameModel) => boolean;
+  /** Renderer clear colour (e.g. 0x10140f). Default: Pixi's default (black). */
+  background?: number;
+  /** Keep the drawing buffer between frames (needed for canvas screenshots). Default true. */
+  preserveDrawingBuffer?: boolean;
+  /** Scale the view so 1920 world units span the screen width. false keeps zoom 1. Default true. */
+  baseZoom?: boolean;
+  /** Keep Pixi's accessibility plugin (it adds a DOM overlay and listens to Tab). Default true. */
+  accessibility?: boolean;
+  /**
+   * Use this application instead of creating one. The caller owns its canvas, placement and size
+   * (the viewport follows `renderer.screen`), and it is not destroyed with the last viewport.
+   * `background`/`preserveDrawingBuffer` are then the caller's to set.
+   */
+  app?: PIXI.Application;
+  /** Create the app with Pixi's resizeTo (e.g. window): the canvas fills it and the viewport follows `renderer.screen`. */
+  resizeTo?: Window | HTMLElement;
+}
 
 @System(PixiViewport)
 export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
@@ -17,6 +44,38 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
   private static instanceCount = 0;
   private static activeRoomId = "";
   private static drawLogCount = 0;
+  private static options: PixiViewportOptions = {};
+  private static gpuTimer?: GpuTimer;
+  private static diagnostics = false;
+  private static nextGpuSample = 0;
+  private static samplingGpu = false;
+  private static releasePackedBatchColors?: () => void;
+
+  /** Configure the shared Pixi app. Call before the first PixiViewport entity is created. */
+  static configure(options: PixiViewportOptions): void {
+    if (PixiViewportSystem.pixiApp) throw new Error("PixiViewportSystem.configure must run before the first PixiViewport is created");
+    PixiViewportSystem.options = { ...options };
+  }
+
+  /** The shared Pixi application (undefined until the first PixiViewport initializes). */
+  static get app(): PIXI.Application | undefined {
+    return PixiViewportSystem.pixiApp;
+  }
+
+  /** The viewport for a room (undefined when that room has no PixiViewport). */
+  static viewportFor(roomId: string): Viewport | undefined {
+    return PixiViewportSystem.viewports.get(roomId);
+  }
+
+  private static removeAccessibility(): void {
+    const plugins = (PixiViewportSystem.pixiApp.renderer as any).plugins;
+    plugins?.accessibility?.destroy?.();
+    if (plugins) delete plugins.accessibility;
+  }
+
+  private static zoom(scale: number): number {
+    return PixiViewportSystem.options.baseZoom === false ? 1 : scale;
+  }
 
   // Instance properties
   private roomId: string;
@@ -37,12 +96,31 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     PixiViewportSystem.instanceCount++;
   }
 
+  /** The app's size is managed outside the 16:9 letterbox (a caller's app, or resizeTo). */
+  private static get managedSize(): boolean {
+    return !!(PixiViewportSystem.options.app || PixiViewportSystem.options.resizeTo);
+  }
+
   private initializeSharedPixi = () => {
     console.info("[yage-pixi] initialize start");
+    if (PixiViewportSystem.options.app) {
+      PixiViewportSystem.pixiApp = PixiViewportSystem.options.app;
+      if (PixiViewportSystem.options.accessibility === false) PixiViewportSystem.removeAccessibility();
+      // The Pixi devtools find the app here, as they find one made below.
+      (window as any).__PIXI_APP__ = PixiViewportSystem.pixiApp;
+      return;
+    }
     document.querySelectorAll(".pixi-canvas").forEach((el) => el.remove());
 
-    PixiViewportSystem.pixiApp = new PIXI.Application({ autoStart: false, preserveDrawingBuffer: true });
+    const options = PixiViewportSystem.options;
+    PixiViewportSystem.pixiApp = new PIXI.Application({
+      autoStart: false,
+      preserveDrawingBuffer: options.preserveDrawingBuffer ?? true,
+      ...(options.background !== undefined ? { backgroundColor: options.background } : {}),
+      ...(options.resizeTo ? { resizeTo: options.resizeTo } : {}),
+    });
     PixiViewportSystem.pixiApp.stop();
+    if (options.accessibility === false) PixiViewportSystem.removeAccessibility();
     const canvas = PixiViewportSystem.pixiApp.renderer.view as HTMLCanvasElement;
     canvas.className = "pixi-canvas";
     canvas.style.position = "fixed";
@@ -51,7 +129,8 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     canvas.style.left = "0px";
     canvas.style.top = "0px";
 
-    PixiViewportSystem.pixiApp.renderer.resize(window.innerWidth, (window.innerWidth * 9) / 16);
+    // resizeTo sizes the app itself; otherwise start at the 16:9 letterbox size.
+    if (!options.resizeTo) PixiViewportSystem.pixiApp.renderer.resize(window.innerWidth, (window.innerWidth * 9) / 16);
 
     // @ts-ignore
     document.body.appendChild(PixiViewportSystem.pixiApp.view);
@@ -84,6 +163,12 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
   init = (gameModel: ReadOnlyGameModel, entity: number) => {
     if (!PixiViewportSystem.pixiApp && typeof window !== "undefined") {
       this.initializeSharedPixi();
+      installRunnerAdd();
+      installTaggedAlpha(this.pixiApp.stage);
+      installColorNoGarbage();
+      installPackNoGarbage();
+      installPixiNoGarbage();
+      PixiViewportSystem.releasePackedBatchColors = installPackedBatchColors(this.pixiApp.renderer);
     }
 
     const schema = gameModel.getTypedUnsafe(PixiViewport, entity);
@@ -113,7 +198,7 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     PixiViewportSystem.pixiApp.stage.addChild(viewport as any);
     PixiViewportSystem.viewports.set(this.roomId, viewport);
 
-    this.baseZoom = window.innerWidth / 1920;
+    this.baseZoom = PixiViewportSystem.zoom(window.innerWidth / 1920);
     setGlobalSingleton("PIXI_BASE_ZOOM", this.baseZoom);
 
     // Initial viewport update
@@ -133,6 +218,14 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
   };
 
   private updatePixiViewport = (viewport: Viewport) => {
+    if (PixiViewportSystem.managedSize) {
+      const { width, height } = PixiViewportSystem.pixiApp.renderer.screen;
+      viewport.resize(width, height, viewport.worldWidth, viewport.worldHeight);
+      const scale = PixiViewportSystem.zoom(width / 1920);
+      if (PixiViewportSystem.options.baseZoom !== false) viewport.setZoom(scale, true);
+      setGlobalSingleton("PIXI_BASE_ZOOM", scale);
+      return;
+    }
     if (this.fillScreen) {
       const windowWidth = Math.min(window.innerWidth, window.outerWidth);
       const windowHeight = Math.min(window.innerHeight, window.outerHeight);
@@ -150,6 +243,7 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
       if (windowWidth < this.minWidth) {
         scale = (this.minWidth / windowWidth) * scale;
       }
+      scale = PixiViewportSystem.zoom(scale);
       viewport.setZoom(scale, true);
       setGlobalSingleton("PIXI_BASE_ZOOM", scale);
     } else {
@@ -160,9 +254,10 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
         width = (window.innerHeight * 16) / 9;
       }
 
-      const scale = Math.min(width / 1920, height / 1080);
-      const scaledWidth = 1920 * scale;
-      const scaledHeight = 1080 * scale;
+      const fit = Math.min(width / 1920, height / 1080);
+      const scaledWidth = 1920 * fit;
+      const scaledHeight = 1080 * fit;
+      const scale = PixiViewportSystem.zoom(fit);
       const canvas = PixiViewportSystem.pixiApp.renderer.view as HTMLCanvasElement;
 
       canvas.style.width = `${scaledWidth}px`;
@@ -181,6 +276,10 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     const viewport = PixiViewportSystem.viewports.get(this.roomId);
 
     if (viewport) {
+      if (PixiViewportSystem.managedSize) {
+        const screen = PixiViewportSystem.pixiApp.renderer.screen;
+        if (viewport.screenWidth !== screen.width || viewport.screenHeight !== screen.height) this.updatePixiViewport(viewport);
+      }
       if (PixiViewportSystem.drawLogCount < 3) {
         PixiViewportSystem.drawLogCount += 1;
         console.info("[yage-pixi] draw", {
@@ -197,9 +296,110 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
       PixiViewportSystem.viewports.forEach((candidate, roomId) => {
         candidate.visible = roomId === PixiViewportSystem.activeRoomId;
       });
-      PixiViewportSystem.pixiApp.renderer.render(PixiViewportSystem.pixiApp.stage);
+      if (PixiViewportSystem.options.renderWhen?.(gameModel) !== false)
+        PixiViewportSystem.renderScreen(PixiViewportSystem.pixiApp.stage);
     }
   };
+
+  /** Per-subtree GPU timing: the stage renders exactly once, naturally; the render entry of
+   * each timed subtree is wrapped so a GPU query brackets just its draws, with a batch flush
+   * inside the span to attribute them. No subtree is ever re-rooted, so the scene graph and
+   * its transforms are untouched. */
+  private static wrapped: { child: PIXI.Container; restore: () => void }[] = [];
+
+  static enableRenderDiagnostics(on: boolean) {
+    PixiViewportSystem.diagnostics = on;
+    if (!on) {
+      PixiViewportSystem.unpatchScene();
+      PixiViewportSystem.gpuTimer?.close();
+      PixiViewportSystem.gpuTimer = undefined;
+    }
+  }
+
+  /** The recent render breakdown: one section per wrapped subtree, costliest first. */
+  static renderStats(): GpuTimerReport | undefined {
+    return PixiViewportSystem.gpuTimer?.snapshot();
+  }
+
+  private static unpatchScene() {
+    for (const { restore } of PixiViewportSystem.wrapped) restore();
+    PixiViewportSystem.wrapped.length = 0;
+  }
+
+  private static patchTree(container: PIXI.Container, prefix: string, depth: number) {
+    // A container and its children are never both wrapped: GL runs one query at a time, so a
+    // nested begin would be dropped and the parent's span would end at its first child.
+    for (let i = 0; i < container.children.length; i++) {
+      const child = container.children[i] as PIXI.Container;
+      if (child.destroyed || PixiViewportSystem.wrapped.some((w) => w.child === child)) continue;
+      // pixi 7.1+ carries a display-object label; older typings hide it.
+      const named = child as unknown as { label?: string; name?: string };
+      const label = `${prefix}/${named.label || named.name || `${child.constructor.name}#${i}`}`;
+      const descend = depth > 0 && child.children.length > 0;
+      if (descend) {
+        PixiViewportSystem.patchTree(child, label, depth - 1);
+        continue;
+      }
+      const original = child.render;
+      child.render = (renderer: PIXI.Renderer) => {
+        const gpu = PixiViewportSystem.gpuTimer;
+        if (!PixiViewportSystem.samplingGpu || !gpu?.begin(label)) {
+          original.call(child, renderer);
+          return;
+        }
+        original.call(child, renderer);
+        // Push this subtree's queued geometry inside the query's span.
+        renderer.batch.flush();
+        gpu.end();
+      };
+      PixiViewportSystem.wrapped.push({ child, restore: () => { child.render = original; } });
+    }
+  }
+
+  private static nextBufferRetry = 0;
+  private static renderScreen(stage: PIXI.Container) {
+    const renderer = PixiViewportSystem.pixiApp.renderer as PIXI.Renderer;
+    // WebGL may allocate less than the canvas requested. A full viewport on
+    // that smaller buffer shows only the bottom left of the camera.
+    const gl = renderer.gl;
+    const { width, height } = renderer.screen;
+    if (gl && width && height && (gl.drawingBufferWidth !== Math.round(width * renderer.resolution) ||
+        gl.drawingBufferHeight !== Math.round(height * renderer.resolution))) {
+      const now = performance.now();
+      if (now >= this.nextBufferRetry && !gl.isContextLost()) {
+        this.nextBufferRetry = now + 1000;
+        renderer.resize(width, height);
+      }
+    } else this.nextBufferRetry = 0;
+    if (PixiViewportSystem.diagnostics && !PixiViewportSystem.gpuTimer) {
+      const gl = (renderer as unknown as { gl?: WebGL2RenderingContext }).gl;
+      PixiViewportSystem.gpuTimer = new GpuTimer(gl);
+    }
+    const timer = PixiViewportSystem.gpuTimer;
+    if (!timer) {
+      renderer.render(stage);
+      return;
+    }
+    const started = performance.now();
+    // Querying every subtree breaks sprite batches. Four sampled frames per second
+    // keep the five-second GPU report current while ordinary frames batch normally.
+    PixiViewportSystem.samplingGpu = started >= PixiViewportSystem.nextGpuSample;
+    if (PixiViewportSystem.samplingGpu) PixiViewportSystem.nextGpuSample = started + 250;
+    try {
+      if (!PixiViewportSystem.wrapped.length) PixiViewportSystem.patchTree(stage, "stage", 3);
+      renderer.render(stage);
+    } catch (error) {
+      // The split must never take the game's render down: fall back to one plain pass.
+      console.warn("[yage-pixi] render diagnostics fell back", error);
+      PixiViewportSystem.unpatchScene();
+      PixiViewportSystem.gpuTimer?.close();
+      PixiViewportSystem.gpuTimer = undefined;
+      PixiViewportSystem.diagnostics = false;
+      renderer.render(stage);
+    }
+    PixiViewportSystem.samplingGpu = false;
+    timer.cpuSample(performance.now() - started);
+  }
 
   cleanup(gameModel: ReadOnlyGameModel) {
     // Clean up viewport for this room
@@ -212,7 +412,11 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
 
     // Clean up shared resources if this is the last instance
     if (PixiViewportSystem.instanceCount === 0) {
-      PixiViewportSystem.pixiApp?.destroy(true);
+      PixiViewportSystem.gpuTimer?.close();
+      PixiViewportSystem.gpuTimer = undefined;
+      PixiViewportSystem.releasePackedBatchColors?.();
+      PixiViewportSystem.releasePackedBatchColors = undefined;
+      if (!PixiViewportSystem.options.app) PixiViewportSystem.pixiApp?.destroy(true);
       // @ts-ignore
       PixiViewportSystem.pixiApp = null;
       PixiViewportSystem.viewports.clear();

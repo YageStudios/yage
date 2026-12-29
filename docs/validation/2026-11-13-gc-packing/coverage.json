@@ -1,0 +1,158 @@
+{
+  "/data/workspace/sky-harbor/yage/engine/systems/render/graphics-rows.ts": {
+    "lines": {
+      "total": 28,
+      "covered": 28,
+      "skipped": 0,
+      "pct": 100
+    },
+    "functions": {
+      "total": 3,
+      "covered": 3,
+      "skipped": 0,
+      "pct": 100
+    },
+    "statements": {
+      "total": 30,
+      "covered": 30,
+      "skipped": 0,
+      "pct": 100
+    },
+    "branches": {
+      "total": 6,
+      "covered": 6,
+      "skipped": 0,
+      "pct": 100
+    }
+  },
+  "/data/workspace/sky-harbor/yage/engine/systems/render/graphics-attributes.ts": {
+    "lines": {
+      "total": 17,
+      "covered": 17,
+      "skipped": 0,
+      "pct": 100
+    },
+    "functions": {
+      "total": 1,
+      "covered": 1,
+      "skipped": 0,
+      "pct": 100
+    },
+    "statements": {
+      "total": 21,
+      "covered": 21,
+      "skipped": 0,
+      "pct": 100
+    },
+    "branches": {
+      "total": 2,
+      "covered": 2,
+      "skipped": 0,
+      "pct": 100
+    }
+  },
+  "/data/workspace/sky-harbor/yage/engine/systems/render/lean-graphics.ts": {
+    "lines": {
+      "total": 79,
+      "covered": 79,
+      "skipped": 0,
+      "pct": 100
+    },
+    "functions": {
+      "total": 13,
+      "covered": 13,
+      "skipped": 0,
+      "pct": 100
+    },
+    "statements": {
+      "total": 108,
+      "covered": 106,
+      "skipped": 0,
+      "pct": 98.14
+    },
+    "branches": {
+      "total": 66,
+      "covered": 59,
+      "skipped": 0,
+      "pct": 89.39
+    }
+  },
+  "/data/workspace/sky-harbor/infected/src/render/response/front-drawing.ts": {
+    "lines": {
+      "total": 59,
+      "covered": 59,
+      "skipped": 0,
+      "pct": 100
+    },
+    "functions": {
+      "total": 4,
+      "covered": 4,
+      "skipped": 0,
+      "pct": 100
+    },
+    "statements": {
+      "total": 69,
+      "covered": 69,
+      "skipped": 0,
+      "pct": 100
+    },
+    "branches": {
+      "total": 19,
+      "covered": 19,
+      "skipped": 0,
+      "pct": 100
+    }
+  },
+  "/data/workspace/sky-harbor/infected/src/systems/response-view/ResponseFronts.ts": {
+    "lines": {
+      "total": 106,
+      "covered": 98,
+      "skipped": 0,
+      "pct": 92.45
+    },
+    "functions": {
+      "total": 4,
+      "covered": 4,
+      "skipped": 0,
+      "pct": 100
+    },
+    "statements": {
+      "total": 121,
+      "covered": 112,
+      "skipped": 0,
+      "pct": 92.56
+    },
+    "branches": {
+      "total": 69,
+      "covered": 56,
+      "skipped": 0,
+      "pct": 81.15
+    }
+  },
+  "/data/workspace/sky-harbor/infected/src/systems/response-view/ResponsePrepare.ts": {
+    "lines": {
+      "total": 22,
+      "covered": 22,
+      "skipped": 0,
+      "pct": 100
+    },
+    "functions": {
+      "total": 4,
+      "covered": 4,
+      "skipped": 0,
+      "pct": 100
+    },
+    "statements": {
+      "total": 26,
+      "covered": 25,
+      "skipped": 0,
+      "pct": 96.15
+    },
+    "branches": {
+      "total": 18,
+      "covered": 10,
+      "skipped": 0,
+      "pct": 55.55
+    }
+  }
+}

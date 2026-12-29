@@ -24,3 +24,20 @@ export function randomSource(seed?: number): () => number {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
+
+/**
+ * An envelope's points, written into one of these and passed to setValueCurveAtTime (which copies
+ * them; an array a note was garbage). They are plain number arrays, not a Float32Array: the
+ * parameter is a WebIDL sequence, which a browser reads straight out of an array but walks a typed
+ * array's iterator for (an object per point). curveFor picks the count by the envelope's length,
+ * a point per half millisecond at least (32 to 512), so a short contact passes few.
+ */
+const CURVES = [32, 64, 128, 256, 512].map((n) => {
+  const curve: number[] = [];
+  for (let i = 0; i < n; i++) curve.push(0.5);
+  return curve;
+});
+export const curveFor = (dur: number): number[] => {
+  for (let i = 0; i < CURVES.length - 1; i++) if (CURVES[i].length >= dur * 2000) return CURVES[i];
+  return CURVES[CURVES.length - 1];
+};

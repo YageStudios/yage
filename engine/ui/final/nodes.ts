@@ -8,7 +8,7 @@ export type NodeType = "panel" | "row" | "column" | "grid" | "text" | "button" |
   "image" | "scroll" | "progress" | "slider" | "toggle";
 export type StyleValue = string | number | null | undefined;
 export type Style = Readonly<Record<string, Value<StyleValue>>>;
-export type UIEventType = "activate" | "input" | "change" | "submit" | "cancel" | "focus" | "blur" |
+export type UIEventType = "activate" | "doubleClick" | "contextMenu" | "input" | "change" | "submit" | "cancel" | "focus" | "blur" |
   "pointerDown" | "pointerUp" | "pointerMove" | "pointerCancel" | "keyDown" | "keyUp";
 export interface UIEvent {
   readonly type: UIEventType;
@@ -57,7 +57,7 @@ export interface Props {
   step?: Value<number>;
   maxLength?: Value<number>;
   name?: string;
-  inputType?: "text" | "password" | "email" | "search" | "tel" | "url" | "number";
+  inputType?: "text" | "password" | "email" | "search" | "tel" | "url" | "number" | "color";
   autoComplete?: string;
   focusable?: boolean;
   autoFocus?: boolean;

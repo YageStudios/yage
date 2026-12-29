@@ -46,7 +46,7 @@ const attributeMap: Record<string, string> = { label: "aria-label", describedBy:
 const propertyKeys = new Set(["value", "checked", "indeterminate", "disabled", "hidden", "readOnly", "placeholder", "title", "lang", "dir", "alt", "min", "max", "step", "maxLength", "name"]);
 const booleanKeys = new Set(["checked", "indeterminate", "disabled", "hidden", "readOnly"]);
 const eventNames: Record<UIEventType, readonly string[]> = {
-  activate: ["click", "uif-activate"], input: ["input"], change: ["change"], submit: ["submit"], cancel: ["uif-cancel"],
+  activate: ["click", "uif-activate"], doubleClick: ["dblclick"], contextMenu: ["contextmenu"], input: ["input"], change: ["change"], submit: ["submit"], cancel: ["uif-cancel"],
   focus: ["focusin"], blur: ["focusout"], pointerDown: ["pointerdown"], pointerUp: ["pointerup"], pointerMove: ["pointermove"],
   pointerCancel: ["pointercancel"], keyDown: ["keydown"], keyUp: ["keyup"],
 };
@@ -247,6 +247,8 @@ class ElementBlock implements Block {
   private registered = false;
   private currentRef?: Props["ref"];
   private composing = false;
+  private listensForValue = false;
+  private listensForChecked = false;
   private boundValue?: Signal<string>;
   private boundChecked?: Signal<boolean>;
   constructor(public spec: ElementNode, parent: Node, before: Node, private ctx: RenderContext, owner: Scope) {
@@ -263,43 +265,48 @@ class ElementBlock implements Block {
     parent.insertBefore(this.first, before);
     ctx.stats.created++;
     this.scope.add(() => {
+      this.first.removeEventListener("compositionstart", this);
+      this.first.removeEventListener("compositionend", this);
       this.releaseFocus?.();
       if (this.currentId) ctx.ids.delete(this.currentId);
       this.first.remove();
       ctx.stats.disposed++;
     });
     this.scope.add(() => this.currentRef?.(null));
-    this.listen("compositionstart", () => { this.composing = true; this.first.dataset.uifComposing = "true"; });
-    this.listen("compositionend", () => {
-      this.composing = false;
-      delete this.first.dataset.uifComposing;
-      this.boundValue?.set((this.first as HTMLInputElement).value);
-      // Browser compositionend/final input ordering differs. Read the latest model after both events.
-      queueMicrotask(() => {
-        if (this.scope.disposed || this.composing) return;
-        const value = this.boundValue ?? this.spec.props.value;
-        if (value !== undefined) this.setProperty("value", untrack(() => read(value)));
-      });
-    });
-    this.listen("input", () => {
-      if (!this.composing) this.boundValue?.set((this.first as HTMLInputElement).value);
-    });
-    this.listen("change", () => this.boundChecked?.set((this.first as HTMLInputElement).checked));
-    // Semantic buttons, toggles and sliders respond to controller accept through the same native click path.
-    this.listen("uif-activate", event => {
-      if ((spec.type === "toggle" || spec.type === "input" || spec.type === "textarea") && this.ctx.focus.allows(this.first, (event as CustomEvent).detail?.player ?? 0)) {
+    this.first.addEventListener("compositionstart", this);
+    this.first.addEventListener("compositionend", this);
+    if (spec.type === "toggle" || spec.type === "input" || spec.type === "textarea") {
+      this.listen("uif-activate", event => {
+        if (!this.ctx.focus.allows(this.first, (event as CustomEvent).detail?.player ?? 0)) return;
         if (spec.type === "toggle") {
           const input = this.first as HTMLInputElement;
           input.checked = !input.checked;
           this.boundChecked?.set(input.checked);
           input.dispatchEvent(new this.ctx.document.defaultView!.CustomEvent("change", { bubbles: true, detail: { player: (event as CustomEvent).detail?.player ?? 0 } }));
         } else this.first.focus();
-      }
-    });
+      });
+    }
     try {
       this.applyProps();
       this.updateChildren();
     } catch (error) { this.scope.dispose(); throw error; }
+  }
+  handleEvent(event: Event): void {
+    if (event.type === "compositionstart") {
+      this.composing = true;
+      this.first.dataset.uifComposing = "true";
+      return;
+    }
+    this.composing = false;
+    delete this.first.dataset.uifComposing;
+    this.boundValue?.set((this.first as HTMLInputElement).value);
+    if (!this.boundValue && this.spec.props.value === undefined) return;
+    // The final input may arrive after compositionend. Reconcile with the latest model.
+    queueMicrotask(() => {
+      if (this.scope.disposed || this.composing) return;
+      const value = this.boundValue ?? this.spec.props.value;
+      if (value !== undefined) this.setProperty("value", untrack(() => read(value)));
+    });
   }
   private listen(type: string, listener: EventListener): void {
     this.first.addEventListener(type, listener);
@@ -350,7 +357,10 @@ class ElementBlock implements Block {
       this.first.dataset.uifId = id;
     }
     const focusable = props.focusable ?? nativeFocusable.has(this.spec.type);
-    this.first.tabIndex = focusable ? 0 : -1;
+    // Only controls carry a tabindex: -1 on a plain div or span would make it focusable by click.
+    if (focusable) this.first.tabIndex = 0;
+    else if (nativeFocusable.has(this.spec.type)) this.first.tabIndex = -1;
+    else this.first.removeAttribute("tabindex");
     if (focusable && !this.registered) {
       this.releaseFocus = this.ctx.focus.register({ id, element: this.first,
         players: () => this.spec.props.players === undefined ? undefined : read(this.spec.props.players),
@@ -363,6 +373,18 @@ class ElementBlock implements Block {
     if (props.autoFocus) queueMicrotask(() => { if (!this.scope.disposed) this.ctx.focus.focus(this.currentId); });
     this.boundValue = props.bindValue;
     this.boundChecked = props.bindChecked;
+    const addValueListener = !this.listensForValue && (this.boundValue || this.spec.type === "input" || this.spec.type === "textarea" || this.spec.type === "slider");
+    const addCheckedListener = !this.listensForChecked && (this.boundChecked || this.spec.type === "toggle");
+    if (addValueListener) {
+      this.listensForValue = true;
+      this.listen("input", () => {
+        if (!this.composing) this.boundValue?.set((this.first as HTMLInputElement).value);
+      });
+    }
+    if (addCheckedListener) {
+      this.listensForChecked = true;
+      this.listen("change", () => this.boundChecked?.set((this.first as HTMLInputElement).checked));
+    }
     const retained = new Set<string>();
     if (props.players !== undefined) {
       retained.add("players");
@@ -400,7 +422,7 @@ class ElementBlock implements Block {
     for (const [key, binding] of this.bindings) if (!retained.has(key)) {
       binding.dispose(); binding.clear(); this.bindings.delete(key);
     }
-    if (props.on !== this.previousOn || props.onCapture !== this.previousCapture) {
+    if (props.on !== this.previousOn || props.onCapture !== this.previousCapture || (this.eventScope && (addValueListener || addCheckedListener))) {
       this.eventScope?.dispose();
       this.eventScope = new Scope(this.scope);
       this.previousOn = props.on; this.previousCapture = props.onCapture;

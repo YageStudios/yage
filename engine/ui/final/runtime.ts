@@ -1,7 +1,7 @@
 import { composedContains, composedParent, eventElement } from "./dom";
 import type { HTMLPolicy } from "./html";
 import { FocusManager, isEditable } from "./focus";
-import { Scope, Scheduler, signal, effect, type Dispose, type SchedulerOptions } from "./reactive";
+import { Scope, Scheduler, signal, effect, type Dispose, type Readable, type SchedulerOptions } from "./reactive";
 import { View, type RenderContext, type RenderStats } from "./render";
 import { baseCSS, defaultTheme, applyTheme, type Theme } from "./theme";
 import type { Child, NavigationAction } from "./nodes";
@@ -10,8 +10,13 @@ export interface UIFinalOptions {
   /** UI Final creates and owns a child root; it never clears this host. Defaults to document.body. */
   host?: HTMLElement;
   document?: Document;
-  /** Overlay is a full host-sized pointer-transparent layer. Inline participates in normal document flow. */
-  placement?: "overlay" | "inline";
+  /** Overlay is a full host-sized pointer-transparent layer; fixed is the same layer over the viewport.
+   * Inline participates in normal document flow. */
+  placement?: "overlay" | "fixed" | "inline";
+  /** Application stylesheet owned by this root (unlayered, so it wins over the defaults); removed with it. */
+  styles?: string;
+  /** Classes for the content element that mounted children render into. */
+  class?: string;
   zIndex?: number;
   scheduler?: Scheduler;
   scheduling?: SchedulerOptions["mode"];
@@ -26,6 +31,10 @@ export interface UIFinalOptions {
 export interface ModalOptions {
   label: string;
   dismissible?: boolean;
+  /** A press on the dialog's backdrop (outside its content) closes a dismissible dialog. */
+  dismissOnBackdrop?: boolean;
+  /** Classes for the dialog element, for the application's stylesheet. */
+  class?: string;
   onClose?: () => void;
 }
 export interface ModalHandle { readonly element: HTMLElement; close(): void; }
@@ -71,17 +80,27 @@ export class UIFinal {
     const host = options.host ?? document.body;
     this.root = document.createElement("div");
     this.root.dataset.uifRoot = String(++rootSequence);
-    this.root.tabIndex = -1;
-    this.root.style.position = options.placement === "inline" ? "relative" : "absolute";
+    // A keyboard runtime takes focus on a press anywhere in it (its keys then reach the UI). A game's
+    // UI (keyboard: false) does not: a press on plain content leaves native focus where it was.
+    if (options.keyboard !== false) this.root.tabIndex = -1;
+    this.root.style.position = options.placement === "inline" ? "relative" : options.placement === "fixed" ? "fixed" : "absolute";
     if (options.placement !== "inline") this.root.style.inset = "0";
     this.root.style.zIndex = String(options.zIndex ?? 20);
     this.content = document.createElement("div");
     this.content.dataset.uifContent = "";
+    if (options.class) this.content.className = options.class;
     this.content.style.width = "100%"; this.content.style.height = "100%";
     const style = document.createElement("style");
     if (options.styleNonce) style.nonce = options.styleNonce;
-    style.textContent = baseCSS;
+    // Layered so any unlayered game stylesheet wins over the defaults (as html.ts does in shadow roots).
+    style.textContent = `@layer ui-final-defaults { ${baseCSS} }`;
     this.root.appendChild(style);
+    if (options.styles) {
+      const app = document.createElement("style");
+      if (options.styleNonce) app.nonce = options.styleNonce;
+      app.textContent = options.styles;
+      this.root.appendChild(app);
+    }
     this.root.appendChild(this.content);
     this.liveRegion = document.createElement("div");
     this.liveRegion.setAttribute("aria-live", "polite");
@@ -104,8 +123,15 @@ export class UIFinal {
     this.setTheme(options.theme ?? {});
     this.listen(this.root, "focusin", event => {
       const target = eventElement(event) ?? this.root;
+      this.focus.noteFocusIn(target);
       if (this.focus.allows(target)) this.focus.adopt(target);
       else if (this.focus.currentModal) this.focus.first(0, this.focus.currentModal);
+    });
+    this.listen(this.root, "focusout", event => {
+      const next = (event as FocusEvent).relatedTarget as Element | null;
+      this.focus.noteFocusOut(next);
+      // Without UI keys, player 0's control is native focus: once that leaves the UI, so does its marker.
+      if (options.keyboard === false && !this.focus.currentModal && (!next || !composedContains(this.root, next as HTMLElement))) this.focus.release(0);
     });
     this.listen(this.root, "pointerdown", event => {
       const target = eventElement(event) ?? this.root;
@@ -177,6 +203,14 @@ export class UIFinal {
     for (const key of this.themeKeys) if (!(key in merged)) this.root.style.removeProperty(key);
     this.themeKeys = new Set(Object.keys(merged));
   }
+  /** A media query as a readable, live until the runtime is disposed (false without matchMedia). */
+  media(query: string): Readable<boolean> {
+    this.check();
+    const list = this.root.ownerDocument.defaultView?.matchMedia?.(query);
+    const matches = signal(list?.matches ?? false);
+    if (list) this.listen(list, "change", () => matches.set(list.matches));
+    return matches;
+  }
   setReducedMotion(reduced: boolean): void {
     this.reducedMotion.set(reduced);
     if (reduced) this.root.dataset.uifReducedMotion = ""; else delete this.root.dataset.uifReducedMotion;
@@ -215,6 +249,7 @@ export class UIFinal {
     if (!dialog.showModal) throw new Error("UIF_PLATFORM: native HTML dialog support is required");
     dialog.dataset.uifDialog = "";
     dialog.setAttribute("aria-modal", "true"); dialog.setAttribute("aria-label", options.label);
+    if (options.class) dialog.className = options.class;
     wrapper.appendChild(dialog);
     this.root.appendChild(wrapper);
     const modalScope = new Scope(this.scope);
@@ -228,6 +263,9 @@ export class UIFinal {
     const token = {};
     const owners = modalOwners.get(document) ?? [];
     owners.push({ owner: this, token }); modalOwners.set(document, owners);
+    // Where native focus was: outside the UI (the game had it), closing gives it back there.
+    const invoker = document.activeElement as HTMLElement | null;
+    const outside = !invoker || !composedContains(this.root, invoker);
     const pop = this.focus.pushModal(dialog, false);
     let closed = false;
     const dispose = () => {
@@ -238,15 +276,33 @@ export class UIFinal {
       this.content.inert = this.modals.length > 0 || this.modalBaseInert;
       for (const modal of this.modals) modal.wrapper.inert = modal !== this.modals[this.modals.length - 1];
       if (dialog.open) dialog.close();
-      pop(); modalScope.dispose(); options.onClose?.();
+      pop(!outside);
+      if (outside) {
+        const active = document.activeElement as HTMLElement | null;
+        if (invoker && invoker !== document.body && invoker.isConnected) invoker.focus({ preventScroll: true });
+        else if (active && composedContains(this.root, active)) active.blur();
+      }
+      modalScope.dispose(); options.onClose?.();
     };
     const handle: ModalHandle = { element: dialog, close: dispose };
     this.modals.push({ handle: options.dismissible === false ? { element: dialog, close: () => {} } : handle, dispose, wrapper });
     const cancel = (event: Event) => { event.preventDefault(); if (options.dismissible !== false) dispose(); };
+    // Games may disable root keyboard handling, but modal focus still owns plain Tab.
+    // Native dialogs can otherwise move focus to browser chrome after their last control.
+    const tab = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || this.focus.currentModal !== dialog) return;
+      this.focus.navigate(event.shiftKey ? "previous" : "next");
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    dialog.addEventListener("keydown", tab);
     dialog.addEventListener("cancel", cancel);
+    // A native dialog's backdrop is the dialog element itself: a press there targets the dialog.
+    const backdrop = (event: Event) => { if (event.target === dialog && options.dismissible !== false) dispose(); };
+    if (options.dismissOnBackdrop) dialog.addEventListener("pointerdown", backdrop);
     const close = () => dispose();
     dialog.addEventListener("close", close);
-    modalScope.add(() => { dialog.removeEventListener("cancel", cancel); dialog.removeEventListener("close", close); });
+    modalScope.add(() => { dialog.removeEventListener("keydown", tab); dialog.removeEventListener("cancel", cancel); dialog.removeEventListener("close", close); dialog.removeEventListener("pointerdown", backdrop); });
     try {
       dialog.showModal();
       if (!closed) for (const player of new Set([0, ...this.focus.focusedElements().map(([player]) => player)])) this.focus.first(player, dialog);

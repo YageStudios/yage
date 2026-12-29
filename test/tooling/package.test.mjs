@@ -37,6 +37,8 @@ test("library entries include root, globals, registries, and the JS noise module
     assert.ok(entries[name], name);
   }
   assert.ok(Object.keys(entries).every((name) => !name.endsWith(".d")));
+  assert.ok(entries["testing/gc"]);
+  assert.equal(entries["systems/render/runner-add.gc.test"], undefined);
 });
 
 test("all declared runtime packages and subpaths remain external in the library build", () => {

@@ -1,5 +1,6 @@
 import { computed, signal, Scope, type Computed, type Readable, type Signal } from "./reactive";
 import type { JSONValue } from "./document";
+import { LruMap } from "../../utils/lru";
 
 export type ResourceState<T> =
   | { status: "idle"; value?: T }
@@ -46,7 +47,7 @@ export class I18n {
   private revision = signal(0);
   private catalogs = new Map<string, Catalog>();
   private plurals = new Map<string, Intl.PluralRules>();
-  private numbers = new Map<string, Intl.NumberFormat>();
+  private numbers = new LruMap<string, Intl.NumberFormat>(64);
   constructor(readonly fallback: string, catalogs: Readonly<Record<string, Catalog>>, scope?: Scope, private onMissing?: (key: string, locale: string) => void) {
     this.localeCell = signal(fallback);
     this.locale = this.localeCell;
@@ -91,7 +92,6 @@ export class I18n {
     const key = `${locale}:${JSON.stringify(Object.fromEntries(Object.entries(options).sort(([a], [b]) => a.localeCompare(b))))}`;
     let formatter = this.numbers.get(key);
     if (!formatter) {
-      if (this.numbers.size >= 64) this.numbers.delete(this.numbers.keys().next().value!);
       this.numbers.set(key, formatter = new Intl.NumberFormat(locale, options));
     }
     return formatter.format(value);

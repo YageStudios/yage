@@ -148,7 +148,7 @@ export function layer(v: Voice, t: number, o: Layer): number {
     automate(modulation.frequency, t, o.pulse.frequency.map(([at, hz]) => [at, Math.min(nyq, hz * v.pitch)] as const)); modulation.connect(amount); amount.connect(gate.gain);
     head.connect(gate); head = gate; v.own(modulation, amount, gate); modulation.start(t); modulation.stop(t + end + 0.012);
   }
-  head.connect(texture); g.connect(p); p.connect(v.dest); v.own(src, ...nodes);
+  head.connect(texture); g.connect(p); p.connect(v.dest); v.ownList(src, nodes);
   if (noise) (src as AudioBufferSourceNode).start(t, v.random(0, ((src as AudioBufferSourceNode).buffer?.duration ?? 0))); else src.start(t);
   src.stop(t + end + 0.012); v._track(t + end + 0.025);
   return t + end;
@@ -164,7 +164,8 @@ export function bed(v: Voice, t: number, color: 'white' | 'pink' | 'brown', type
     s.buffer = v.engine.noiseBuffer(color); s.loop = true; s.playbackRate.value = 1 + side * 0.0031 * v.motion;
     p.pan.value = side * (color === 'brown' ? 0.22 : 0.65); level.gain.value = Math.SQRT1_2;
     s.connect(level); level.connect(p); p.connect(fl);
-    v.own(s, level, p, ...(side === -1 ? [fl, texture, g] : [])); s.start(t, v.random(0, s.buffer.duration));
+    if (side === -1) v.own(s, level, p, fl, texture, g); else v.own(s, level, p);
+    s.start(t, v.random(0, s.buffer.duration));
   }
   return { g, fl };
 }
@@ -219,12 +220,15 @@ export function syllable(v: Voice, t: number, peak: number, pan: number, cutoff 
  * Zero rate means silence. Busy RTPC changes are heard without waiting for an old, long gap.
  * Nothing is forcibly fired on startup (old loops all fired every event at +50 ms). */
 export function poisson(v: Voice, rate: () => number, fire: (time: number) => void): void {
-  let cursor = Math.max(v.now(), v._started);
-  const draw = () => -Math.log(1 - v.random(0.000001, 0.999999));
-  let remaining = draw();
+  // cursor and remaining in a typed array, not captured lets: a captured double reassigned every
+  // tick is boxed into a fresh HeapNumber on each store.
+  const state = new Float64Array(2);
+  const CURSOR = 0, REMAINING = 1;
+  state[CURSOR] = Math.max(v.now(), v._started);
+  state[REMAINING] = -Math.log(1 - v.random(0.000001, 0.999999));
   const tick = () => {
     if (v._stopped) return;
-    cursor = Math.max(cursor, v.now());
+    let cursor = Math.max(state[CURSOR], v.now()), remaining = state[REMAINING];
     const end = v.now() + 0.09;
     const value = rate(), intensity = Number.isFinite(value) ? clamp(value, 0, 180) : 0;
     let count = 0;
@@ -232,9 +236,11 @@ export function poisson(v: Voice, rate: () => number, fire: (time: number) => vo
       if (intensity === 0) { cursor = end; break; }
       const wait = remaining / intensity;
       if (cursor + wait >= end) { remaining -= (end - cursor) * intensity; cursor = end; break; }
-      cursor += wait; fire(cursor); remaining = draw();
-      if (v._stopped) return;
+      cursor += wait; state[CURSOR] = cursor; state[REMAINING] = remaining;
+      fire(cursor); remaining = -Math.log(1 - v.random(0.000001, 0.999999));
+      if (v._stopped) { state[REMAINING] = remaining; return; }
     }
+    state[CURSOR] = cursor; state[REMAINING] = remaining;
     v.later(tick, 30);
   };
   tick();

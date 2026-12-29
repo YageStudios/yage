@@ -12,11 +12,10 @@
 import type { Voice } from '../voice';
 import { clamp } from '../dsp';
 
-export type Mouth = readonly [number, number, number];
-export interface VocalFrame {
-  at: number; pitch: number; mouth: Mouth; gain: number;
-  voiced?: number; breath?: number; friction?: number;
-}
+import { synthesizeHuman } from './airport-human-synth';
+import type { Mouth, VocalFrame } from './airport-human-synth';
+export { synthesizeHuman };
+export type { Mouth, VocalFrame };
 export interface HumanOptions {
   peak?: number; pan?: number; pitch?: number; size?: number;
   breath?: number; rough?: number; cutoff?: number;
@@ -29,124 +28,99 @@ const A: Mouth = [720, 1160, 2520], UH: Mouth = [520, 1210, 2450];
 const OH: Mouth = [460, 850, 2460], OO: Mouth = [300, 840, 2250];
 const EH: Mouth = [560, 1720, 2500], M: Mouth = [260, 1060, 2180];
 const VOWEL: readonly Mouth[] = [UH, OH, EH, A, OO, [390, 1760, 2530]];
-const smooth = (x: number) => x * x * (3 - 2 * x);
 const mix = (a: number, b: number, x: number) => a + (b - a) * x;
 
-/** Pure PCM generator exposed in this module for repeatability/tract tests.
- * 24 kHz is sufficient for this deliberately non-verbal, close/mid-distance bank;
- * native Web Audio resamples the result. Work is O(samples), independent of nodes.
- */
-export function synthesizeHuman(frames: readonly VocalFrame[], random: () => number,
-  options: { sampleRate?: number; pitch?: number; brightness?: number; rough?: number } = {}): Float32Array {
-  if (frames.length < 2 || frames[0].at !== 0) throw new RangeError('airport human: need at least two frames');
-  let last = -1;
-  for (const f of frames) {
-    if (!Number.isFinite(f.at) || f.at < 0 || f.at < last || !Number.isFinite(f.pitch) || f.pitch <= 0
-      || !Number.isFinite(f.gain) || f.gain < 0 || f.mouth.length !== 3
-      || f.mouth.some(x => !Number.isFinite(x) || x <= 0)
-      || [f.voiced, f.breath, f.friction].some(x => x !== undefined && (!Number.isFinite(x) || x < 0 || x > 1)))
-      throw new RangeError('airport human: invalid vocal frame');
-    last = f.at;
-  }
-  const sr = options.sampleRate ?? 24000, pitch = options.pitch ?? 1;
-  const bright = options.brightness ?? 1, rough = options.rough ?? 0.1;
-  if (!Number.isFinite(sr) || sr < 8000 || sr > 96000 || !Number.isFinite(pitch) || pitch <= 0
-    || !Number.isFinite(bright) || bright <= 0 || !Number.isFinite(rough) || rough < 0 || rough > 1
-    || !(last > 0) || last > 30) throw new RangeError('airport human: invalid render options');
-  const n = Math.max(2, Math.round(last * sr)), pcm = new Float32Array(n);
-  const y1 = [0, 0, 0, 0], y2 = [0, 0, 0, 0];
-  const b = [0, 0, 0, 0], c = [0, 0, 0, 0], a = [0, 0, 0, 0];
-  const db = [0, 0, 0, 0], dc = [0, 0, 0, 0], da = [0, 0, 0, 0];
-  let frame = 0, phase = random(), cyclePitch = 1, shimmer = 1;
-  let breathNoise = 0, slow = 0, prior = 0, dcBlock = 0, frictionLP = 0;
-  let energy = 0, maximum = 0, active = 0;
-  const bw = [95, 140, 210, 300], block = 32;
-  for (let i = 0; i < n; i++) {
-    const time = i / sr;
-    while (frame < frames.length - 2 && time >= frames[frame + 1].at) frame++;
-    const from = frames[frame], to = frames[frame + 1];
-    const x = smooth(clamp((time - from.at) / Math.max(1 / sr, to.at - from.at), 0, 1));
-    const amplitude = mix(from.gain, to.gain, x);
-    const voiced = mix(from.voiced ?? 1, to.voiced ?? 1, x);
-    const air = mix(from.breath ?? 0.12, to.breath ?? 0.12, x);
-    const friction = mix(from.friction ?? 0, to.friction ?? 0, x);
-    const f0 = clamp(mix(from.pitch, to.pitch, x) * pitch, 55, 900);
-    if (i % block === 0) {
-      for (let j = 0; j < 4; j++) {
-        const freq = clamp((j < 3 ? mix(from.mouth[j], to.mouth[j], x) : 3550) * clamp(bright, 0.78, 1.3), 150, sr * 0.43);
-        const r = Math.exp(-Math.PI * (bw[j] + air * (180 + j * 60) + rough * 30) / sr);
-        const nextB = 2 * r * Math.cos(2 * Math.PI * freq / sr), nextC = -r * r;
-        // Unity DC gain: a stable all-pole tract, NOT a sum of organ oscillators.
-        const nextA = 1 - nextB - nextC;
-        if (i === 0) { b[j] = nextB; c[j] = nextC; a[j] = nextA; }
-        db[j] = (nextB - b[j]) / block; dc[j] = (nextC - c[j]) / block; da[j] = (nextA - a[j]) / block;
-      }
-    }
-    const white = random() * 2 - 1;
-    breathNoise += 0.48 * (white - breathNoise);
-    slow += 0.0012 * (white - slow);
-    phase += f0 / sr * cyclePitch;
-    if (phase >= 1) {
-      phase -= Math.floor(phase);
-      cyclePitch = 1 + (random() * 2 - 1) * (0.004 + rough * 0.012);
-      shimmer = 1 + (random() * 2 - 1) * (0.025 + rough * 0.13);
-    }
-    const opening = 0.47 + air * 0.12, closing = 0.052 + air * 0.12;
-    // Derivative of a smooth asymmetric opening/closing flow pulse. No hard reset.
-    const glottis = phase < opening ? closing / opening * Math.sin(Math.PI * phase / opening)
-      : phase < opening + closing ? -Math.sin(Math.PI * (phase - opening) / closing) : 0;
-    const breathGate = 1 - voiced * 0.35 * (phase < opening + closing ? 0 : 1);
-    let signal = (glottis * voiced * shimmer + breathNoise * (0.025 + air * 0.28) * breathGate)
-      * amplitude * (1 + slow * 1.4);
-    for (let j = 0; j < 4; j++) {
-      b[j] += db[j]; c[j] += dc[j]; a[j] += da[j];
-      const next = a[j] * signal + b[j] * y1[j] + c[j] * y2[j];
-      y2[j] = y1[j]; y1[j] = next; signal = next;
-    }
-    // Unvoiced consonants are born at the mouth, not through the glottis.
-    frictionLP += 0.65 * (white - frictionLP);
-    signal += (white - frictionLP) * friction * amplitude * 0.14;
-    dcBlock = signal - prior + 0.982 * dcBlock; prior = signal;
-    const edge = smooth(Math.min(1, time / 0.006)) * smooth(Math.min(1, (last - time) / 0.018));
-    const value = dcBlock * edge;
-    pcm[i] = value; maximum = Math.max(maximum, Math.abs(value));
-    if (amplitude > 0.08) { energy += value * value; active++; }
-  }
-  // One static gain for a complete performance. Does not flatten its syllables.
-  const gain = Math.min(0.78 / Math.max(1e-9, maximum), 0.19 / Math.max(1e-9, Math.sqrt(energy / Math.max(1, active))));
-  for (let i = 0; i < n; i++) pcm[i] *= gain;
-  pcm[0] = 0; pcm[n - 1] = 0;
-  return pcm;
-}
+type SynthOptions = { sampleRate: number; pitch: number; brightness: number; rough: number };
+type Waiting = { frames: readonly VocalFrame[]; seed: number; options: SynthOptions; done: (pcm: Float32Array) => void };
+let synth: Worker | null | undefined;
+let nextRequest = 0;
+const waiting = new Map<number, Waiting>();
+const local = (w: Waiting) => w.done(synthesizeHuman(w.frames, w.seed, w.options));
+/** The voice worker, made on first use; null where there are no workers (tests, node) or it failed. */
+const synthWorker = (): Worker | null => {
+  if (synth !== undefined) return synth;
+  synth = null;
+  if (typeof Worker === 'undefined') return synth;
+  try {
+    const worker = new Worker(new URL('./airport-human-worker.ts', import.meta.url), { type: 'module', name: 'yage-human-voice' });
+    worker.onmessage = (e: MessageEvent<{ id: number; pcm?: Float32Array; error?: string }>) => {
+      const w = waiting.get(e.data.id);
+      if (!w) return;
+      waiting.delete(e.data.id);
+      if (e.data.pcm) {
+        w.done(e.data.pcm);
+        // Copied into its AudioBuffer by now: the samples' buffer goes back for the next phrase.
+        worker.postMessage(e.data.pcm.buffer, [e.data.pcm.buffer]);
+      } else local(w);
+    };
+    // A worker that cannot run: everything asked of it, and after it, is made here.
+    worker.onerror = () => {
+      worker.terminate();
+      synth = null;
+      const left = [...waiting.values()];
+      waiting.clear();
+      left.forEach(local);
+    };
+    synth = worker;
+  } catch { synth = null; }
+  return synth;
+};
+const isLive = (ctx: BaseAudioContext) => typeof OfflineAudioContext === 'undefined' || !(ctx instanceof OfflineAudioContext);
 
+/** Plays a vocal performance. The PCM is synthesized from a seed drawn from the voice (the same PCM wherever it
+ * is made): on a live context in the voice worker, off the frame, and started on arrival (late by however long that
+ * took, from its matching offset); on an offline render, here. */
 export function performHuman(v: Voice, t: number, frames: readonly VocalFrame[], o: HumanOptions = {}): number {
   if (v._stopped) return t;
   const duration = frames[frames.length - 1].at, sr = 24000;
-  const samples = synthesizeHuman(frames, () => v.random(), {
-    sampleRate: sr, pitch: v.pitch, brightness: v.brightness, rough: o.rough ?? 0.1,
-  });
-  const buffer = v.ctx.createBuffer(1, samples.length, sr); buffer.getChannelData(0).set(samples);
+  const seed = Math.floor(v.random() * 4294967296);
+  const options: SynthOptions = { sampleRate: sr, pitch: v.pitch, brightness: v.brightness, rough: o.rough ?? 0.1 };
   const src = v.ctx.createBufferSource(), level = v.ctx.createGain(), pan = v.ctx.createStereoPanner();
   const hp = v.ctx.createBiquadFilter(), lp = v.ctx.createBiquadFilter();
   const channel = o.channel ?? 'close';
-  src.buffer = buffer; level.gain.value = o.peak ?? 0.3; pan.pan.value = clamp(o.pan ?? 0, -1, 1);
+  level.gain.value = o.peak ?? 0.3; pan.pan.value = clamp(o.pan ?? 0, -1, 1);
   hp.type = 'highpass'; hp.frequency.value = channel === 'radio' ? 330 : channel === 'pa' ? 230 : 75; hp.Q.value = 0.65;
   lp.type = 'lowpass'; lp.frequency.value = Math.min(o.cutoff ?? (channel === 'radio' ? 2750 : channel === 'crowd' ? 2100 : 5800), v.ctx.sampleRate * 0.43); lp.Q.value = 0.55;
   src.connect(hp); hp.connect(lp); lp.connect(level); level.connect(pan); pan.connect(v.dest);
-  v.own(src, hp, lp, level, pan); src.start(t); src.stop(t + duration + 0.005); v._track(t + duration + 0.025);
+  v.own(src, hp, lp, level, pan); v._track(t + duration + 0.025);
+  const play = (samples: Float32Array, late: number) => {
+    const buffer = v.ctx.createBuffer(1, samples.length, sr); buffer.getChannelData(0).set(samples);
+    src.buffer = buffer; src.start(t + late, late); src.stop(t + duration + 0.005);
+  };
+  const worker = isLive(v.ctx) ? synthWorker() : null;
+  if (!worker) play(synthesizeHuman(frames, seed, options), 0);
+  else {
+    // Arriving after its start, it starts where it would be by now.
+    const request: Waiting = { frames, seed, options, done: (samples) => {
+      if (v._stopped) return;
+      const late = Math.max(0, v.ctx.currentTime - t);
+      if (late < duration) play(samples, late);
+    } };
+    const id = ++nextRequest;
+    waiting.set(id, request);
+    worker.postMessage({ id, frames, seed, options });
+  }
   return duration;
 }
 
 /** Speech-shaped, deliberately non-lexical phrase. Vowels connect through actual
  * closures/consonants; emphasis sits on a word, not on every individual note. */
+/** humanPhrase's syllable widths (at most 24). */
+const PHRASE_WIDTHS = new Float64Array(24);
+/** A mouth scaled by a speaker's size. Frames only read their mouths, so a phrase's frames share them. */
+const scaled = (m: Mouth, size: number): Mouth => [m[0] * size, m[1] * size, m[2] * size];
+
 export function humanPhrase(v: Voice, t: number, o: HumanOptions & { syllables?: number; duration?: number; mood?: number } = {}): number {
   const count = Math.max(1, Math.min(24, Math.round(o.syllables ?? 5)));
   const duration = o.duration ?? count * 0.185;
   const root = o.pitch ?? v.random(112, 148), size = o.size ?? (root > 170 ? 1.1 : 0.96);
   const mood = clamp(o.mood ?? 0, 0, 1), frames: VocalFrame[] = [];
-  const mouth = (m: Mouth): Mouth => [m[0] * size, m[1] * size, m[2] * size];
-  const widths = Array.from({ length: count }, (_, i) => v.random(0.85, 1.15) * (i % 3 === 1 ? 1.22 : 1));
-  const total = widths.reduce((a, b) => a + b, 0);
+  // The closures' and the schwa's mouths, made once a phrase; each vowel's once a syllable.
+  const closed = scaled(M, size), schwa = scaled(UH, size);
+  // Each syllable's share of the phrase, drawn before any vowel (the same random order as ever).
+  const widths = PHRASE_WIDTHS;
+  let total = 0;
+  for (let i = 0; i < count; i++) total += widths[i] = v.random(0.85, 1.15) * (i % 3 === 1 ? 1.22 : 1);
   let at = 0;
   for (let i = 0; i < count; i++) {
     const dur = duration * widths[i] / total;
@@ -154,14 +128,15 @@ export function humanPhrase(v: Voice, t: number, o: HumanOptions & { syllables?:
     const p = root * (1.055 - 0.12 * i / count + (i % 3 === 1 ? 0.035 : -0.01));
     const stress = i % 3 === 1 ? 1 : 0.68 + mood * 0.08;
     const fricative = i > 0 && i % 4 === 2;
-    frames.push({ at, pitch: p, mouth: mouth(M), gain: i === 0 || i % 3 === 0 ? 0 : stress * 0.2, voiced: 0.4, breath: 0.18 });
-    frames.push({ at: at + dur * 0.13, pitch: p, mouth: mouth(M), gain: stress * 0.42, voiced: fricative ? 0 : 0.6, breath: 0.2, friction: fricative ? 0.85 : 0 });
-    frames.push({ at: at + dur * 0.35, pitch: p * 1.018, mouth: mouth(vowel), gain: stress, voiced: 0.94, breath: o.breath ?? 0.13 });
-    frames.push({ at: at + dur * 0.7, pitch: p * 0.985, mouth: mouth(vowel), gain: stress * 0.85, voiced: 0.95, breath: o.breath ?? 0.12 });
-    frames.push({ at: at + dur * 0.96, pitch: p * 0.97, mouth: mouth(i % 2 ? UH : M), gain: i % 3 === 2 ? 0.03 : stress * 0.25, voiced: 0.65, breath: 0.2 });
+    const open = scaled(vowel, size);
+    frames.push({ at, pitch: p, mouth: closed, gain: i === 0 || i % 3 === 0 ? 0 : stress * 0.2, voiced: 0.4, breath: 0.18 });
+    frames.push({ at: at + dur * 0.13, pitch: p, mouth: closed, gain: stress * 0.42, voiced: fricative ? 0 : 0.6, breath: 0.2, friction: fricative ? 0.85 : 0 });
+    frames.push({ at: at + dur * 0.35, pitch: p * 1.018, mouth: open, gain: stress, voiced: 0.94, breath: o.breath ?? 0.13 });
+    frames.push({ at: at + dur * 0.7, pitch: p * 0.985, mouth: open, gain: stress * 0.85, voiced: 0.95, breath: o.breath ?? 0.12 });
+    frames.push({ at: at + dur * 0.96, pitch: p * 0.97, mouth: i % 2 ? schwa : closed, gain: i % 3 === 2 ? 0.03 : stress * 0.25, voiced: 0.65, breath: 0.2 });
     at += dur;
   }
-  frames.push({ at: duration, pitch: root * 0.89, mouth: mouth(M), gain: 0, voiced: 0, breath: 0 });
+  frames.push({ at: duration, pitch: root * 0.89, mouth: closed, gain: 0, voiced: 0, breath: 0 });
   performHuman(v, t, frames, o); return duration;
 }
 

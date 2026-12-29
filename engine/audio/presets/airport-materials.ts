@@ -1,7 +1,7 @@
 /** Tactile materials for the airport only. Contacts have a head, a body and a short settle;
  * metal is not a pure bell, and weight is not a laser-like two-octave kick sweep. */
 import type { Voice } from '../voice';
-import type { MaterialVoice } from '../types';
+import type { MaterialVoice, NoiseOptions, ResonatorOptions } from '../types';
 import { clamp } from '../dsp';
 import { crunch as fractures, bubble } from '../sfx/feel';
 import type { SnapOptions, PunchOptions, CrunchOptions, ImpactOptions } from '../sfx/feel';
@@ -27,25 +27,38 @@ export function punch(v: Voice, t: number, o: PunchOptions = {}): void {
   v.noise(t, { color: 'brown', type: 'bp', freq: 180, Q: 0.65, dur: dur * 0.6,
     peak: peak * 0.85, attack: 0.001, pan: o.pan });
 }
+const HARD: readonly MaterialVoice[] = ['bronze', 'glass', 'tine', 'wire'];
+const WOOD_RING: readonly number[] = [1, 1.71, 2.63];
+/** hit()'s options, refilled per call (noise() and resonate() read them before returning). */
+type Burst = NoiseOptions & { freq: number; Q: number; dur: number; peak: number; attack: number; pan: number };
+type Ring = ResonatorOptions & { f: number; dur: number; peak: number; pan: number; strike: number; bloom: number; width: number };
+const HEAD: Burst = { color: 'white', type: 'bp', freq: 1000.5, Q: 1.5, dur: .5, peak: .5, attack: .5, pan: .5 };
+const BODY: Burst = { color: 'pink', type: 'bp', freq: 1000.5, Q: 0.6, dur: .5, peak: .5, attack: 0.0006, pan: .5 };
+const RING: Ring = { f: 1000.5, dur: .5, peak: .5, material: 'wood', pan: .5, modes: undefined, strike: .5, bloom: .5, width: .5 };
 export function hit(v: Voice, t: number, f: number, dur: number, peak = 0.35, material: MaterialVoice = 'wood', pan = 0, modes?: readonly number[]): void {
-  const hard = ['bronze', 'glass', 'tine', 'wire'].includes(material);
+  const hard = HARD.includes(material);
   const contact = dur <= 0.25 || material === 'wood' || material === 'stone' || material === 'ceramic';
+  const ring = RING;
   if (!contact) {
-    v.resonate(t, { f, dur, peak: peak * 0.8, material, pan, modes,
-      strike: hard ? 0.14 : 0.32, bloom: 0.0015, width: 0.1 });
+    ring.f = f; ring.dur = dur; ring.peak = peak * 0.8; ring.material = material; ring.pan = pan; ring.modes = modes;
+    ring.strike = hard ? 0.14 : 0.32; ring.bloom = 0.0015; ring.width = 0.1;
+    v.resonate(t, ring); ring.modes = undefined;
     return;
   }
   // A struck object is excited across a band. Most short airport contacts used
   // to be almost pure pitched notes (woodblocks, even for shoes and tray plastic).
   const length = clamp(dur, 0.008, 0.22);
   const resonance = material === 'wood' ? 1.25 : material === 'stone' ? 0.95 : hard ? 2.6 : 1.7;
-  v.noise(t, { color: 'white', type: 'bp', freq: clamp(f, 150, 5000), Q: resonance,
-    dur: length, peak: peak * (hard ? 0.78 : 1.2), attack: Math.min(0.0011, length * 0.08), pan });
-  v.noise(t + 0.0007, { color: 'pink', type: 'bp', freq: clamp(f * 2.35, 500, 5600), Q: 0.6,
-    dur: Math.min(0.025, length * 0.62), peak: peak * 0.5, attack: 0.0006, pan });
-  const ring = hard ? 0.31 : material === 'ceramic' ? 0.17 : 0.09;
-  v.resonate(t + 0.001, { f, dur: length * (hard ? 0.85 : 0.53), peak: peak * ring,
-    material, pan, modes: modes ?? (material === 'wood' ? [1, 1.71, 2.63] : undefined), strike: 0, bloom: 0.001, width: 0.08 });
+  const head = HEAD, body = BODY;
+  head.freq = clamp(f, 150, 5000); head.Q = resonance; head.dur = length; head.peak = peak * (hard ? 0.78 : 1.2);
+  head.attack = Math.min(0.0011, length * 0.08); head.pan = pan;
+  v.noise(t, head);
+  body.freq = clamp(f * 2.35, 500, 5600); body.dur = Math.min(0.025, length * 0.62); body.peak = peak * 0.5; body.pan = pan;
+  v.noise(t + 0.0007, body);
+  const level = hard ? 0.31 : material === 'ceramic' ? 0.17 : 0.09;
+  ring.f = f; ring.dur = length * (hard ? 0.85 : 0.53); ring.peak = peak * level; ring.material = material; ring.pan = pan;
+  ring.modes = modes ?? (material === 'wood' ? WOOD_RING : undefined); ring.strike = 0; ring.bloom = 0.001; ring.width = 0.08;
+  v.resonate(t + 0.001, ring); ring.modes = undefined;
 }
 export function metallic(v: Voice, t: number, f: number, dur: number, peak = 0.3, pan = 0,
   ratios: readonly number[] = [1, 1.483, 2.137, 2.672, 3.89]): void {

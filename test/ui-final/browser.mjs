@@ -16,6 +16,50 @@ function cleanup() { while (disposals.length) disposals.pop()(); }
 const asset = root => ({ schema: "ui-final/1", root });
 const node = (ui, id) => { const element = ui.element(id); assert(element, `missing element ${id}`); return element; };
 
+test("game stylesheets win over the layered UI Final defaults", () => {
+  const sheet = document.createElement("style"); sheet.textContent = ".uif-layer-probe { padding:0px; border-radius:0px; white-space:normal; }"; document.head.appendChild(sheet);
+  disposals.push(() => sheet.remove());
+  const ui = fixture(); ui.mount(h("column", {}, h("button", { id: "b", class: "uif-layer-probe", text: "x" }), h("text", { id: "t", class: "uif-layer-probe", text: "y" }), h("text", { id: "h", hidden: true, text: "z" })));
+  const button = getComputedStyle(node(ui, "b")); equal(button.paddingTop, "0px", "button padding"); equal(button.borderTopLeftRadius, "0px", "button radius");
+  equal(getComputedStyle(node(ui, "t")).whiteSpace, "normal", "text white-space"); equal(getComputedStyle(node(ui, "h")).display, "none", "hidden stays hidden");
+});
+test("display-only elements do not register activation or input binding handlers", () => {
+  const ui = fixture();
+  const original = EventTarget.prototype.addEventListener;
+  let registered = 0;
+  EventTarget.prototype.addEventListener = function(type, ...args) {
+    if (["uif-activate", "input", "change"].includes(type)) registered++;
+    return original.call(this, type, ...args);
+  };
+  try {
+    ui.mount(h("column", {}, ...Array.from({ length: 100 }, () => h("text", { text: "row" }))));
+    equal(registered, 0);
+  } finally { EventTarget.prototype.addEventListener = original; }
+});
+test("composition uses the same listener for start and end on each mounted element", () => {
+  const ui = fixture(), listeners = new Set();
+  const add = EventTarget.prototype.addEventListener;
+  EventTarget.prototype.addEventListener = function(type, listener, ...options) {
+    if (type === "compositionstart" || type === "compositionend") listeners.add(listener);
+    return add.call(this, type, listener, ...options);
+  };
+  try {
+    ui.mount(h("column", {}, ...Array.from({ length: 100 }, () => h("text", { text: "row" }))));
+    equal(listeners.size, 101);
+  } finally { EventTarget.prototype.addEventListener = add; }
+});
+test("adding and replacing bindings on retained controls uses the current signal", () => {
+  const ui = fixture(), first = signal("one"), next = signal("two"), checked = signal(false);
+  const form = props => h("column", {}, h("input", { id: "field", ...props }), h("toggle", { id: "check", bindChecked: checked }));
+  ui.mount(form({}));
+  const input = node(ui, "field");
+  ui.update(form({ bindValue: first }));
+  input.value = "before"; input.dispatchEvent(new Event("input"));
+  ui.update(form({ bindValue: next }));
+  input.value = "after"; input.dispatchEvent(new Event("input"));
+  equal(first.peek(), "before"); equal(next.peek(), "after");
+  node(ui, "check").click(); equal(checked.peek(), true);
+});
 test("retained property updates do not reconstruct unrelated nodes", () => {
   const ui = fixture(), score = signal(1), gold = signal(5);
   ui.mount(h("row", {}, h("text", { id: "score", text: score }), h("text", { id: "gold", text: gold })));
@@ -67,6 +111,54 @@ test("removing a focused node repairs focus to a remaining control", () => {
   ui.mount(h("column", {}, dynamic(() => visible.get() ? h("button", { id: "a", text: "A" }) : null), h("button", { id: "b", text: "B" })));
   ui.focus.focus("a"); visible.set(false); ui.flush(); equal(ui.focus.current(), "b"); equal(document.activeElement, node(ui, "b"));
 });
+test("removing a control the game blurred does not pull native focus back into the UI", () => {
+  const ui = fixture({ keyboard: false }), visible = signal(true);
+  ui.mount(h("column", {}, dynamic(() => visible.get() ? h("button", { id: "a", text: "A", on: { activate: () => { node(ui, "a").blur(); visible.set(false); } } }) : null), h("button", { id: "b", text: "B" })));
+  const a = node(ui, "a"); a.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true })); a.focus(); equal(ui.focus.current(), "a");
+  a.click(); ui.flush();
+  assert(!ui.element("a"), "a removed"); equal(ui.focus.current(), undefined, "player 0 current"); assert(document.activeElement !== node(ui, "b"), "native focus stayed out of the UI");
+  // Explicit focus into the UI still works afterwards.
+  ui.focus.focus("b"); equal(document.activeElement, node(ui, "b"));
+});
+test("a keyboard:false root takes no focus, so a press on plain content leaves focus where it was", () => {
+  const game = fixture({ keyboard: false }), keys = fixture();
+  game.mount(h("column", { id: "panel" }, h("text", { text: "Map" })));
+  assert(!game.root.hasAttribute("tabindex")); game.root.focus(); assert(document.activeElement !== game.root, "game root not focusable");
+  // Control: a keyboard runtime's root still takes focus (its keys then reach the UI).
+  equal(keys.root.tabIndex, -1); keys.root.focus(); equal(document.activeElement, keys.root); keys.root.blur();
+});
+test("keyboard:false: native focus leaving the UI clears player 0's control and its marker", () => {
+  const game = fixture({ keyboard: false }), keys = fixture();
+  game.mount(h("button", { id: "g", text: "G" })); keys.mount(h("button", { id: "k", text: "K" }));
+  const g = node(game, "g"); g.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true })); g.focus();
+  equal(game.focus.current(), "g"); equal(g.dataset.uifPlayers, "0");
+  g.blur(); equal(game.focus.current(), undefined); assert(!("uifPlayers" in g.dataset), "marker cleared");
+  // Control: a keyboard runtime keeps player 0's control (keyboard navigation resumes from it).
+  keys.focus.focus("k"); node(keys, "k").blur(); equal(keys.focus.current(), "k"); equal(node(keys, "k").dataset.uifPlayers, "0");
+});
+test("a modal opened while the game had focus gives it back on close and on Escape", () => {
+  const ui = fixture({ keyboard: false }); ui.mount(h("button", { id: "help", text: "Help" }));
+  /** @type {HTMLElement} */ (document.activeElement)?.blur?.(); equal(document.activeElement, document.body);
+  const first = ui.openModal(h("button", { id: "a", text: "A" }), { label: "One" }); equal(document.activeElement, node(ui, "a"));
+  first.close(); equal(document.activeElement, document.body); equal(ui.focus.current(), undefined);
+  const second = ui.openModal(h("button", { id: "b", text: "B" }), { label: "Two" });
+  // Escape without UI keys is the dialog's native cancel.
+  second.element.dispatchEvent(new Event("cancel", { cancelable: true }));
+  assert(!second.element.isConnected, "cancel closed it"); equal(document.activeElement, document.body); equal(ui.focus.current(), undefined);
+  // An outside control the game had focused gets focus back.
+  const outside = document.createElement("input"); document.body.appendChild(outside);
+  try { outside.focus(); ui.openModal(h("button", { id: "c", text: "C" }), { label: "Three" }).close(); equal(document.activeElement, outside); }
+  finally { outside.remove(); }
+  // Control: opened from a UI control, closing restores that control.
+  ui.focus.focus("help"); ui.openModal(h("button", { id: "d", text: "D" }), { label: "Four" }).close(); equal(document.activeElement, node(ui, "help"));
+});
+test("plain panels and text carry no tabindex, so clicking them cannot focus them", () => {
+  const ui = fixture(), focusable = signal(true);
+  ui.mount(h("column", { id: "panel" }, h("button", { id: "row" }, h("text", { id: "label", text: "Town" })), h("button", { id: "off", text: "Off", focusable: false }), dynamic(() => h("row", { id: "card", focusable: focusable.get() }))));
+  for (const id of ["panel", "label"]) { assert(!node(ui, id).hasAttribute("tabindex"), `${id} has no tabindex`); node(ui, id).focus(); assert(document.activeElement !== node(ui, id), `${id} not focusable`); }
+  equal(node(ui, "row").tabIndex, 0); equal(node(ui, "off").getAttribute("tabindex"), "-1");
+  equal(node(ui, "card").tabIndex, 0); focusable.set(false); ui.flush(); assert(!node(ui, "card").hasAttribute("tabindex"), "focusable: false on a row drops its tabindex");
+});
 test("Tab, explicit focus and activation skip CSS-hidden controls", () => {
   const ui = fixture(); ui.mount(h("column", {}, h("button", { id: "hidden", text: "Hidden", style: { display: "none" } }), h("button", { id: "a", text: "A" }), h("button", { id: "invisible", text: "Invisible", style: { visibility: "hidden" } }), h("button", { id: "b", text: "B" })));
   assert(!ui.focus.focus("hidden")); assert(!ui.focus.focus("invisible")); ui.focus.first(); equal(ui.focus.current(), "a");
@@ -104,6 +196,34 @@ test("gamepad-style navigation realizes offscreen virtual rows synchronously", (
   ui.focus.first(); for (let index = 0; index < 40; index++) assert(ui.focus.navigate("down"), `navigation ${index}`);
   equal(ui.focus.currentElement().textContent, "40"); assert(node(ui, "list").scrollTop > 0); assert(ui.stats.realizedRows <= 10);
 });
+test("keyboard:false modals retain Tab focus without taking game keys or editable input", () => {
+  const ui = fixture({ keyboard: false });
+  ui.mount(h("button", { id: "invoker", text: "Open" }));
+  node(ui, "invoker").focus();
+  const closed = [];
+  const modal = ui.openModal(h("column", {}, h("input", { id: "field", label: "Name" }), h("button", { id: "hidden", text: "Hidden", hidden: true }), h("button", { id: "disabled", text: "Disabled", disabled: true }), h("button", { id: "last", text: "Last" })), { label: "First", onClose: () => closed.push("first") });
+  const key = (target, name, options = {}) => {
+    const event = new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true, ...options });
+    target.dispatchEvent(event); return event;
+  };
+  equal(document.activeElement, node(ui, "field"));
+  assert(key(node(ui, "field"), "Tab").defaultPrevented); equal(document.activeElement, node(ui, "last"));
+  key(node(ui, "last"), "Tab"); equal(document.activeElement, node(ui, "field"), "last control wraps");
+  key(node(ui, "field"), "Tab", { shiftKey: true }); equal(document.activeElement, node(ui, "last"), "Shift+Tab wraps backwards");
+  assert(!key(node(ui, "field"), "x").defaultPrevented, "typing keeps native input behavior");
+  const gameKeys = [];
+  const listen = event => gameKeys.push(event.key);
+  ui.root.parentElement.addEventListener("keydown", listen);
+  assert(!key(node(ui, "last"), "w").defaultPrevented);
+  assert(!key(node(ui, "last"), "$", { code: "Digit4", shiftKey: true }).defaultPrevented);
+  deep(gameKeys, ["w", "$"]);
+  ui.root.parentElement.removeEventListener("keydown", listen);
+  const top = ui.openModal(h("button", { id: "top", text: "Only" }), { label: "Top", onClose: () => closed.push("top") });
+  key(node(ui, "top"), "Tab"); equal(document.activeElement, node(ui, "top"), "topmost single control retains focus");
+  top.close(); equal(document.activeElement, node(ui, "last"));
+  modal.close(); equal(document.activeElement, node(ui, "invoker")); deep(closed, ["top", "first"]);
+});
+
 test("native modal traps Tab and restores the invoker", () => {
   const ui = fixture(); ui.mount(h("button", { id: "open", text: "Open" })); ui.focus.focus("open");
   const modal = ui.openModal(h("column", {}, h("button", { id: "cancel", text: "Cancel" }), h("button", { id: "ok", text: "Okay" })), { label: "Confirm" });
@@ -122,6 +242,29 @@ test("non-dismissible modal consumes cancel but supports explicit close", () => 
   const ui = fixture(); ui.mount(h("button", { id: "base", text: "Base" }));
   const modal = ui.openModal(h("button", { id: "wait", text: "Wait" }), { label: "Saving", dismissible: false });
   ui.focus.navigate("cancel"); assert(modal.element.open); modal.close(); assert(!modal.element.isConnected);
+});
+test("modal class and backdrop dismissal: a backdrop press closes a dismissible dialog only", () => {
+  const ui = fixture(); const closed = [];
+  const modal = ui.openModal(h("button", { id: "inside", text: "Inside" }), { label: "Help", class: "game-modal wide", dismissOnBackdrop: true, onClose: () => closed.push("help") });
+  equal(modal.element.className, "game-modal wide");
+  node(ui, "inside").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); assert(modal.element.open, "a press on the content keeps it open");
+  modal.element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); assert(!modal.element.isConnected, "a backdrop press closes it"); deep(closed, ["help"]);
+  const fixed = ui.openModal(h("button", { id: "end", text: "End" }), { label: "End", dismissible: false, dismissOnBackdrop: true });
+  fixed.element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); assert(fixed.element.open, "a nondismissible dialog stays"); fixed.close();
+  const plain = ui.openModal(h("button", { id: "plain", text: "Plain" }), { label: "Plain" });
+  plain.element.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true })); assert(plain.element.open, "backdrop dismissal is opt-in"); plain.close();
+});
+test("doubleClick handlers receive native double clicks", () => {
+  const ui = fixture(); let doubles = 0;
+  ui.mount(h("button", { id: "pick", text: "Pick", on: { doubleClick: () => doubles++ } }));
+  node(ui, "pick").dispatchEvent(new MouseEvent("dblclick", { bubbles: true, detail: 2 })); equal(doubles, 1);
+});
+test("fixed placement, a content class, an owned application stylesheet and live media queries", () => {
+  const ui = fixture({ placement: "fixed", styles: ".uif-app-probe{padding:7px}", class: "game-hud" });
+  equal(ui.root.style.position, "fixed"); equal(ui.root.style.inset, "0px"); equal(ui.content.className, "game-hud");
+  ui.mount(h("button", { id: "p", class: "uif-app-probe", text: "p" })); equal(getComputedStyle(node(ui, "p")).paddingTop, "7px");
+  equal(ui.media("(min-width: 1px)").get(), true); equal(ui.media("(max-width: 1px)").get(), false);
+  ui.dispose(); equal(document.querySelectorAll("style").length > 0 && [...document.querySelectorAll("style")].some((s) => s.textContent.includes("uif-app-probe")), false, "the stylesheet leaves with its root");
 });
 test("document-wide modality prevents synthetic activation in a second UI root", () => {
   const one = fixture(), two = fixture(); let clicks = 0;
@@ -161,6 +304,19 @@ test("simulated IME composition is not overwritten by external model updates", a
   input.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true })); equal(value.peek(), "initial");
   value.set("external"); ui.flush(); equal(input.value, "に"); input.value = "日本";
   input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); await Promise.resolve(); ui.flush(); equal(value.peek(), "日本"); equal(input.value, "日本");
+});
+test("finishing composition schedules reconciliation only for the value being edited", () => {
+  const ui = fixture(), value = signal("start");
+  ui.mount(h("column", {}, h("row", {}, h("input", { id: "editor", bindValue: value }))));
+  const editor = node(ui, "editor");
+  editor.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+  const enqueue = window.queueMicrotask;
+  let queued = 0;
+  window.queueMicrotask = callback => { queued++; enqueue.call(window, callback); };
+  try {
+    editor.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    equal(queued, 1);
+  } finally { window.queueMicrotask = enqueue; }
 });
 test("ordinary bound input preserves caret on unrelated state changes", () => {
   const ui = fixture(), value = signal("hello"), other = signal(1);
@@ -253,3 +409,12 @@ window.setupNativeUIFinalTest = () => {
   ));
 };
 window.cleanupUIFinalTests = cleanup;
+
+window.setupGameModalFocusTest = () => {
+  cleanup(); const ui = fixture({ keyboard: false });
+  const closed = [];
+  ui.mount(h("button", { id: "modal-invoker", text: "Open" }));
+  node(ui, "modal-invoker").focus();
+  const modal = ui.openModal(h("column", {}, h("input", { id: "modal-field", label: "Native editable field" }), h("button", { id: "modal-disabled", text: "Disabled", disabled: true }), h("button", { id: "modal-hidden", text: "Hidden", hidden: true }), h("button", { id: "modal-last", text: "Close", on: { activate: () => modal.close() } })), { label: "Game modal", onClose: () => closed.push("closed") });
+  window.gameModalFocus = { ui, modal, closed };
+};

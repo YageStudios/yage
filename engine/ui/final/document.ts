@@ -52,7 +52,7 @@ export class DocumentError extends Error {
   }
 }
 const nodeTypes = new Set<NodeType>(["panel", "row", "column", "grid", "text", "button", "input", "textarea", "image", "scroll", "progress", "slider", "toggle"]);
-const events = new Set<UIEventType>(["activate", "input", "change", "submit", "cancel", "focus", "blur", "pointerDown", "pointerUp", "pointerMove", "pointerCancel", "keyDown", "keyUp"]);
+const events = new Set<UIEventType>(["activate", "doubleClick", "contextMenu", "input", "change", "submit", "cancel", "focus", "blur", "pointerDown", "pointerUp", "pointerMove", "pointerCancel", "keyDown", "keyUp"]);
 const props = new Set(["id", "class", "style", "attrs", "text", "value", "checked", "indeterminate", "disabled", "hidden", "readOnly", "placeholder", "title", "label", "describedBy", "role", "lang", "dir", "src", "alt", "min", "max", "step", "maxLength", "name", "inputType", "autoComplete", "focusable", "autoFocus", "players", "navigation", "focusScope", "interactive"]);
 const staticProps = new Set(["id", "role", "name", "inputType", "autoComplete", "focusable", "autoFocus", "focusScope"]);
 const booleanProps = new Set(["checked", "indeterminate", "disabled", "hidden", "readOnly", "focusable", "autoFocus", "interactive"]);
@@ -185,7 +185,7 @@ export function parseDocument(input: string | unknown): UIDocument {
         validateValue(value, location);
         if (binding(value)) { if (staticProps.has(key)) fail("UIF_DOCUMENT_STATIC", location, "must be literal"); }
         else if (booleanProps.has(key) && typeof value !== "boolean" || numberProps.has(key) && typeof value !== "number" || stringProps.has(key) && typeof value !== "string") fail("UIF_DOCUMENT_VALUE", location, "incorrect property value type");
-        if (key === "inputType" && !["text", "password", "email", "search", "tel", "url", "number"].includes(value as string)) fail("UIF_DOCUMENT_VALUE", location, "unsupported inputType");
+        if (key === "inputType" && !["text", "password", "email", "search", "tel", "url", "number", "color"].includes(value as string)) fail("UIF_DOCUMENT_VALUE", location, "unsupported inputType");
         if (key === "dir" && !binding(value) && !["ltr", "rtl", "auto"].includes(value as string)) fail("UIF_DOCUMENT_VALUE", location, "unsupported direction");
         if (key === "players" && !binding(value) && (!Array.isArray(value) || value.some(player => !Number.isInteger(player) || player < 0))) fail("UIF_DOCUMENT_PLAYERS", location, "expected non-negative integer player indices");
       }

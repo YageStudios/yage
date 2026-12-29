@@ -1,0 +1,39 @@
+{
+  "goal": "Existing zero-GC cleanup paused; first-class testing infrastructure completed",
+  "yage": {
+    "passed": 651,
+    "skipped": 3,
+    "failed": 0
+  },
+  "infected": {
+    "passed": 3257,
+    "failed": 0
+  },
+  "gc": {
+    "passedPerMode": 5,
+    "modes": [
+      "default",
+      "--max-opt=2"
+    ],
+    "failed": 0
+  },
+  "tooling": {
+    "passed": 31,
+    "skipped": 1,
+    "failed": 0
+  },
+  "helperCoverage": {
+    "lines": 100,
+    "functions": 100,
+    "branches": 97.83
+  },
+  "cliCoverage": {
+    "lines": 100,
+    "statements": 100,
+    "functions": 100,
+    "branches": 100
+  },
+  "typechecks": "Yage and Infected pass",
+  "lint": "Changed TypeScript files pass with max-warnings=0",
+  "package": "Build, declarations, entrypoints and npm pack dry-run verified"
+}

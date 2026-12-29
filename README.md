@@ -1,13 +1,13 @@
 
 # YAGE (Yet Another Game Engine)
 
-YAGE is a fast, data-driven 2D game engine built on top of an Entity Component System (ECS). It focuses on seamless multiplayer capabilities, robust physics, and ease of use through data-driven entity and UI definitions.
+YAGE is a fast, data-driven 2D and 3D game engine built on top of an Entity Component System (ECS). It focuses on seamless multiplayer capabilities, robust physics, and ease of use through data-driven entity and UI definitions.
 
 ## Features
 
 - **Entity Component System (ECS):** Powered by [`minecs`](https://github.com/yagestudios/minecs), providing high-performance, data-oriented game logic.
 - **Rendering:** Built with **PixiJS**, supporting Sprites, Spritesheets, Spine animations, and custom graphics.
-- **Physics:** Integrated with **Rapier2D** for fast, deterministic 2D physics, rigid bodies, and collision detection.
+- **Physics:** Use Rapier2D, [Rapier3D](docs/3d.md), or both in one model. The 3D module loads on demand and accepts a game-supplied renderer.
 - **Multiplayer Ready:** Write game logic once and run it in singleplayer, local co-op, or online multiplayer (via **Socket.io** or **PeerJS**). Includes a robust frame-syncing and replay system.
 - **Tiled Map Support:** Load maps created in [Tiled](https://www.mapeditor.org/), with full support for both Orthogonal and Isometric perspectives, complete with collision extraction and dynamic Z-sorting.
 - **Pathfinding:** Built-in fast 2D pathfinding using `l1-path-finder`.
@@ -44,7 +44,7 @@ This backend uses browser CSS, text and native editing; it does not claim a nati
 - **TypeScript** - Core language.
 - **Minecs** - Entity Component System.
 - **Pixi.js** - WebGL 2D Rendering.
-- **Rapier2D** - Physics Engine.
+- **Rapier2D and Rapier3D** - Deterministic physics engines.
 - **PeerJS / Socket.io** - Networking.
 - **Vite** - Build tool and dev server.
 
@@ -84,7 +84,9 @@ See [linked development](docs/linked-development.md) for peer versions, package
 exports, build/typecheck separation and packed-consumer validation. Engine library
 builds are `npm run build`; semantic checks are `npm run typecheck`.
 
-Run `npm run check` for the complete non-browser check: TypeScript, Vitest,
+New systems carry colocated `*.gc.test.ts` allocation gates. Run `npm run test:gc`, or use the packaged `yage-test-gc` command in a consuming game, with `expectZeroGC` from `yage/testing/gc`. See [zero-GC testing](docs/zero-gc-testing.md) for fixtures, diagnostics and measurement limits.
+
+Run `npm run check` for the complete non-browser check: TypeScript, Vitest, zero-GC system tests,
 the separate Node tooling and UI Final suites, save API, local operating helpers,
 peer-join and IndexedDB durability coverage gates, then the package build and package export/declaration checks.
 Use Node 24 or newer for the save-server process tests. The save API suite opens local sockets; run this command where loopback connections are allowed.
@@ -155,6 +157,16 @@ QuickStart({
 ### Entity Factory (JSON5)
 
 Entities are defined in `.json5` files. The `EntityFactory` automatically registers these definitions, injects components, and loads associated assets (sprites, sounds, ui, maps).
+
+The definitions themselves live in a pure core, `yage/entity/definitions` (inheritance, `rand:`/`randint:`/`enum:`/`rgb:` value mapping, dependency ordering, a non-singleton `EntityDefinitionRegistry` and `compile(name)` spawners). It loads no assets and holds no global state, so workers and lean worlds use it directly; `EntityFactory` wraps it for `GameModel`.
+
+JSON5 entity files import the same way in Web Workers: `yage()` adds its JSON5 transform to `worker.plugins` (keeping any worker plugins you list, and skipping it if you already list `yageJson5()`). Dev servers and vitest need nothing extra. Use `worker: { format: "es" }` when a worker code-splits.
+
+Lean worlds register only the components and systems you list instead of everything loaded: `const Chunk = leanWorldType({ systems: [MoveSystem], components: [Extra] })` from `yage/world/lean` (the components each system queries are added for you), then `Chunk.create()` and `Chunk.deserialize(bytes)`. A streaming `ChunkModule` takes the same type as `world` so loaded chunks come back lean. `yage/game/LeanGameModel` wraps a lean world in GameModel-style accessors (`createLeanGameModel({ world, roomId })`, `step`/`stepDraw`/`run`, `paused`) for scenes that bring their own systems; neither imports `yage/systems`, physics or the entity factory.
+
+To spawn many entities alike, `addEntities(world, count, [Pos, { schema: Life, data: { role: 2 } }])` from `yage/world/spawn` validates the data once, fills each column per run of ids and joins queries per entity (about 9x faster than addComponent per component for flat numeric schemas); a compiled definition's `spawnMany(world, count, ctx?, each?)` uses it. Systems' `init` hooks see the whole entity. Non-numeric fields, delta-tracked worlds and dynamic values fall back to addComponent.
+
+A pause menu calls `setGamePaused(true)` (`yage/game/pause`, also exported from `yage`): GameInstance's loop and `LeanGameModel.step` hold, and the audio runtime's GameAudio pauses until `setGamePaused(false)`. `gameModel.paused` remains the connection's per-room flag.
 
 ```json5
 // player.json5

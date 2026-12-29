@@ -11,6 +11,7 @@ import { cloneDeep, get, isEqual, merge } from "lodash";
 import type { LayoutNodeConfig, LayoutResult } from "yage/ui/layout";
 import { computeLayout } from "yage/ui/layout";
 import { createTextMeasurer, isPosspecFormat } from "yage/ui/layout/LayoutRenderer";
+import { empty } from "yage/utils/empty";
 
 export type UiMap = {
   build: (
@@ -1749,7 +1750,7 @@ export const buildUiMap = (json: any, boxPosition?: Position, boxConfig?: Partia
 
           const destroyRoots = (roots: UIElement<any>[]) => {
             roots.forEach((element) => element.onDestroy(true));
-            roots.length = 0;
+            empty(roots);
           };
 
           const buildEachChildren = (items: any[]) => {

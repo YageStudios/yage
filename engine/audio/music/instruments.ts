@@ -112,7 +112,7 @@ function synth(v: Voice, e: NoteEvent, p: SynthPatch): void {
     bg.gain.exponentialRampToValueAtTime(1e-4, t + p.chiff.decay); bg.gain.linearRampToValueAtTime(0, t + p.chiff.decay + 0.005);
     b.connect(bf); bf.connect(bg); bg.connect(out); v.own(b, bf, bg); b.start(t, v.random(0, 2)); b.stop(t + p.chiff.decay + 0.01);
   }
-  v.own(keepAlive(ctx, out, t, end), amp, out, ...nodes);
+  v.ownList(keepAlive(ctx, out, t, end), nodes, amp, out);
   v._track(end + 0.02);
 }
 /** A silent source whose `onended` releases a shared node chain once every partial has finished. */

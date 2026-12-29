@@ -1,1 +1,1 @@
-import.meta.glob("./**/*.ts", { eager: true });
+import.meta.glob(["./**/*.ts", "!./**/*.test.ts", "!./**/*.spec.ts"], { eager: true });

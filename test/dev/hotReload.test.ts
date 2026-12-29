@@ -187,13 +187,15 @@ describe("hot system runtime", () => {
     hotSystem(file, Description)(makeDrawSystem("old"));
     const world = createWorld();
     const entity = addDescribedEntity(world);
-    const instance = world.drawSystems.find(system => system.constructor.name === "ReloadableDrawSystem")!;
+    const position = world.drawSystems.findIndex(system => system.constructor.name === "ReloadableDrawSystem");
+    expect(position).toBeGreaterThanOrEqual(0);
+    const instance = world.drawSystems[position];
     beginHotSystems(file);
     hotSystem(file, Description)(makeDrawSystem("new"));
     expect(finishHotSystems(file, true)).toBe(true);
 
     applyHotReload(world);
-    expect(world.drawSystems[0]).toBe(instance);
+    expect(world.drawSystems[position]).toBe(instance);
     expect(calls.slice(-2)).toEqual([`old:cleanup:${entity}`, `new:init:${entity}`]);
     (instance as any).run(world, entity);
     expect(calls.at(-1)).toBe("new:run");

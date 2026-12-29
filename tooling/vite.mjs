@@ -10,7 +10,7 @@ const clientConditions = ["module", "browser", "development|production"];
 // YAGE itself stays unoptimized so Vite can transform its globs. Its browser
 // dependencies still need CJS conversion / shared optimized chunks.
 const browserDependencies = [
-  "@dimforge/rapier2d-deterministic-compat", "@json-editor/json-editor", "@pixi/sound",
+  "@dimforge/rapier2d-deterministic-compat", "@dimforge/rapier3d-deterministic-compat", "@json-editor/json-editor", "@pixi/sound",
   "ajv", "deep-object-diff", "js-base64", "l1-path-finder", "lodash", "nanoid",
   "ndarray", "peerjs", "pixi-spine", "pixi-viewport", "poly-decomp", "seedrandom",
   "socket.io-client", "toastify-js", "toposort", "url",
@@ -94,6 +94,41 @@ export function yageJson5(options = {}) {
   };
 }
 
+const flatPlugins = async (plugins) => {
+  const out = [];
+  for (const plugin of await plugins) {
+    if (Array.isArray(plugin) || (plugin && typeof plugin.then === "function")) out.push(...(await flatPlugins(Array.isArray(plugin) ? plugin : [await plugin])));
+    else if (plugin) out.push(plugin);
+  }
+  return out;
+};
+
+/**
+ * Worker bundles (production builds) get only `worker.plugins`, not the main plugin list. Keep the
+ * caller's worker plugins and add the JSON5 transform once (skipped if they already list it), so
+ * `new Worker(new URL("./sim.worker.ts", import.meta.url), { type: "module" })` can import entity
+ * JSON5 the same way the page does. Dev servers and vitest already run the main plugins on workers.
+ * For a config without yage(); yage() adds the transform to worker bundles itself.
+ */
+export function withWorkerJson5(userPlugins, options = {}) {
+  return () => [
+    (async () => {
+      const plugins = await flatPlugins(userPlugins?.() ?? []);
+      if (!plugins.some((plugin) => plugin?.name === "yage:json5")) plugins.push(yageJson5(options));
+      return plugins;
+    })(),
+  ];
+}
+
+// Vite concatenates a config hook's worker.plugins after the user's own, so the hook returns only
+// the JSON5 transform, and only when the user's worker plugins don't already include it.
+const workerJson5Addition = (userPlugins, options) => () => [
+  (async () => {
+    const plugins = await flatPlugins(userPlugins?.() ?? []);
+    return plugins.some((plugin) => plugin?.name === "yage:json5") ? [] : [yageJson5(options)];
+  })(),
+];
+
 /** Source-first by default; use source:false to exercise built/packed exports. */
 export function yage({ source = true, reload = true, json5 = true, hotReload = false } = {}) {
   const watchRoots = [join(engineRoot, "engine"), join(engineRoot, "assets")];
@@ -129,6 +164,9 @@ export function yage({ source = true, reload = true, json5 = true, hotReload = f
           preserveSymlinks: false,
           dedupe: unique([...(config.resolve?.dedupe ?? []), ...sharedDependencies(root)]),
         },
+        ...(json5 ? {
+          worker: { plugins: workerJson5Addition(config.worker?.plugins, typeof json5 === "object" ? json5 : {}) },
+        } : {}),
         ...(source ? {
           server: {
             fs: { allow: unique([...(config.server?.fs?.allow ?? [root]), normalize(engineRoot)]) },
