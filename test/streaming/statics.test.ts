@@ -759,3 +759,21 @@ it("routes per-edge GPU cutouts through SeeThrough with uniform uploads, z-order
     vi.restoreAllMocks();
   }
 });
+
+it("a warm but transparent plan cannot hide live roofs while their picture waits", () => {
+  const scene = new ChunkScene({ chunkSize: 100, style, farBake: { below: .55, budget: 0, pad: 0 } });
+  try {
+    scene.setFar(0, 0, undefined, new PIXI.Sprite());
+    scene.setStatics(0, 0, [{ ...spec("roof", 30, 30), roofInPreview: true }]);
+    const item = scene.statics.items.get("roof")!;
+    const view = { minX: 0, minY: 0, maxX: 99, maxY: 99 };
+    const options = { zoom: .5, previewed: true, renderer: { resolution: 1, render: vi.fn() } as unknown as PIXI.Renderer };
+    scene.update(view, 0, options);
+    expect(scene.far!.covers(item)).toBe(true);
+    scene.view(0, 0).farOver!.alpha = 0;
+    scene.update(view, 16, options);
+    expect(scene.far!.covers(item)).toBe(false);
+  } finally {
+    scene.destroy();
+  }
+});

@@ -595,3 +595,21 @@ describe("FarBake", () => {
     expect(r.render).toHaveBeenCalledTimes(1);
   });
 });
+
+it("expires city pictures while the map is open and retains the building list for the return", () => {
+  const far = new FarBake(100, { below: .55, pad: 0, fade: 0, resolution: .5 });
+  const house = instance(40, 40);
+  far.add(house);
+  const r = renderer();
+  far.update(r, .4, view, 0);
+  expect(far.bytes).toBe(10000);
+  far.rest(100);
+  expect(far.covers(house)).toBe(false);
+  far.rest(500);
+  expect(far.bytes).toBe(10000);
+  far.rest(5100);
+  expect(far.bytes).toBe(0);
+  far.update(r, .4, view, 5200);
+  expect(far.covers(house)).toBe(true);
+  far.clear();
+});

@@ -115,9 +115,10 @@ export type ChunkOwner = { key: number; cx: number; cy: number; layer: ChunkLaye
  * RaisedLie: lying (as Lie, tucked in) on a floor above the ground: `turn`'s whole part the storey, its
  * fraction the lying angle in turns (`raisedLieTurn`).
  * RaisedSit: sitting (as Sit) on a floor above the ground: `turn` the storey, negative facing left (as SitLeft).
+ * Dithered: standing with ordered pixel coverage supplied in `turn`. Shadows retain the full silhouette.
  * Translucent: standing at ground level, blended at the opacity supplied in `turn`.
  */
-export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10, RaisedSit: 11, Translucent: 12 } as const;
+export const POSE = { Stand: 0, Lie: 1, Sit: 2, SitLeft: 3, Fallen: 4, Hunch: 5, Roll: 6, Hidden: 7, Kneel: 8, Raised: 9, RaisedLie: 10, RaisedSit: 11, Translucent: 12, Dithered: 13 } as const;
 /** A RaisedLie pose's turn: lying at `angle` (radians, as Lie's turn) `storey` floors up. */
 export const raisedLieTurn = (storey: number, angle: number) => {
   const t = angle / (2 * Math.PI);
@@ -193,7 +194,7 @@ vec2 groundOf() {
 vec2 footOf() {
   vec2 foot = groundOf();
   float kind = floor(aPose.x + 0.5);
-  if (kind == 12.0) return foot;
+  if (kind == 12.0 || kind == 13.0) return foot;
   return kind > 10.5 ? foot + uStorey * abs(aPose.y) : kind > 9.5 ? foot + uStorey * floor(aPose.y) : kind > 8.5 ? foot + uStorey * aPose.y : foot;
 }
 // Lying (Lie, or RaisedLie up a floor): tucked in, no blob.
@@ -320,7 +321,7 @@ float depthOf() {
 vec2 posedOf(vec2 corner, vec2 size) {
   vec2 p = corner * size;
   float kind = floor(aPose.x + 0.5);
-  if (kind == 12.0) return p;
+  if (kind == 12.0 || kind == 13.0) return p;
   if (kind == 2.0 || kind == 3.0 || kind == 11.0) {
     if (aPiece == 1.0) p = size.y * seatLeg(p / size.y, lookOf());
     p.y += size.y * SIT_DROP;
@@ -395,7 +396,9 @@ varying float vRig;
 void main() {
   // A sleeper is tucked in: the bed covers it below the chest (see the fragment shader).
   vTucked = lyingOf() ? aCorner.y + 1.0 : -1.0;
-  vOpacity = aPose.x == 12.0 ? clamp(aPose.y, 0.0, 1.0) : 1.0;
+  // Negative values encode coverage separately from blended opacity without another varying.
+  vOpacity = aPose.x == 13.0 ? -1.0 - clamp(aPose.y, 0.0, 1.0)
+           : aPose.x == 12.0 ? clamp(aPose.y, 0.0, 1.0) : 1.0;
   vSalt = saltOf();
   if (aTint > ${EMPTY_SLOT - 0.5}) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -464,10 +467,19 @@ uniform vec2 uLightScreen;
 void main() {
   if (vTucked > ${TUCKED.toFixed(2)} || vCut > 0.0 || seatCornerCut(vSeatCorner)) discard;
   vec4 texel = vRig > 0.5 ? texture2D(uRigAtlas, vUv) : texture2D(uAtlas, vUv);
+  float opacity = vOpacity;
+  if (opacity < 0.0) {
+    // Bayer 4x4. Both passes use the same screen pixel and only the soft rim blends.
+    vec2 p = floor(gl_FragCoord.xy);
+    vec2 lo = mod(p, 2.0), hi = mod(floor(p * .5), 2.0);
+    float rank = 4.0 * (2.0 * abs(lo.x - lo.y) + lo.y) + 2.0 * abs(hi.x - hi.y) + hi.y;
+    if (rank + .5 > (-opacity - 1.0) * 16.0) discard;
+    opacity = 1.0;
+  }
   // The opaque pass draws solid cores; the edge pass blends the soft rims over them.
   if (uEdges > 0.5) {
-    if ((texel.a >= 0.97 && vOpacity >= 1.0) || texel.a < 0.03) discard;
-  } else if (texel.a < 0.97 || vOpacity < 1.0) {
+    if ((texel.a >= 0.97 && opacity >= 1.0) || texel.a < 0.03) discard;
+  } else if (texel.a < 0.97 || opacity < 1.0) {
     discard;
   }
   vec3 raw = texel.rgb / texel.a;
@@ -488,7 +500,7 @@ void main() {
   }
   // The ambient, and the lamps and lit windows on the ground the sprite stands over (window-light.ts).
   color *= uLight + texture2D(uLights, vec2(gl_FragCoord.x, uLightScreen.y - gl_FragCoord.y) / uLightScreen).rgb;
-  float alpha = uEdges > 0.5 ? texel.a * vOpacity : 1.0;
+  float alpha = uEdges > 0.5 ? texel.a * opacity : 1.0;
   gl_FragColor = vec4(color * alpha, alpha);
 }
 `;
@@ -2641,7 +2653,7 @@ export class ChunkScene {
     this.viewSeq.delete(key);
   }
 
-  private readonly hasRoofPreview = (cx: number, cy: number) => !!this.viewOf(cx, cy)?.farOver;
+  private readonly hasRoofPreview = (cx: number, cy: number) => (this.viewOf(cx, cy)?.farOver?.alpha ?? 0) > 0;
 
   /**
    * Culls chunks outside `view` (world units, expanded by one chunk for strays) and sets each
@@ -2650,6 +2662,7 @@ export class ChunkScene {
    */
   update(view: { minX: number; minY: number; maxX: number; maxY: number }, now = performance.now(), far?: { zoom: number; renderer: PIXI.Renderer; budget?: number; previewed?: boolean }) {
     if (this.far && far) this.far.update(far.renderer, far.zoom, view, now, far.budget, far.previewed ? this.hasRoofPreview : false);
+    else this.far?.rest(now);
     const size = this.options.chunkSize;
     this.origin.x = Math.floor((view.minX + view.maxX) / 2 / size) * size;
     this.origin.y = Math.floor((view.minY + view.maxY) / 2 / size) * size;

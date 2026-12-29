@@ -76,9 +76,10 @@ describe("ChunkScene poses", () => {
     const scene = new ChunkScene({ chunkSize: 2048, style, props: style });
     scene.setProps(0, 0, createSnapshot(0, 0, 1, 2));
     const props = scene.view(0, 0).props!;
-    props.filterPoses = (_snapshot, data) => { data[0] = POSE.Translucent; data[1] = .9; };
+    props.filterPoses = (_snapshot, data) => { data[0] = POSE.Translucent; data[1] = .9; data[2] = POSE.Dithered; data[3] = .375; };
     props.invalidatePoses();
-    expect([...props.poseArray]).toEqual([POSE.Translucent, Math.fround(.9), POSE.Stand, 0]);
+    expect([...props.poseArray]).toEqual([POSE.Translucent, Math.fround(.9), POSE.Dithered, .375]);
+    expect(poseStorey(POSE.Dithered, .375)).toBe(0);
     expect(poseStorey(POSE.Translucent, .9)).toBe(0);
     props.filterPoses = undefined;
     props.invalidatePoses();

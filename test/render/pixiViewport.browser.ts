@@ -39,6 +39,30 @@ const box = (width: number, height: number) => {
 
 const cases: [string, () => void][] = [
   [
+    "a smaller WebGL backing store cannot crop the scene to its lower-left quadrant",
+    () => {
+      const own = new PIXI.Application({ width: 640, height: 360, autoStart: false, preserveDrawingBuffer: true });
+      const { model } = mount({ app: own, baseZoom: false });
+      const marker = new PIXI.Graphics().beginFill(0xff0000).drawRect(316, 176, 8, 8);
+      own.stage.addChild(marker);
+      const gl = (own.renderer as PIXI.Renderer).gl;
+      const pixel = new Uint8Array(4);
+      try {
+        own.view.width = 320;
+        own.view.height = 180;
+        model.run();
+        gl.readPixels(320, 180, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        check(pixel[0] === 255 && pixel[1] === 0, "center marker missing", pixel);
+        check(gl.drawingBufferWidth === 640 && gl.drawingBufferHeight === 360, "lost native resolution");
+        check(own.screen.width === 640 && own.screen.height === 360, "changed camera coordinates");
+      } finally {
+        model.destroy();
+        marker.destroy();
+        own.destroy(true);
+      }
+    },
+  ],
+  [
     "app: a custom batch packer is preserved through viewport lifetime",
     () => {
       const own = new PIXI.Application({ width: 640, height: 360, autoStart: false });

@@ -331,6 +331,23 @@ export class FarBake {
     this.tiles.delete(key);
   }
 
+  /** The strategic map no longer passes a renderer. Keep the same expiry
+   * as a zoom back to street level, without enumerating a continent. */
+  rest(now: number) {
+    if (this.active) {
+      this.active = false;
+      this.held.clear();
+      this.offAt = now;
+    }
+    this.closing = false;
+    const out = faded(now, this.offAt, this.fadeMs);
+    this.root.visible = out < 1;
+    this.root.alpha = 1 - out;
+    if (this.tiles.size && now - this.offAt >= WARM_MS) {
+      for (const key of [...this.tiles.keys()]) this.drop(key);
+    }
+  }
+
   /**
    * Turns the pictures on or off for `zoom`, culls them to `view`, drops those well out of it and
    * makes the view's missing or stale ones within the budget (`budget` ms, the options' by default).
@@ -342,16 +359,7 @@ export class FarBake {
     const on = this.active ? zoom < below * HYSTERESIS : zoom < below;
     this.closing = on && zoom >= below;
     if (!on) {
-      this.held.clear();
-      if (this.active) {
-        this.active = false;
-        this.offAt = now;
-      }
-      // The instances show again from now (covers is off): the pictures fade out over them.
-      const out = faded(now, this.offAt, this.fadeMs);
-      this.root.visible = out < 1;
-      this.root.alpha = 1 - out;
-      if (this.tiles.size && now - this.offAt >= WARM_MS) for (const key of [...this.tiles.keys()]) this.drop(key);
+      this.rest(now);
       return false;
     }
     if (!this.active) {

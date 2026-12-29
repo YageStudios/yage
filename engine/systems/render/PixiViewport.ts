@@ -356,8 +356,21 @@ export class PixiViewportSystem extends DrawSystemImpl<ReadOnlyGameModel> {
     }
   }
 
+  private static nextBufferRetry = 0;
   private static renderScreen(stage: PIXI.Container) {
-    const renderer = PixiViewportSystem.pixiApp.renderer;
+    const renderer = PixiViewportSystem.pixiApp.renderer as PIXI.Renderer;
+    // WebGL may allocate less than the canvas requested. A full viewport on
+    // that smaller buffer shows only the bottom left of the camera.
+    const gl = renderer.gl;
+    const { width, height } = renderer.screen;
+    if (gl && width && height && (gl.drawingBufferWidth !== Math.round(width * renderer.resolution) ||
+        gl.drawingBufferHeight !== Math.round(height * renderer.resolution))) {
+      const now = performance.now();
+      if (now >= this.nextBufferRetry && !gl.isContextLost()) {
+        this.nextBufferRetry = now + 1000;
+        renderer.resize(width, height);
+      }
+    } else this.nextBufferRetry = 0;
     if (PixiViewportSystem.diagnostics && !PixiViewportSystem.gpuTimer) {
       const gl = (renderer as unknown as { gl?: WebGL2RenderingContext }).gl;
       PixiViewportSystem.gpuTimer = new GpuTimer(gl);
